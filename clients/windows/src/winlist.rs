@@ -233,10 +233,14 @@ pub fn is_edit_child_class(class: &str) -> bool {
 /// When `focus` or `caret` already names a child control (not the outer
 /// `top`), keep it unless it is a container directly wrapping a visible,
 /// enabled editable child of `target_pid` (such as Notepad's `NotepadTextBox`
-/// wrapping `RichEditD2DPT`). When neither `focus` nor `caret` names a child
-/// control (the usual state for a background window), prefer the largest
-/// visible, enabled, non-zero-area editable child belonging to `target_pid`
-/// before falling back to `active` or `top`.
+/// wrapping `RichEditD2DPT`). When drilling from a wrapper into multiple
+/// editable children, an eligible child reported as `caret` takes priority over
+/// area; otherwise the largest eligible child wins, keeping the first child in
+/// `children` (topmost `EnumChildWindows` Z-order) on equal-area ties. When
+/// neither `focus` nor `caret` names a child control (the usual state for a
+/// background window), prefer the largest visible, enabled, non-zero-area
+/// editable child belonging to `target_pid` before falling back to `active` or
+/// `top`.
 pub fn key_target(
     focus: isize,
     caret: isize,
@@ -261,6 +265,9 @@ pub fn key_target(
                 && c.parent != p
             {
                 continue;
+            }
+            if caret != 0 && caret != top && c.hwnd == caret {
+                return Some(c.hwnd);
             }
             if best.is_none_or(|(area, _)| c.area > area) {
                 best = Some((c.area, c.hwnd));
@@ -1099,5 +1106,65 @@ mod key_target_tests {
         assert!(is_edit_child_class("Scintilla"));
         assert!(!is_edit_child_class("NotepadTextBox"));
         assert!(!is_edit_child_class("Button"));
+    }
+
+    #[test]
+    fn caret_child_beats_area_when_focus_is_wrapper() {
+        let wrapper = child(10, 1, 42, "NotepadTextBox", 800_000);
+        let find = child(11, 10, 42, "Edit", 2_000);
+        let doc = child(12, 10, 42, "RichEditD2DPT", 800_000);
+        let button = child(30, 1, 42, "Button", 4_000);
+
+        for children in [
+            vec![wrapper.clone(), find.clone(), doc.clone(), button.clone()],
+            vec![wrapper.clone(), doc.clone(), find.clone(), button.clone()],
+        ] {
+            // Caret in smaller Find Edit wins whether focus is absent or on its wrapper.
+            assert_eq!(key_target(0, 11, 1, 1, 42, &children), 11);
+            assert_eq!(key_target(10, 11, 1, 1, 42, &children), 11);
+            // Without a caret, wrapper focus still falls back to the larger editor.
+            assert_eq!(key_target(10, 0, 1, 1, 42, &children), 12);
+            // A focused non-container sibling is never hijacked by a caret elsewhere.
+            assert_eq!(key_target(30, 11, 1, 1, 42, &children), 30);
+        }
+
+        // An ineligible caret child (disabled, hidden, or foreign PID) falls back to area.
+        for bad_find in [
+            {
+                let mut c = find.clone();
+                c.enabled = false;
+                c
+            },
+            {
+                let mut c = find.clone();
+                c.visible = false;
+                c
+            },
+            {
+                let mut c = find;
+                c.pid = 99;
+                c
+            },
+        ] {
+            let children = vec![wrapper.clone(), bad_find, doc.clone()];
+            assert_eq!(key_target(10, 11, 1, 1, 42, &children), 12);
+        }
+    }
+
+    #[test]
+    fn equal_area_children_keep_topmost_enumeration_order() {
+        let wrapper = child(10, 1, 42, "NotepadTextBox", 800_000);
+        let first = child(41, 10, 42, "RichEditD2DPT", 500_000);
+        let second = child(42, 10, 42, "RichEditD2DPT", 500_000);
+
+        let forward = vec![wrapper.clone(), first.clone(), second.clone()];
+        let reversed = vec![wrapper, second, first];
+        // Equal-area ties preserve EnumChildWindows topmost-first Z-order.
+        assert_eq!(key_target(10, 0, 1, 1, 42, &forward), 41);
+        assert_eq!(key_target(10, 0, 1, 1, 42, &reversed), 42);
+        assert_eq!(key_target(0, 0, 1, 1, 42, &forward), 41);
+        assert_eq!(key_target(0, 0, 1, 1, 42, &reversed), 42);
+        // Caret still overrides Z-order on equal-area ties.
+        assert_eq!(key_target(10, 42, 1, 1, 42, &forward), 42);
     }
 }
