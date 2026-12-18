@@ -46,10 +46,12 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focus window; when
-/// that is null (the app is in the background, so Windows reports no
-/// focus), the caret's window, then the thread's active window, then the
-/// topmost window. Each candidate must belong to the target.
+/// The target's control that takes keys: the thread's focused or caret child
+/// window (drilling into an editable child when it is a wrapper container),
+/// else the largest visible editable child belonging to the target (for
+/// example Windows 11 Notepad's `RichEditD2DPT`, #1966), else the thread's
+/// active window, else the topmost window. Every chosen handle must belong to
+/// the target.
 pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
@@ -65,12 +67,24 @@ pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let candidates = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            [gui.hwndFocus, gui.hwndCaret, gui.hwndActive].map(|h| h.0 as isize)
+        let (focus, caret, active) = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
+            (
+                gui.hwndFocus.0 as isize,
+                gui.hwndCaret.0 as isize,
+                gui.hwndActive.0 as isize,
+            )
         } else {
-            [0; 3]
+            (0, 0, 0)
         };
-        let h = probe::hwnd(winlist::first_window(&candidates, top.0 as isize));
+        let children = probe::child_windows(top);
+        let h = probe::hwnd(winlist::key_target(
+            focus,
+            caret,
+            active,
+            top.0 as isize,
+            target.pid,
+            &children,
+        ));
         if !owned_by(h, target) {
             return Err("off_target_window".into());
         }

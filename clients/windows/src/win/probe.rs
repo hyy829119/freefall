@@ -11,14 +11,15 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetParent, GetWindowDisplayAffinity, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
-use crate::winlist::{self, RawWindow};
+use crate::winlist::{self, ChildWindow, RawWindow};
 
 struct Process(HANDLE);
 
@@ -139,6 +140,40 @@ fn hosted(h: HWND, class: &str) -> Vec<(String, u32, isize)> {
     children
         .into_iter()
         .map(|c| (class_name(c), pid_of(c), c.0 as isize))
+        .collect()
+}
+
+/// A window's child windows as pure [`ChildWindow`] records (for background
+/// typing target resolution, #1966).
+pub fn child_windows(h: HWND) -> Vec<ChildWindow> {
+    let mut children: Vec<HWND> = Vec::new();
+    // SAFETY: the callback only pushes into `children`, which outlives the call.
+    let _ = unsafe { EnumChildWindows(Some(h), Some(collect), LPARAM(&mut children as *mut Vec<HWND> as isize)) };
+    children
+        .into_iter()
+        .map(|c| {
+            let mut r = RECT::default();
+            // SAFETY: read-only queries on a child HWND; stale handles fail harmlessly.
+            let (parent, visible, enabled) = unsafe {
+                let _ = GetWindowRect(c, &mut r);
+                (
+                    GetParent(c).map(|p| p.0 as isize).unwrap_or(0),
+                    IsWindowVisible(c).as_bool(),
+                    IsWindowEnabled(c).as_bool(),
+                )
+            };
+            let w = i64::from(r.right.saturating_sub(r.left).max(0));
+            let h_px = i64::from(r.bottom.saturating_sub(r.top).max(0));
+            ChildWindow {
+                hwnd: c.0 as isize,
+                parent,
+                pid: pid_of(c),
+                class: class_name(c),
+                visible,
+                enabled,
+                area: w.saturating_mul(h_px),
+            }
+        })
         .collect()
 }
 
