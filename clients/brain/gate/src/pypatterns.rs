@@ -24,7 +24,7 @@ pub const WINDOWS_DENY_TEXT: &str = r#"(?:(?:^|[;&|({'\r\n"]|(?:(?:\b(?:cmd|powe
       | =\s*+(?:invoke-expression|iex)(?=[\s(])"#;
 
 /// `freefall.safety.gate.WINDOWS_ASK_TEXT`, as written (re.I).
-pub const WINDOWS_ASK_TEXT: &str = r#"\b(?:set|add)-mppreference\b|\breg(?:\.exe)?\s++add\b[^;&|\r\n]*windows\s*+defender|\b(?:set|new)-itemproperty\b[^;&|\r\n]*windows\s*+defender|\bmsft_mppreference\b|\bsc(?:\.exe)?\s++(?:stop|config|delete)\s++windefend\b|\b(?:stop|set|suspend)-service\b[^;&|\r\n]*\bwindefend\b|\bnet(?:\.exe)?\s++stop\s++windefend\b"#;
+pub const WINDOWS_ASK_TEXT: &str = r#"\b(?:set|add)-mppreference\b|\breg(?:\.exe)?["']?\s++add\b[^;&|\r\n]*windows\s*+defender|\b(?:set|new)-itemproperty\b[^;&|\r\n]*windows\s*+defender|\bmsft_mppreference\b|\bsc(?:\.exe)?["']?\s++(?:["']?\\\\[^\s"'&|;]++["']?\s++)?(?:stop|config|delete)\s++["']?(?:windefend|windows\s++defender\s++antivirus\s++service)\b|\b(?:(?:stop|set|suspend)-service|spsv)\b[^;&|\r\n]*\b(?:windefend|windows\s++defender\s++antivirus\s++service)\b|\bnet1?(?:\.exe)?["']?\s++stop\s++(?:/y(?:es)?\s++)*+["']?(?:windefend|windows\s++defender\s++antivirus\s++service)\b"#;
 
 /// `freefall.safety.gate.WINDOWS_DENY_TEXT_V1` (main's before the
 /// round-two Windows changes), as written (re.I | re.X).

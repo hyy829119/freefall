@@ -1401,10 +1401,26 @@ mod tests {
             "Invoke-CimMethod -Namespace root/Microsoft/Windows/Defender -ClassName MSFT_MpPreference -MethodName Set",
             "wmic /namespace:\\\\root\\Microsoft\\Windows\\Defender path MSFT_MpPreference call Set",
             "sc stop WinDefend",
+            r#"sc stop "WinDefend""#,
             "sc config WinDefend start= disabled",
+            "sc config 'WinDefend' start= disabled",
+            r"sc \\localhost stop WinDefend",
+            r#"sc \\127.0.0.1 config "WinDefend" start= disabled"#,
+            r#"sc "\\localhost" delete WinDefend"#,
+            r#""C:\Windows\System32\sc.exe" stop "WinDefend""#,
+            r#""C:\Windows\System32\net.exe" stop "WinDefend""#,
+            r#""C:\Windows\System32\reg.exe" add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v DisableAntiSpyware /d 1"#,
             "Stop-Service WinDefend",
+            r#"Stop-Service -DisplayName "Windows Defender Antivirus Service""#,
             "Set-Service -Name WinDefend -StartupType Disabled",
+            "Set-Service -DisplayName 'Windows Defender Antivirus Service' -StartupType Disabled",
+            r#"Suspend-Service -DisplayName "Windows Defender Antivirus Service""#,
+            "spsv WinDefend",
             "net stop WinDefend",
+            r#"net stop "WinDefend""#,
+            r#"net stop "Windows Defender Antivirus Service""#,
+            "net1 stop WinDefend",
+            r#"net stop /y "WinDefend""#,
         ] {
             assert!(windows_asks(t) && !windows_deny_text(t), "{t}");
         }
@@ -1413,12 +1429,15 @@ mod tests {
             "I will start del work tomorrow",
             "Get-MpPreference",
             "Get-Service WinDefend",
+            r#"Get-Service -DisplayName "Windows Defender Antivirus Service""#,
             "Remove-MpPreference -ExclusionPath C:\\x",
             "start chrome https://example.com",
             "Start-Process notepad",
             "powershell -File build.ps1 -e prod",
             "reg add HKCU\\Software\\Acme /v x /d 1",
             "sc query WinDefend",
+            r#"sc query "WinDefend""#,
+            r#"net start "Windows Defender Antivirus Service""#,
         ] {
             assert!(!windows_deny_text(t) && !windows_asks(t), "{t}");
         }
