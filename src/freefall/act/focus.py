@@ -1,30 +1,27 @@
-"""Bring the target app back to the front before keyboard input (issue #236).
+"""Bring the target app back to the front before keyboard input (issue #236, #1834).
 
 The CLI posts keys to whichever app has focus. To answer a terminal
-confirmation the user brings the terminal forward (cmd-tab or a click), so
-after the prompt an approved `type` or `press` would land in the terminal.
+confirmation the user brings the terminal forward (cmd-tab/alt-tab or a click),
+so after the prompt an approved `type` or `press` would land in the terminal.
 The brain records the app in front when a prompt opens and, before the next
 keyboard line, activates it again and checks it is frontmost
 (`bring_to_front`); if it cannot, the line is refused and nothing is typed.
-Activation is asked of AppKit first; `activateWithOptions_` is deprecated
-from macOS 14 and may be declined for a process that is not an app with a
-main run loop (the CLI), so when the target is not read back in front the
-app is opened by its bundle id (`/usr/bin/open -b`) and read back again.
 
-macOS only. The frontmost app is read from LaunchServices (`lsappinfo`),
-which is always current: NSWorkspace's frontmostApplication is refreshed on
-the main run loop, which the CLI does not run, so it can be stale. Other
-platforms have no reader (`make_front_app` returns None): no target is
-recorded and keyboard lines go to whichever app has focus, as before.
+macOS uses LaunchServices (`lsappinfo`) and AppKit (with `/usr/bin/open -b`
+as fallback). Windows uses Win32 `GetForegroundWindow` / `SetForegroundWindow`
+(`WinFrontApp`, public #1834). Other platforms have no reader (`make_front_app`
+returns None): no target is recorded and keyboard lines go to whichever app has
+focus, as before.
 """
 
 from __future__ import annotations
 
+import ntpath
 import re
 import subprocess
 import sys
 import time
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 
 LSAPPINFO = "/usr/bin/lsappinfo"
 OPEN = "/usr/bin/open"
@@ -141,5 +138,209 @@ def bring_to_front(
     return None
 
 
+_WIN_EXE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SW_RESTORE = 9
+
+
+class _Win32Api:
+    """Thin Win32 ctypes wrapper for WinFrontApp; constructed lazily on win32."""
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        self._ctypes = ctypes
+        self._wintypes = wintypes
+        u = ctypes.WinDLL("user32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        u.GetForegroundWindow.argtypes = []
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u.IsWindow.argtypes = [wintypes.HWND]
+        u.IsWindow.restype = wintypes.BOOL
+        u.IsWindowVisible.argtypes = [wintypes.HWND]
+        u.IsWindowVisible.restype = wintypes.BOOL
+        u.IsIconic.argtypes = [wintypes.HWND]
+        u.IsIconic.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+        u.AllowSetForegroundWindow.restype = wintypes.BOOL
+        u.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u.SetForegroundWindow.restype = wintypes.BOOL
+        u.BringWindowToTop.argtypes = [wintypes.HWND]
+        u.BringWindowToTop.restype = wintypes.BOOL
+        self._enum_cb = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u.EnumWindows.argtypes = [self._enum_cb, wintypes.LPARAM]
+        u.EnumWindows.restype = wintypes.BOOL
+
+        k.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k.OpenProcess.restype = wintypes.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+
+        self._user32 = u
+        self._kernel32 = k
+
+    def foreground_hwnd(self) -> int:
+        return int(self._user32.GetForegroundWindow() or 0)
+
+    def window_pid(self, hwnd: int) -> int:
+        pid = self._wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(hwnd, self._ctypes.byref(pid))
+        return int(pid.value)
+
+    def is_window(self, hwnd: int) -> bool:
+        return bool(self._user32.IsWindow(hwnd))
+
+    def is_visible(self, hwnd: int) -> bool:
+        return bool(self._user32.IsWindowVisible(hwnd))
+
+    def is_iconic(self, hwnd: int) -> bool:
+        return bool(self._user32.IsIconic(hwnd))
+
+    def restore_window(self, hwnd: int) -> None:
+        self._user32.ShowWindow(hwnd, _SW_RESTORE)
+
+    def allow_foreground(self, pid: int) -> None:
+        self._user32.AllowSetForegroundWindow(pid)
+
+    def set_foreground(self, hwnd: int) -> bool:
+        return bool(self._user32.SetForegroundWindow(hwnd))
+
+    def bring_to_top(self, hwnd: int) -> None:
+        self._user32.BringWindowToTop(hwnd)
+
+    def visible_top_windows(self) -> list[tuple[int, int]]:
+        found: list[tuple[int, int]] = []
+
+        @self._enum_cb
+        def on_window(hwnd: int, _lparam: int) -> bool:
+            if hwnd and self._user32.IsWindowVisible(hwnd):
+                pid = self.window_pid(int(hwnd))
+                if pid > 0:
+                    found.append((int(hwnd), pid))
+            return True
+
+        self._user32.EnumWindows(on_window, 0)
+        return found
+
+    def process_image_path(self, pid: int) -> str | None:
+        if pid <= 0:
+            return None
+        handle = self._kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            size = self._wintypes.DWORD(1024)
+            buf = self._ctypes.create_unicode_buffer(size.value)
+            if not self._kernel32.QueryFullProcessImageNameW(handle, 0, buf, self._ctypes.byref(size)):
+                return None
+            return buf.value[: size.value]
+        finally:
+            self._kernel32.CloseHandle(handle)
+
+
+class WinFrontApp:
+    """Windows frontmost-window reader and restorer for CLI confirmations (#1834)."""
+
+    def __init__(self, api: Any = None) -> None:
+        self._api = api
+        self._last_hwnd: dict[int, int] = {}
+
+    def _win(self) -> Any:
+        if self._api is None:
+            self._api = _Win32Api()
+        return self._api
+
+    def front_pid(self) -> int | None:
+        try:
+            api = self._win()
+            hwnd = int(api.foreground_hwnd() or 0)
+            if hwnd <= 0:
+                return None
+            pid = int(api.window_pid(hwnd) or 0)
+            if pid <= 0:
+                return None
+            self._last_hwnd[pid] = hwnd
+            return pid
+        except Exception:
+            return None
+
+    def _target_hwnd(self, api: Any, pid: int) -> int | None:
+        remembered = self._last_hwnd.get(pid)
+        if (
+            remembered
+            and api.is_window(remembered)
+            and api.is_visible(remembered)
+            and int(api.window_pid(remembered) or 0) == pid
+        ):
+            return remembered
+        for hwnd, wpid in api.visible_top_windows():
+            if wpid == pid and hwnd > 0:
+                return hwnd
+        return None
+
+    def activate(self, pid: int) -> bool:
+        try:
+            api = self._win()
+            hwnd = self._target_hwnd(api, pid)
+            if hwnd is None:
+                return False
+            if api.is_iconic(hwnd):
+                api.restore_window(hwnd)
+            api.allow_foreground(pid)
+            ok = bool(api.set_foreground(hwnd))
+            if not ok:
+                api.bring_to_top(hwnd)
+                ok = bool(api.set_foreground(hwnd))
+            return ok
+        except Exception:
+            return False
+
+    def open_app(self, pid: int) -> bool:
+        # Never relaunch an executable on Windows: unlike macOS `open -b`,
+        # running the .exe again would often open a second window.
+        return False
+
+    def bundle_id(self, pid: int) -> str | None:
+        """Executable file name (lowercase, no directory path), None if unreadable."""
+        try:
+            path = self._win().process_image_path(pid)
+        except Exception:
+            return None
+        if not path:
+            return None
+        name = ntpath.basename(path).strip().lower()
+        return name if _WIN_EXE.fullmatch(name) else None
+
+    def app_name(self, pid: int) -> str | None:
+        """Printable executable stem for prompts (at most 60 chars, no paths)."""
+        try:
+            path = self._win().process_image_path(pid)
+        except Exception:
+            return None
+        if not path:
+            return None
+        base = ntpath.basename(path)
+        stem = base[:-4] if base.lower().endswith(".exe") else base
+        clean = "".join(ch for ch in stem if ch.isprintable())[:60].strip()
+        return clean or None
+
+
 def make_front_app() -> FrontApp | None:
-    return MacFrontApp() if sys.platform == "darwin" else None
+    if sys.platform == "darwin":
+        return MacFrontApp()
+    if sys.platform == "win32":
+        return WinFrontApp()
+    return None

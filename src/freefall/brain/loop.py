@@ -109,6 +109,11 @@ ADOPT_NEVER = frozenset(
         "com.apple.coreservices.uiagent",
         "com.apple.usernotificationcenter",
         "com.apple.localauthentication.uiagent",
+        "consent.exe",
+        "credentialuibroker.exe",
+        "logonui.exe",
+        "lockapp.exe",
+        "smartscreen.exe",
     }
 )
 RETARGET_POLL_S = 0.05

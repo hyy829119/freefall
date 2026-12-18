@@ -14,7 +14,7 @@ import subprocess
 import pytest
 
 from freefall.act import focus
-from freefall.act.focus import MacFrontApp, bring_to_front, make_front_app
+from freefall.act.focus import MacFrontApp, WinFrontApp, bring_to_front, make_front_app
 from freefall.brain import loop
 from freefall.brain.loop import TARGET_NOT_IN_FRONT, sends_keys
 from freefall.commands import parse_line
@@ -846,11 +846,146 @@ def test_mac_front_pid_is_none_when_lsappinfo_fails(monkeypatch):
     assert MacFrontApp().front_pid() is None
 
 
-def test_only_macos_has_a_front_app_reader(monkeypatch):
-    monkeypatch.setattr(focus.sys, "platform", "win32")
+def test_front_app_reader_per_platform(monkeypatch):
+    monkeypatch.setattr(focus.sys, "platform", "linux")
     assert make_front_app() is None
+    monkeypatch.setattr(focus.sys, "platform", "win32")
+    assert isinstance(make_front_app(), WinFrontApp)
     monkeypatch.setattr(focus.sys, "platform", "darwin")
     assert isinstance(make_front_app(), MacFrontApp)
+
+
+class FakeWinApi:
+    """In-memory Win32 window state for offline WinFrontApp tests (#1834)."""
+
+    def __init__(self, *, fg_hwnd=1001, obeys=True):
+        self.fg_hwnd = fg_hwnd
+        self.obeys = obeys
+        self.windows: dict[int, tuple[int, bool, bool]] = {
+            1001: (TARGET, True, False),
+            2001: (TERMINAL, True, False),
+        }
+        self.images: dict[int, str] = {
+            TARGET: r"C:\Windows\System32\Notepad.exe",
+            TERMINAL: r"C:\Program Files\WindowsApps\WindowsTerminal.exe",
+            OTHER: r"C:\Windows\System32\consent.exe",
+        }
+        self.restored: list[int] = []
+        self.activated: list[int] = []
+
+    def foreground_hwnd(self):
+        return self.fg_hwnd
+
+    def window_pid(self, hwnd):
+        entry = self.windows.get(hwnd)
+        return entry[0] if entry else 0
+
+    def is_window(self, hwnd):
+        return hwnd in self.windows
+
+    def is_visible(self, hwnd):
+        entry = self.windows.get(hwnd)
+        return bool(entry and entry[1])
+
+    def is_iconic(self, hwnd):
+        entry = self.windows.get(hwnd)
+        return bool(entry and entry[2])
+
+    def restore_window(self, hwnd):
+        self.restored.append(hwnd)
+        pid, vis, _ = self.windows[hwnd]
+        self.windows[hwnd] = (pid, vis, False)
+
+    def allow_foreground(self, pid):
+        pass
+
+    def set_foreground(self, hwnd):
+        self.activated.append(hwnd)
+        if self.obeys and self.is_visible(hwnd):
+            self.fg_hwnd = hwnd
+            return True
+        return False
+
+    def bring_to_top(self, hwnd):
+        pass
+
+    def visible_top_windows(self):
+        return [(h, pid) for h, (pid, vis, _) in self.windows.items() if vis]
+
+    def process_image_path(self, pid):
+        return self.images.get(pid)
+
+
+def test_win_front_app_restores_remembered_window_and_falls_back_on_stale_hwnd():
+    api = FakeWinApi()
+    front = WinFrontApp(api)
+    assert front.front_pid() == TARGET
+    assert front.bundle_id(TARGET) == "notepad.exe"
+    assert front.app_name(TARGET) == "Notepad"
+    assert not front.open_app(TARGET)
+
+    # User switches to terminal to answer confirmation; target window was minimized.
+    api.fg_hwnd = 2001
+    api.windows[1001] = (TARGET, True, True)
+    assert bring_to_front(front, TARGET, sleep=lambda _: None) == "activate"
+    assert api.restored == [1001] and api.fg_hwnd == 1001
+
+    # Stale remembered HWND reassigned to another PID is never activated.
+    api.windows[1001] = (OTHER, True, False)
+    api.windows[1002] = (TARGET, True, False)
+    api.fg_hwnd = 2001
+    assert bring_to_front(front, TARGET, sleep=lambda _: None) == "activate"
+    assert api.fg_hwnd == 1002
+
+
+def test_win_front_app_fails_closed_when_activation_refused_and_cli_never_types_in_terminal(monkeypatch):
+    no_wait(monkeypatch)
+    as_brain_host(monkeypatch, "windows")
+    api = FakeWinApi(obeys=True)
+    front = WinFrontApp(api)
+    assert front.front_pid() == TARGET
+
+    # Answering y switches foreground to terminal; WinFrontApp brings Notepad back before typing.
+    async def confirm(cmd, verdict):
+        api.fg_hwnd = 2001
+        return True
+
+    brain, gate, sink, ks = build(risk=4, confirm=confirm)
+    gate.platform = "windows"
+    brain.front_app = front
+    sent_front: list[int | None] = []
+    execute = sink.execute
+
+    async def recording(cmd, frame):
+        sent_front.append(front.front_pid())
+        return await execute(cmd, frame)
+
+    sink.execute = recording
+    dispatch(brain, 'type "Merhaba from Freefall."')
+    assert sent_front == [TARGET]
+
+    # When Windows refuses SetForegroundWindow, the type is refused instead of landing in terminal.
+    api_refused = FakeWinApi(obeys=False)
+    front_refused = WinFrontApp(api_refused)
+    assert front_refused.front_pid() == TARGET
+
+    async def confirm_refused(cmd, verdict):
+        api_refused.fg_hwnd = 2001
+        return True
+
+    brain2, gate2, sink2, ks2 = build(risk=4, confirm=confirm_refused)
+    gate2.platform = "windows"
+    brain2.front_app = front_refused
+    sent2: list[int | None] = []
+    exec2 = sink2.execute
+
+    async def rec2(cmd, frame):
+        sent2.append(front_refused.front_pid())
+        return await exec2(cmd, frame)
+
+    sink2.execute = rec2
+    t = dispatch(brain2, 'type "Merhaba from Freefall."')
+    assert sent2 == [] and t.extra["error"] == TARGET_NOT_IN_FRONT and ks2.stopped
 
 
 # ------------------------------------------------ activation fallback
