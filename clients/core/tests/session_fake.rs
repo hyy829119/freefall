@@ -596,6 +596,95 @@ fn each_capture_cycle_reads_the_live_display_layout() {
 }
 
 #[test]
+fn buffered_pre_click_frame_carries_its_earlier_acquisition_time() {
+    use freefall_client_core::backend::{Capture, Frame};
+    use freefall_client_core::privacy::{CapturePlan, WindowInfo};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    struct Buffered {
+        inner: fakes::FakeCapture,
+        queued_at: Rc<Cell<Option<Instant>>>,
+    }
+
+    impl Capture for Buffered {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            self.inner.displays()
+        }
+        fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+            self.inner.display_bounds(display)
+        }
+        fn windows(&self) -> Vec<WindowInfo> {
+            self.inner.windows()
+        }
+        fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
+            let mut f = self.inner.grab(display, plan)?;
+            f.captured_at = self.queued_at.get();
+            Ok(f)
+        }
+    }
+
+    let queued_at = Rc::new(Cell::new(None));
+    let (client_end, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+    let (mut backends, _h) = fakes::backends(Some(APP));
+    backends.capture = Box::new(Buffered {
+        inner: fakes::FakeCapture {
+            owner: Some(APP),
+            windows: vec![WindowInfo {
+                owner: APP,
+                rect: [10.0, 10.0, 400.0, 300.0],
+                on_screen: true,
+            }],
+            ..Default::default()
+        },
+        queued_at: queued_at.clone(),
+    });
+    let mut cfg = ClientConfig::new("freefall-windows/0.1");
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(T).unwrap();
+    brain.expect("session.create");
+
+    // Frame A arrives at startup.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    brain.expect("ax.elements");
+
+    // Frame B is already queued in WGC/PipeWire before the click runs (#1733).
+    std::thread::sleep(Duration::from_millis(10));
+    queued_at.set(Some(Instant::now()));
+    std::thread::sleep(Duration::from_millis(10));
+
+    brain.say(
+        "computer.commands",
+        json!({"cmds": [{"cmd_id": "c1", "line": "click 100 100", "frame_seq": 1, "mode": "background"}]}),
+    );
+    c.pump(T).unwrap();
+    let results = brain.expect("computer.command.results");
+    let click_at = results["results"][0]["at"].as_f64().unwrap();
+
+    // Capturing after the click drains pre-click frame B: its reported
+    // `captured` timestamp must remain strictly earlier than `click_at`.
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    let meta = brain.expect("media.frame.meta");
+    let captured = meta["captured"].as_f64().unwrap();
+    assert!(
+        captured < click_at,
+        "pre-click buffered frame ({captured}) must stay earlier than click ({click_at})"
+    );
+}
+
+#[test]
 fn session_create_carries_the_platform() {
     let (client_end, brain_end) = mem_pair();
     let mut brain = Brain(brain_end);

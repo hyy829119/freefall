@@ -304,6 +304,7 @@ pub struct RawFrame {
     pub stride: usize,
     pub format: PixelFormat,
     pub data: Vec<u8>,
+    pub captured_at: std::time::Instant,
 }
 
 pub trait FrameSource {
@@ -397,6 +398,7 @@ impl Capture for PortalCapture {
             width: canvas.width,
             height: canvas.height,
             owner,
+            captured_at: Some(f.captured_at),
         })
     }
 }

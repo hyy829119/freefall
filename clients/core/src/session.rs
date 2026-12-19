@@ -369,10 +369,19 @@ impl<T: Transport> Client<T> {
             plan.hide = privacy::hidden_rects(&self.b.capture.password_manager_windows(), plan.region);
             plan.hide_password_managers = true;
         }
-        // Commands run in this same loop, so every input acknowledged so far
-        // was posted before this instant and none during the grab.
-        let captured = self.now();
+        // Synchronous backends capture at `before_grab`; buffered backends
+        // (WGC, DXGI, PipeWire) carry the instant their pixels were acquired so
+        // a frame already queued before an input never claims to follow it (#1733).
+        let before_grab = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        let after_grab = self.now();
+        let captured = match frame.captured_at {
+            Some(at) => at
+                .checked_duration_since(self.started)
+                .map_or(0.0, |d| d.as_secs_f64())
+                .min(after_grab),
+            None => before_grab,
+        };
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
