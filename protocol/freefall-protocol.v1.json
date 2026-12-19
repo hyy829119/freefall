@@ -23,7 +23,7 @@
   },
   "x-modes": ["dry-run", "background", "drive", "guide"],
   "x-default-mode": "dry-run",
-  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines"],
+  "x-capabilities": ["ax.query", "ax.elements", "live", "voice.out", "draw", "draw.visible", "routines", "disclosure.endpoints"],
   "x-client-errors": ["stale_target", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused", "secure_field"],
   "x-observed-via": ["ax-press", "ax-focus", "ax-insert", "ax-value", "ax-confirm", "pid-events", "hid-events", "dry-run", "noop", "overlay"],
   "x-draw": {
@@ -382,9 +382,22 @@
         "stt": {"type": ["string", "null"], "description": "speech-to-text spec; the app names its company in the disclosure unless voice_local"},
         "routines": {"type": "boolean", "description": "The brain accepts routines.set from this client."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
+        "endpoints": {"$ref": "#/$defs/SessionEndpoints", "description": "Sanitized self-hosted endpoint origins (scheme://host[:port], or \"unknown\" when missing/malformed; never credentials, path, query or fragment) for configured self-hosted planner, decider and speech-to-text jobs. Sent only when the client declares capability \"disclosure.endpoints\"."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },
-      "examples": [{"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false}]
+      "examples": [
+        {"session": "s_1", "brain": "freefall/0.2", "provider": "fake:demo", "decider": "local", "stt": "off", "voice_local": false},
+        {"session": "s_2", "brain": "freefall/0.2", "provider": "ollama:qwen2.5vl:7b", "decider": "local", "stt": "off", "voice_local": false, "endpoints": {"provider": "https://gpu-box.example"}}
+      ]
+    },
+    "SessionEndpoints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {"type": ["string", "null"], "maxLength": 256},
+        "decider": {"type": ["string", "null"], "maxLength": 256},
+        "stt": {"type": ["string", "null"], "maxLength": 256}
+      }
     },
     "LabelUpdated": {
       "x-events": ["computer.label.updated"], "x-direction": "brain-to-client", "x-swift": "LabelUpdated",

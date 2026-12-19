@@ -672,6 +672,41 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_brain_remote_self_hosted_endpoint_requires_consent_before_any_frame() {
+        let path = consent_file("remote-self-hosted");
+        let args = |url: &str| parse_args(&s(&["--brain", url, "--text", "hi", "--seconds", "5"])).unwrap();
+        let remote_ollama = serde_json::json!({
+            "session": "s_1",
+            "brain": "freefall/0.2",
+            "provider": "ollama:example",
+            "decider": "local",
+            "stt": "off",
+            "voice_local": false,
+            "endpoints": {"provider": "https://gpu-box.example"}
+        });
+        let (url, brain) = stub_brain(remote_ollama);
+        let (hooks, asked) = real_hooks(&path, &[Some("n\n")]);
+        let mut out = Vec::new();
+        let err = run_with_output("test", &args(&url), fakes::backends(None).0, hooks, |l| out.push(l)).unwrap_err();
+        let got = brain.join().unwrap();
+        assert_eq!(err, "no screen sent: you did not accept");
+        assert_eq!(got.frames, 0, "no frame before remote self-hosted consent");
+        assert_eq!(got.kinds, [crate::protocol::ev::SESSION_CREATE]);
+        assert!(
+            out.iter()
+                .any(|l| l.contains("the Ollama server at gpu-box.example (planner)")),
+            "{out:?}"
+        );
+        assert!(
+            asked.borrow()[0].contains("the Ollama server at gpu-box.example"),
+            "{:?}",
+            asked.borrow()
+        );
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn yes_is_a_flag() {
         assert!(parse_args(&s(&["--yes"])).unwrap().yes);
         assert!(!parse_args(&s(&[])).unwrap().yes);

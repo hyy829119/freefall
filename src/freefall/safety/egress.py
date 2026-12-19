@@ -34,6 +34,8 @@ OFFLINE_PROVIDERS = frozenset({"fake"})
 # Vendors that talk to a server the user runs: local only when its configured
 # address is loopback (Config.base_url, which the user config sets).
 SELF_HOSTED = frozenset({"openai-compatible", "ollama", "lmstudio", "vllm", "nemotron"})
+NEMOTRON_DEFAULT_URL = "http://127.0.0.1:8000/v1"  # decide/nemotron.py's default
+UNKNOWN_ENDPOINT = "unknown"
 
 
 def _loopback_server(cfg: Config, vendor: str) -> bool:
@@ -42,8 +44,63 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
     except ValueError:
         return False
     if not url and vendor == "nemotron":
-        url = "http://127.0.0.1:8000/v1"  # decide/nemotron.py's default
+        url = NEMOTRON_DEFAULT_URL
     return _is_loopback(urlsplit(url).hostname)
+
+
+def sanitize_endpoint(url: str) -> str:
+    """Return `scheme://host[:port]` for an http(s) URL, else `unknown`.
+
+    Never echoes credentials, path, query or fragment so a separate client can
+    disclose the real self-hosted destination safely (public #2286).
+    """
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return UNKNOWN_ENDPOINT
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return UNKNOWN_ENDPOINT
+    if scheme not in ("http", "https") or not host:
+        return UNKNOWN_ENDPOINT
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
+        return UNKNOWN_ENDPOINT
+    host_display = f"[{host}]" if ":" in host else host
+    origin = f"{scheme}://{host_display}"
+    if port is not None:
+        origin = f"{origin}:{port}"
+    return origin if len(origin) <= 256 else UNKNOWN_ENDPOINT
+
+
+def _self_hosted_vendor(kind: str, spec: str | None) -> str | None:
+    if not spec or not spec.strip():
+        return None
+    vendor, rest = split_spec(spec)
+    if kind == "decider" and vendor == "structured":
+        vendor, _ = split_spec(rest)
+    return vendor if vendor in SELF_HOSTED else None
+
+
+def self_hosted_endpoints(cfg: Config, *, voice_local: bool = False) -> dict[str, str]:
+    """Sanitized endpoint origins for configured self-hosted jobs (public #2286)."""
+    jobs = (
+        ("provider", cfg.provider),
+        ("decider", cfg.decider),
+        ("stt", "" if voice_local else cfg.stt),
+    )
+    out: dict[str, str] = {}
+    for job, spec in jobs:
+        vendor = _self_hosted_vendor(job, spec)
+        if vendor is None:
+            continue
+        raw = cfg.base_url_unchecked(vendor)
+        if not raw and vendor == "nemotron":
+            raw = NEMOTRON_DEFAULT_URL
+        out[job] = sanitize_endpoint(raw)
+    return out
 
 
 def is_local(kind: str, spec: str, cfg: Config) -> bool:

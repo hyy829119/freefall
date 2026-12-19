@@ -494,6 +494,7 @@ class Session:
         self.platform = platform
         if data.get("app_notes") is False:
             self.app_notes = False
+        local_voice = voice_stays_local(self.cfg)
         await self.emit(
             "session.created",
             session=self.id,
@@ -505,8 +506,13 @@ class Session:
             stt=self.cfg.stt,
             # Speech-to-text runs on this Mac (whisper-local): the app says
             # "your voice stays on this Mac" only when its brain reports this.
-            voice_local=voice_stays_local(self.cfg),
+            voice_local=local_voice,
             **({"routines": True} if "routines" in self.capabilities else {}),
+            **(
+                {"endpoints": egress.self_hosted_endpoints(self.cfg, voice_local=local_voice)}
+                if "disclosure.endpoints" in self.capabilities
+                else {}
+            ),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
         )
         await self.emit("computer.label.updated", label=self.status)

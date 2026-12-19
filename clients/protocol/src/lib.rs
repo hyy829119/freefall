@@ -97,7 +97,7 @@ pub const BRAIN_TO_CLIENT: [&str; 15] = [
 ];
 
 /// Capabilities this skeleton implements. `live` and `voice.out` come later.
-pub const CAPABILITIES: [&str; 2] = ["ax.query", "ax.elements"];
+pub const CAPABILITIES: [&str; 3] = ["ax.query", "ax.elements", "disclosure.endpoints"];
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -327,6 +327,18 @@ pub struct AxResult {
 
 // ------------------------------------------------------------------ brain -> client
 
+/// Sanitized self-hosted endpoint origins (`scheme://host[:port]` or `"unknown"`)
+/// reported by a brain when the client negotiates `"disclosure.endpoints"` (#2286).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionEndpoints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SessionCreated {
     pub session: String,
@@ -341,6 +353,10 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// Sanitized self-hosted endpoints for planner, decider and speech-to-text.
+    /// Absent from older brains or when `"disclosure.endpoints"` was not requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<SessionEndpoints>,
     /// The brain's answer to the owner proof: HMAC-SHA256(token,
     /// "freefall owner brain\n" + nonce). Absent when no proof was asked or
     /// the brain holds no token.

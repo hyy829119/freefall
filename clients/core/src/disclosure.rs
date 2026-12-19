@@ -12,7 +12,7 @@
 
 use std::net::IpAddr;
 
-use crate::protocol::SessionCreated;
+use crate::protocol::{SessionCreated, SessionEndpoints};
 
 /// Specs that send nothing anywhere, including the speech models the brain
 /// runs itself (audio/local_speech.py).
@@ -87,13 +87,130 @@ fn host(url: &str) -> &str {
     authority.split(':').next().unwrap_or("")
 }
 
+/// Strict http(s) host parser for self-hosted endpoints: returns None on
+/// empty, `"unknown"`, missing/non-http(s) scheme, malformed host/port, or
+/// whitespace/control characters so malformed inputs never default to loopback.
+fn parse_endpoint_host(url: &str) -> Option<String> {
+    let raw = url.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("unknown") || raw.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return None;
+            }
+        }
+        return Some(host.to_string());
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(['[', ']']) {
+        return None;
+    }
+    if let Some(p) = port
+        && (p.is_empty() || p.parse::<u16>().is_err())
+    {
+        return None;
+    }
+    Some(host.to_string())
+}
+
 fn is_loopback(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    let host = host.trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => false,
+    }
+}
+
+fn reported_for<'a>(endpoints: &'a SessionEndpoints, job: &str) -> Option<&'a str> {
+    match job {
+        "planner" => endpoints.provider.as_deref(),
+        "safety check" => endpoints.decider.as_deref(),
+        "speech-to-text" => endpoints.stt.as_deref(),
+        _ => None,
+    }
+}
+
+fn recipient_for_job(
+    spec: &str,
+    reported_endpoints: Option<&SessionEndpoints>,
+    job: &str,
+    base_url: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (vendor, rest) = spec.split_once(':').unwrap_or((spec, ""));
+    let vendor = vendor.trim().to_ascii_lowercase();
+    let rest = rest.trim();
+    if OFFLINE.contains(&vendor.as_str()) {
+        return None;
+    }
+    if vendor == "structured" {
+        return recipient_for_job(rest, reported_endpoints, job, base_url); // structured:<provider spec>
+    }
+    if (vendor == "jev" || vendor == "typesafe") && rest.to_ascii_lowercase().starts_with("openrouter:") {
+        return Some("OpenRouter".into());
+    }
+    if let Some(label) = self_hosted(&vendor) {
+        if let Some(endpoints) = reported_endpoints {
+            // Authoritative brain-reported endpoint (#2286): never assume
+            // loopback when missing, `"unknown"`, or malformed.
+            return match reported_for(endpoints, job) {
+                Some(url) => match parse_endpoint_host(url) {
+                    Some(h) if is_loopback(&h) => None,
+                    Some(h) => Some(format!("the {label} server at {h}")),
+                    None => Some(format!("the {label} server at an unknown address")),
+                },
+                None => Some(format!("the {label} server at an unknown address")),
+            };
+        }
+        // Conservative fallback for older brains without `disclosure.endpoints`:
+        // disclose a known remote URL, flag malformed URLs as unknown, and never
+        // assert an unreported self-hosted server stays on this computer.
+        return match base_url(&vendor).filter(|u| !u.trim().is_empty()) {
+            Some(url) => match parse_endpoint_host(&url) {
+                Some(h) if !is_loopback(&h) => Some(format!("the {label} server at {h}")),
+                Some(_) => Some(format!("the {label} server set in the brain's config")),
+                None => Some(format!("the {label} server at an unknown address")),
+            },
+            None => Some(format!("the {label} server set in the brain's config")),
+        };
+    }
+    let Some(company) = company(&vendor) else {
+        return Some(vendor); // unknown here: say what the brain said
+    };
+    match model_company(rest) {
+        Some(routed) if routed != company => Some(format!("{company} ({routed} model)")),
+        _ => Some(company.into()),
+    }
 }
 
 /// Who `spec` sends data to; None when it stays on this computer.
-/// `base_url`: a self-hosted vendor's address as the brain reads it (None:
-/// not known here).
+/// `base_url`: a self-hosted vendor's resolved address (None: not known here).
 pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -113,10 +230,11 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     }
     if let Some(label) = self_hosted(&vendor) {
         return match base_url(&vendor).filter(|u| !u.trim().is_empty()) {
-            Some(url) if is_loopback(host(url.trim())) => None,
-            Some(url) => Some(format!("the {label} server at {}", host(url.trim()))),
-            // Ollama, LM Studio, vLLM and Nemotron default to this computer.
-            None if vendor != "openai-compatible" => None,
+            Some(url) => match parse_endpoint_host(&url) {
+                Some(h) if is_loopback(&h) => None,
+                Some(h) => Some(format!("the {label} server at {h}")),
+                None => Some(format!("the {label} server at an unknown address")),
+            },
             None => Some(format!("the {label} server set in the brain's config")),
         };
     }
@@ -168,7 +286,7 @@ fn recipients_with_jobs(
     for (job, spec) in jobs {
         let name = match spec {
             None => "an unknown service".to_string(),
-            Some(spec) => match spec.and_then(|s| recipient(s, base_url)) {
+            Some(spec) => match spec.and_then(|s| recipient_for_job(s, created.endpoints.as_ref(), job, base_url)) {
                 Some(name) => name,
                 None => continue,
             },
@@ -220,8 +338,14 @@ mod tests {
             decider: Some(decider.into()),
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
+            endpoints: None,
             owner_proof: None,
         }
+    }
+
+    fn with_endpoints(mut c: SessionCreated, endpoints: SessionEndpoints) -> SessionCreated {
+        c.endpoints = Some(endpoints);
+        c
     }
 
     #[test]
@@ -248,13 +372,19 @@ mod tests {
             false,
         );
         assert_eq!(recipients(&c, &none), ["Anthropic", "OpenAI"]);
-        let local = created("ollama:qwen2.5vl:7b", "local", "off", false);
+        let local = with_endpoints(
+            created("ollama:qwen2.5vl:7b", "local", "off", false),
+            SessionEndpoints {
+                provider: Some("http://localhost:11434".into()),
+                ..Default::default()
+            },
+        );
         assert!(recipients(&local, &none).is_empty());
     }
 
     #[test]
     fn an_older_brain_that_does_not_say_is_named_as_unknown() {
-        let mut old = created("ollama:qwen2.5vl:7b", "local", "", false);
+        let mut old = created("fake:demo", "local", "", false);
         old.stt = None;
         old.voice_local = None;
         assert_eq!(
@@ -267,7 +397,13 @@ mod tests {
 
     #[test]
     fn offline_jobs_and_local_voice_are_not_named() {
-        let c = created("ollama:qwen2.5vl:7b", "local", "openai:gpt-4o-mini-transcribe", true);
+        let c = with_endpoints(
+            created("ollama:qwen2.5vl:7b", "local", "openai:gpt-4o-mini-transcribe", true),
+            SessionEndpoints {
+                provider: Some("http://127.0.0.1:11434".into()),
+                ..Default::default()
+            },
+        );
         assert_eq!(
             line(&c, &none),
             "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
@@ -277,6 +413,77 @@ mod tests {
             line(&off, &none),
             "hosted services the brain sends screen, text or audio to: OpenRouter (Google model) (planner)"
         );
+    }
+
+    #[test]
+    fn brain_reported_remote_self_hosted_endpoints_are_disclosed_even_without_client_env() {
+        let lo = |_: &str| Some("http://127.0.0.1:11434".to_string());
+        let remote = with_endpoints(
+            created(
+                "ollama:example",
+                "structured:vllm:qwen",
+                "openai-compatible:whisper",
+                false,
+            ),
+            SessionEndpoints {
+                provider: Some("https://gpu-box.example".into()),
+                decider: Some("https://safety-box.example:8443".into()),
+                stt: Some("https://stt-box.example".into()),
+            },
+        );
+        // Brain-reported endpoints override any client-side env var.
+        assert_eq!(
+            recipients(&remote, &lo),
+            [
+                "the Ollama server at gpu-box.example",
+                "the vLLM server at safety-box.example",
+                "the OpenAI-compatible server at stt-box.example",
+            ]
+        );
+        assert_eq!(
+            line(&remote, &none),
+            "hosted services the brain sends screen, text or audio to: \
+             the Ollama server at gpu-box.example (planner); \
+             the vLLM server at safety-box.example (safety check); \
+             the OpenAI-compatible server at stt-box.example (speech-to-text)"
+        );
+    }
+
+    #[test]
+    fn unknown_or_malformed_self_hosted_endpoints_never_default_to_loopback() {
+        let unknown = with_endpoints(
+            created("ollama:example", "nemotron", "off", false),
+            SessionEndpoints {
+                provider: Some("unknown".into()),
+                decider: Some("not-a-url".into()),
+                stt: None,
+            },
+        );
+        assert_eq!(
+            recipients(&unknown, &none),
+            [
+                "the Ollama server at an unknown address",
+                "the Nemotron server at an unknown address",
+            ]
+        );
+        // Missing self-hosted job in a brain's endpoints map also fails closed.
+        let omitted = with_endpoints(
+            created("ollama:example", "local", "off", false),
+            SessionEndpoints::default(),
+        );
+        assert_eq!(recipients(&omitted, &none), ["the Ollama server at an unknown address"]);
+    }
+
+    #[test]
+    fn older_brain_without_endpoints_never_claims_self_hosted_stays_local() {
+        let lo = |_: &str| Some("http://127.0.0.1:11434".to_string());
+        let old = created("ollama:qwen2.5vl:7b", "local", "off", false);
+        assert_eq!(recipients(&old, &none), ["the Ollama server set in the brain's config"]);
+        assert_eq!(recipients(&old, &lo), ["the Ollama server set in the brain's config"]);
+        let remote_env = |_: &str| Some("https://gpu-box.example/v1".to_string());
+        assert_eq!(recipients(&old, &remote_env), ["the Ollama server at gpu-box.example"]);
+        let bad_env = |_: &str| Some("not a valid url".to_string());
+        assert_eq!(recipients(&old, &bad_env), ["the Ollama server at an unknown address"]);
     }
 
     #[test]
@@ -304,12 +511,22 @@ mod tests {
         let lan = |_: &str| Some("http://gpu-box.lan:8000/v1".to_string());
         let lo = |_: &str| Some("http://127.0.0.1:11434".to_string());
         let v6 = |_: &str| Some("http://[::1]:8000/v1".to_string());
-        assert_eq!(recipient("nemotron", &none), None);
+        let v4mapped = |_: &str| Some("http://[::ffff:127.0.0.1]:8000/v1".to_string());
+        let bad = |_: &str| Some("gpu-box.lan:8000".to_string());
+        assert_eq!(
+            recipient("nemotron", &none).as_deref(),
+            Some("the Nemotron server set in the brain's config")
+        );
         assert_eq!(recipient("ollama:qwen2.5vl:7b", &lo), None);
         assert_eq!(recipient("vllm:x", &v6), None);
+        assert_eq!(recipient("vllm:x", &v4mapped), None);
         assert_eq!(
             recipient("nemotron", &lan).as_deref(),
             Some("the Nemotron server at gpu-box.lan")
+        );
+        assert_eq!(
+            recipient("ollama:x", &bad).as_deref(),
+            Some("the Ollama server at an unknown address")
         );
         assert_eq!(
             recipient("openai-compatible:x", &none).as_deref(),
