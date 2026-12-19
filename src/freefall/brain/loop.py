@@ -1868,7 +1868,7 @@ class Brain:
             if self.killswitch.stopped or self.interrupted.is_set():
                 return False
             f = self.ring.newest() or frame
-            sub = parse_line(line, width=f.width, height=f.height)
+            sub = parse_line(line, width=f.width, height=f.height, platform=self.cfg.platform)
             if not isinstance(sub, Command) or sub.verb == "point":
                 return False
             sub_index += 1
@@ -2132,7 +2132,13 @@ class Brain:
             elements=len(table) if table else 0,
         )
 
-        parser = LineParser(width=frame.width, height=frame.height, space=self.space, elements=table if table else None)
+        parser = LineParser(
+            width=frame.width,
+            height=frame.height,
+            space=self.space,
+            elements=table if table else None,
+            platform=self.cfg.platform,
+        )
         queue: asyncio.Queue = asyncio.Queue()
         n_cmds = 0
         watchers: list[asyncio.Task] = []

@@ -357,7 +357,13 @@ def _element_line(verb: str, verb_raw: str, verb_word: str, rest: str, raw: str,
 
 
 def parse_line(
-    line: str, *, width: int | None = None, height: int | None = None, index: int = 0, elements=None
+    line: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    platform: str | None = None,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
@@ -507,7 +513,11 @@ def parse_line(
     if verb == "press":
         if not tokens:
             return bad("press needs KEY[+KEY]")
-        combo = parse_combo(rest.replace(" ", "")) if "+" in rest else parse_combo(tokens[0])
+        combo = (
+            parse_combo(rest.replace(" ", ""), platform=platform)
+            if "+" in rest
+            else parse_combo(tokens[0], platform=platform)
+        )
         if combo is None:
             return bad(f"unknown key in {rest!r}")
         return Command("press", {"keys": combo}, raw, index)
@@ -522,7 +532,7 @@ def parse_line(
             if button not in {"left", "right", "middle"}:
                 return bad(f"unknown mouse button {tokens[1]!r}")
             return Command(verb, {"key": "mouse", "button": button, "modifier": False}, raw, index)
-        key = normalize_key(tokens[0])
+        key = normalize_key(tokens[0], platform=platform)
         if key is None:
             if verb == "release" and tokens[0].lower() == "all":
                 return Command("release", {"key": "all"}, raw, index)
@@ -646,6 +656,7 @@ class LineParser:
     prose: list[str] = field(default_factory=list)
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
+    platform: str | None = None  # session OS so Windows `delete` -> `forwarddelete` (#2273)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -678,11 +689,25 @@ class LineParser:
             line = rest
         if self.space == NORM1000:
             # Validate on the grid (0..1000 inclusive), then convert.
-            p = parse_line(line, width=GRID + 1, height=GRID + 1, index=self.count, elements=self.elements)
+            p = parse_line(
+                line,
+                width=GRID + 1,
+                height=GRID + 1,
+                index=self.count,
+                elements=self.elements,
+                platform=self.platform,
+            )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
         else:
-            p = parse_line(line, width=self.width, height=self.height, index=self.count, elements=self.elements)
+            p = parse_line(
+                line,
+                width=self.width,
+                height=self.height,
+                index=self.count,
+                elements=self.elements,
+                platform=self.platform,
+            )
         if p is None:
             if stripped:
                 self.prose.append(stripped)
@@ -692,9 +717,15 @@ class LineParser:
 
 
 def parse_all(
-    text: str, *, width: int | None = None, height: int | None = None, space: str = PIXELS, elements=None
+    text: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    space: str = PIXELS,
+    elements=None,
+    platform: str | None = None,
 ) -> list[Parsed]:
-    p = LineParser(width=width, height=height, space=space, elements=elements)
+    p = LineParser(width=width, height=height, space=space, elements=elements, platform=platform)
     return p.feed(text) + p.flush()
 
 

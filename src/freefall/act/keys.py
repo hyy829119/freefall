@@ -164,8 +164,13 @@ MODIFIER_FLAGS: dict[str, int] = {
 MODIFIERS = frozenset(MODIFIER_FLAGS)
 
 
-def normalize_key(name: str) -> str | None:
-    """Return the canonical key name, or None if unknown."""
+def normalize_key(name: str, *, platform: str | None = None) -> str | None:
+    """Return the canonical key name, or None if unknown.
+
+    When `platform` is given (the session's OS), follow that session rather
+    than the brain host's `sys.platform` (#2273): on Windows the literal
+    Delete key is `forwarddelete` while Backspace stays `delete` (0x08).
+    """
     k = name.strip().lower()
     if not k:
         return None
@@ -173,13 +178,14 @@ def normalize_key(name: str) -> str | None:
         return k
     # Keep the internal Quartz names stable across platforms. On Windows
     # the literal Delete key is forward delete, while Backspace remains 0x08.
-    if sys.platform == "win32" and k == "delete":
+    windows_keys = platform == "windows" if platform is not None else sys.platform == "win32"
+    if windows_keys and k == "delete":
         return "forwarddelete"
     k = ALIASES.get(k, k)
     return k if k in KEY_CODES else None
 
 
-def parse_combo(combo: str) -> list[str] | None:
+def parse_combo(combo: str, *, platform: str | None = None) -> list[str] | None:
     """ "cmd+shift+t" -> ["cmd", "shift", "t"]; None if any key is unknown."""
     text = combo.strip()
     if text == "+":
@@ -192,7 +198,7 @@ def parse_combo(combo: str) -> list[str] | None:
     for p in parts:
         if not p:
             return None
-        n = normalize_key(p)
+        n = normalize_key(p, platform=platform)
         if n is None:
             return None
         keys.append(n)
