@@ -29,6 +29,18 @@ pub const MK_LBUTTON: usize = 0x0001;
 pub const MK_RBUTTON: usize = 0x0002;
 pub const MK_MBUTTON: usize = 0x0010;
 
+/// Which window target resolution a background message uses: pointer messages
+/// hit-test under the cursor, key presses keep the thread's focus/caret/active
+/// window (so Enter stays on an active dialog), and typed text
+/// (`PlannedEvent::Unicode`, including its embedded newlines/tabs) may route
+/// into an editable child control (#1966).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyRoute {
+    Pointer,
+    Key,
+    Text,
+}
+
 /// One message to post. Mouse messages carry the global point; the backend
 /// finds the window under it, checks its owner and converts to client
 /// coordinates (wheel messages keep screen coordinates, as Windows does).
@@ -64,9 +76,10 @@ const MODIFIER_NAMES: [&str; 12] = [
     "fn",
 ];
 
-/// The messages for planned events. Mouse events need a point first (every
-/// planned click starts with a move); modifier keys are refused.
-pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
+/// The messages for planned events paired with their target routing kind.
+/// Mouse events need a point first (every planned click starts with a move);
+/// modifier keys are refused.
+pub fn routed_messages(events: &[PlannedEvent]) -> Result<Vec<(KeyRoute, Msg)>, String> {
     let mut out = Vec::new();
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
@@ -83,12 +96,15 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                     buttons &= !mk;
                     up
                 };
-                out.push(Msg::Mouse {
-                    msg,
-                    x,
-                    y,
-                    wparam: buttons,
-                });
+                out.push((
+                    KeyRoute::Pointer,
+                    Msg::Mouse {
+                        msg,
+                        x,
+                        y,
+                        wparam: buttons,
+                    },
+                ));
             }
             PlannedEvent::Scroll { dx, dy } => {
                 let (x, y) = at.ok_or("bad_command: no point for the scroll")?;
@@ -102,7 +118,7 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                     .ok_or("scroll distance exceeds the Windows wheel range")?;
                 for (msg, delta) in [(WM_MOUSEWHEEL, up), (WM_MOUSEHWHEEL, right)] {
                     if delta != 0 {
-                        out.push(Msg::Wheel { msg, x, y, delta });
+                        out.push((KeyRoute::Pointer, Msg::Wheel { msg, x, y, delta }));
                     }
                 }
             }
@@ -118,7 +134,7 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                             out.extend(
                                 keys::utf16_units(&c.to_string())
                                     .into_iter()
-                                    .map(|unit| Msg::Char { unit }),
+                                    .map(|unit| (KeyRoute::Key, Msg::Char { unit })),
                             );
                         }
                         continue;
@@ -129,23 +145,29 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 } else {
                     WM_KEYUP
                 };
-                out.push(Msg::Key { msg, vk });
+                out.push((KeyRoute::Key, Msg::Key { msg, vk }));
             }
             PlannedEvent::Unicode { text } => {
                 for piece in keys::typed(text) {
                     match piece {
                         keys::Typed::Key(vk) => {
-                            out.push(Msg::Key { msg: WM_KEYDOWN, vk });
-                            out.push(Msg::Key { msg: WM_KEYUP, vk });
+                            out.push((KeyRoute::Text, Msg::Key { msg: WM_KEYDOWN, vk }));
+                            out.push((KeyRoute::Text, Msg::Key { msg: WM_KEYUP, vk }));
                         }
-                        keys::Typed::Unit(unit) => out.push(Msg::Char { unit }),
+                        keys::Typed::Unit(unit) => out.push((KeyRoute::Text, Msg::Char { unit })),
                     }
                 }
             }
-            PlannedEvent::Sleep { ms } => out.push(Msg::Sleep { ms: *ms }),
+            PlannedEvent::Sleep { ms } => out.push((KeyRoute::Pointer, Msg::Sleep { ms: *ms })),
         }
     }
     Ok(out)
+}
+
+/// The messages for planned events. Mouse events need a point first (every
+/// planned click starts with a move); modifier keys are refused.
+pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
+    routed_messages(events).map(|v| v.into_iter().map(|(_, m)| m).collect())
 }
 
 /// lParam of a WM_KEYDOWN or WM_KEYUP: repeat count 1, the scan code, and
@@ -301,6 +323,53 @@ mod tests {
                 key(WM_KEYDOWN, keys::VK_TAB),
                 key(WM_KEYUP, keys::VK_TAB),
                 Msg::Char { unit: b'c' as u16 },
+            ]
+        );
+    }
+
+    #[test]
+    fn routed_messages_separates_key_presses_from_background_text() {
+        let ev = [
+            PlannedEvent::Unicode { text: "a\n".into() },
+            PlannedEvent::KeyDown { key: "return".into() },
+            PlannedEvent::KeyUp { key: "return".into() },
+            PlannedEvent::KeyDown { key: ";".into() },
+            PlannedEvent::KeyUp { key: ";".into() },
+        ];
+        let got = routed_messages(&ev).unwrap();
+        assert_eq!(
+            got,
+            vec![
+                (KeyRoute::Text, Msg::Char { unit: b'a' as u16 }),
+                (
+                    KeyRoute::Text,
+                    Msg::Key {
+                        msg: WM_KEYDOWN,
+                        vk: keys::VK_RETURN
+                    }
+                ),
+                (
+                    KeyRoute::Text,
+                    Msg::Key {
+                        msg: WM_KEYUP,
+                        vk: keys::VK_RETURN
+                    }
+                ),
+                (
+                    KeyRoute::Key,
+                    Msg::Key {
+                        msg: WM_KEYDOWN,
+                        vk: keys::VK_RETURN
+                    }
+                ),
+                (
+                    KeyRoute::Key,
+                    Msg::Key {
+                        msg: WM_KEYUP,
+                        vk: keys::VK_RETURN
+                    }
+                ),
+                (KeyRoute::Key, Msg::Char { unit: b';' as u16 }),
             ]
         );
     }

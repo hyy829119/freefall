@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{monitor, probe};
-use crate::background::{self, Msg};
+use crate::background::{self, KeyRoute, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
 
@@ -46,13 +46,21 @@ fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focused or caret child
-/// window (drilling into an editable child when it is a wrapper container),
-/// else the largest visible editable child belonging to the target (for
-/// example Windows 11 Notepad's `RichEditD2DPT`, #1966), else the thread's
-/// active window, else the topmost window. Every chosen handle must belong to
-/// the target.
+/// The target's key-focus window (used by accessibility to mark the window
+/// that receives background keys while another app is in front).
 pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
+    focus_window_for(target, false)
+}
+
+/// The target's control that takes keys or background text.
+///
+/// For key presses (`for_text == false`), keeps the thread's focused, caret,
+/// or active window (so Enter stays on an active dialog in the same process).
+/// For background text (`for_text == true`), drills through focused wrapper
+/// containers and falls back to the largest visible editable child belonging
+/// to the target (for example Windows 11 Notepad's `RichEditD2DPT`, #1966).
+/// Every chosen handle must belong to the target.
+fn focus_window_for(target: TargetBinding, for_text: bool) -> Result<HWND, String> {
     let windows = probe::windows();
     let top = winlist::paint_order(&windows, target)
         .last()
@@ -76,15 +84,24 @@ pub(super) fn focus_window(target: TargetBinding) -> Result<HWND, String> {
         } else {
             (0, 0, 0)
         };
-        let children = probe::child_windows(top);
-        let h = probe::hwnd(winlist::key_target(
-            focus,
-            caret,
-            active,
-            top.0 as isize,
-            target.pid,
-            &children,
-        ));
+        let h = if for_text {
+            let child_root = if active != 0 && owned_by(probe::hwnd(active), target) {
+                probe::hwnd(active)
+            } else {
+                top
+            };
+            let children = probe::child_windows(child_root);
+            probe::hwnd(winlist::text_target(
+                focus,
+                caret,
+                active,
+                top.0 as isize,
+                target.pid,
+                &children,
+            ))
+        } else {
+            probe::hwnd(winlist::key_target(focus, caret, active, top.0 as isize))
+        };
         if !owned_by(h, target) {
             return Err("off_target_window".into());
         }
@@ -98,9 +115,10 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
 }
 
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-    let msgs = background::messages(events)?;
-    let mut focus: Option<HWND> = None;
-    for m in msgs {
+    let msgs = background::routed_messages(events)?;
+    let mut key_focus: Option<HWND> = None;
+    let mut text_focus: Option<HWND> = None;
+    for (route, m) in msgs {
         match m {
             Msg::Mouse { msg, x, y, wparam } => {
                 let screen = POINT {
@@ -118,6 +136,8 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                     let _ = ScreenToClient(h, &mut client);
                 }
                 post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                key_focus = None;
+                text_focus = None;
             }
             Msg::Wheel { msg, x, y, delta } => {
                 let screen = POINT {
@@ -137,9 +157,11 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 )?;
             }
             Msg::Key { msg, vk } => {
-                let h = match focus {
+                let for_text = route == KeyRoute::Text;
+                let slot = if for_text { &mut text_focus } else { &mut key_focus };
+                let h = match *slot {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => *slot.insert(focus_window_for(target, for_text)?),
                 };
                 // SAFETY: a pure mapping call.
                 let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
@@ -147,9 +169,11 @@ fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static
                 post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
             }
             Msg::Char { unit } => {
-                let h = match focus {
+                let for_text = route == KeyRoute::Text;
+                let slot = if for_text { &mut text_focus } else { &mut key_focus };
+                let h = match *slot {
                     Some(h) => h,
-                    None => *focus.insert(focus_window(target)?),
+                    None => *slot.insert(focus_window_for(target, for_text)?),
                 };
                 post(h, background::WM_CHAR, unit as usize, 1)?;
             }
