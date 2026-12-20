@@ -9,9 +9,11 @@ keyboard line, activates it again and checks it is frontmost
 
 macOS uses LaunchServices (`lsappinfo`) and AppKit (with `/usr/bin/open -b`
 as fallback). Windows uses Win32 `GetForegroundWindow` / `SetForegroundWindow`
-(`WinFrontApp`, public #1834). Other platforms have no reader (`make_front_app`
-returns None): no target is recorded and keyboard lines go to whichever app has
-focus, as before.
+(`WinFrontApp`, public #1834) and tracks `(pid, hwnd)` so sibling windows in
+the same process are never mixed up and a closed/hidden/reassigned target
+window fails closed. Other platforms have no reader (`make_front_app` returns
+None): no target is recorded and keyboard lines go to whichever app has focus,
+as before.
 """
 
 from __future__ import annotations
@@ -35,6 +37,40 @@ _PID = re.compile(r'"pid"\s*=\s*(\d+)')
 # string) is not passed on.
 _BUNDLE = re.compile(r'"CFBundleIdentifier"\s*=\s*"([A-Za-z0-9][A-Za-z0-9.\-]*)"')
 _NAME = re.compile(r'"LSDisplayName"\s*=\s*"(.*)"\s*$', re.M)
+
+
+# Front target identity: process id on macOS (and simple fakes), `(pid, hwnd)`
+# on Windows so refocusing never mixes up sibling windows of the same process.
+FrontTarget = int | tuple[int, int]
+
+
+def target_pid(target: FrontTarget) -> int:
+    """Process id of a front target (`pid` or `(pid, hwnd)`)."""
+    return target[0] if isinstance(target, tuple) else target
+
+
+def read_front_target(front: FrontApp) -> FrontTarget | None:
+    """Read the frontmost target: exact `(pid, hwnd)` when the backend supports
+    `front_target()`, else `front_pid()`."""
+    reader = getattr(front, "front_target", None)
+    if callable(reader):
+        return reader()
+    return front.front_pid()
+
+
+def _activate_target(front: FrontApp, target: FrontTarget) -> bool:
+    activator = getattr(front, "activate_target", None)
+    if callable(activator):
+        return bool(activator(target))
+    return front.activate(target_pid(target))
+
+
+def _matches_target(front: FrontTarget | None, target: FrontTarget) -> bool:
+    if front is None:
+        return False
+    if isinstance(target, tuple):
+        return front == target
+    return target_pid(front) == target
 
 
 class FrontApp(Protocol):
@@ -112,28 +148,29 @@ class MacFrontApp:
 
 def bring_to_front(
     front: FrontApp,
-    pid: int,
+    target: FrontTarget,
     timeout_s: float = REFOCUS_TIMEOUT_S,
     poll_s: float = REFOCUS_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
 ) -> str | None:
-    """Bring `pid` to the front and wait until it is frontmost. Returns how it
-    got there ("already", "activate", "open") only once the frontmost app has
-    been read back as `pid`; None if it never was (activation declined or not
-    obeyed, and the `open -b` fallback did not bring it either)."""
-    if front.front_pid() == pid:
+    """Bring `target` (`pid` on macOS, `(pid, hwnd)` on Windows) to the front
+    and wait until it is frontmost. Returns how it got there ("already",
+    "activate", "open") only once the frontmost target has been read back as
+    `target`; None if it never was (activation declined or not obeyed, target
+    window unavailable, and the `open -b` fallback did not bring it either)."""
+    if _matches_target(read_front_target(front), target):
         return "already"
 
     def read_back() -> bool:
         for _ in range(max(1, round(timeout_s / poll_s))):
             sleep(poll_s)
-            if front.front_pid() == pid:
+            if _matches_target(read_front_target(front), target):
                 return True
         return False
 
-    if front.activate(pid) and read_back():
+    if _activate_target(front, target) and read_back():
         return "activate"
-    if front.open_app(pid) and read_back():
+    if front.open_app(target_pid(target)) and read_back():
         return "open"
     return None
 
@@ -252,18 +289,24 @@ class _Win32Api:
 
 
 class WinFrontApp:
-    """Windows frontmost-window reader and restorer for CLI confirmations (#1834)."""
+    """Windows frontmost-window reader and restorer for CLI confirmations (#1834).
+
+    `front_target()` returns `(pid, hwnd)` from a single observation and
+    `activate_target()` only activates that exact window, failing closed if the
+    window closed, became hidden, or changed process instead of falling back to
+    a sibling window of the same PID.
+    """
 
     def __init__(self, api: Any = None) -> None:
         self._api = api
-        self._last_hwnd: dict[int, int] = {}
 
     def _win(self) -> Any:
         if self._api is None:
             self._api = _Win32Api()
         return self._api
 
-    def front_pid(self) -> int | None:
+    def front_target(self) -> tuple[int, int] | None:
+        """The foreground window's `(pid, hwnd)` from one observation, or None."""
         try:
             api = self._win()
             hwnd = int(api.foreground_hwnd() or 0)
@@ -272,39 +315,49 @@ class WinFrontApp:
             pid = int(api.window_pid(hwnd) or 0)
             if pid <= 0:
                 return None
-            self._last_hwnd[pid] = hwnd
-            return pid
+            return (pid, hwnd)
         except Exception:
             return None
 
-    def _target_hwnd(self, api: Any, pid: int) -> int | None:
-        remembered = self._last_hwnd.get(pid)
-        if (
-            remembered
-            and api.is_window(remembered)
-            and api.is_visible(remembered)
-            and int(api.window_pid(remembered) or 0) == pid
-        ):
-            return remembered
-        for hwnd, wpid in api.visible_top_windows():
-            if wpid == pid and hwnd > 0:
-                return hwnd
-        return None
+    def front_pid(self) -> int | None:
+        target = self.front_target()
+        return target[0] if target is not None else None
+
+    def _activate_hwnd(self, api: Any, pid: int, hwnd: int) -> bool:
+        if api.is_iconic(hwnd):
+            api.restore_window(hwnd)
+        api.allow_foreground(pid)
+        ok = bool(api.set_foreground(hwnd))
+        if not ok:
+            api.bring_to_top(hwnd)
+            ok = bool(api.set_foreground(hwnd))
+        return ok
+
+    def activate_target(self, target: FrontTarget) -> bool:
+        """Activate an exact `(pid, hwnd)` target; fail closed if that window
+        is gone, hidden, or now owned by another process."""
+        if not isinstance(target, tuple):
+            return self.activate(target)
+        pid, hwnd = target
+        try:
+            if pid <= 0 or hwnd <= 0:
+                return False
+            api = self._win()
+            if not (api.is_window(hwnd) and api.is_visible(hwnd) and int(api.window_pid(hwnd) or 0) == pid):
+                return False
+            return self._activate_hwnd(api, pid, hwnd)
+        except Exception:
+            return False
 
     def activate(self, pid: int) -> bool:
         try:
+            if pid <= 0:
+                return False
             api = self._win()
-            hwnd = self._target_hwnd(api, pid)
+            hwnd = next((h for h, wpid in api.visible_top_windows() if wpid == pid and h > 0), None)
             if hwnd is None:
                 return False
-            if api.is_iconic(hwnd):
-                api.restore_window(hwnd)
-            api.allow_foreground(pid)
-            ok = bool(api.set_foreground(hwnd))
-            if not ok:
-                api.bring_to_top(hwnd)
-                ok = bool(api.set_foreground(hwnd))
-            return ok
+            return self._activate_hwnd(api, pid, hwnd)
         except Exception:
             return False
 

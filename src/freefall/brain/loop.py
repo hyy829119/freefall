@@ -20,7 +20,7 @@ from typing import Callable, TextIO, Protocol
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
 from ..act.executor import ExecResult, type_refusal
-from ..act.focus import FrontApp, bring_to_front
+from ..act.focus import FrontApp, FrontTarget, bring_to_front, read_front_target, target_pid
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
@@ -606,10 +606,10 @@ class Brain:
         # (`_retarget`). Until a keyboard line has been refocused,
         # `_refocus_due` is set.
         self._refocus_due = False
-        self._refocus_target: int | None = None
-        self._answered_in: int | None = None
+        self._refocus_target: FrontTarget | None = None
+        self._answered_in: FrontTarget | None = None
         # The target this line was refocused to; re-read right before the send.
-        self._send_to: int | None = None
+        self._send_to: FrontTarget | None = None
         # An approved click left the app the user answered in (the terminal)
         # in front for the whole retarget wait: the app it brings, if any,
         # is not known yet. The next keyboard line adopts an app that is
@@ -1401,7 +1401,7 @@ class Brain:
                 # last prompt in: then the terminal is still in front and
                 # the target recorded before stays. Not readable: no
                 # target, and the next keyboard line is refused.
-                front = await asyncio.to_thread(self.front_app.front_pid)
+                front = await asyncio.to_thread(read_front_target, self.front_app)
                 if front is None or front != self._answered_in:
                     self._refocus_target = front
                     self._target_pending = False
@@ -1413,10 +1413,10 @@ class Brain:
                 self._refocus_due = True
                 self._answered_in = None
         if self.front_app is not None:
-            self._answered_in = await asyncio.to_thread(self.front_app.front_pid)
+            self._answered_in = await asyncio.to_thread(read_front_target, self.front_app)
         return ok
 
-    async def _ask_to_adopt(self, cmd: Command, pid: int) -> str | None:
+    async def _ask_to_adopt(self, cmd: Command, adopt_target: FrontTarget) -> str | None:
         """A click is pending and an app that is neither the old target nor
         the terminal is in front: it may be the app the click brought, or one
         that came forward on its own (a Gatekeeper or update dialog). Ask the
@@ -1428,6 +1428,7 @@ class Brain:
         confirm = self.gate.confirm
         if confirm is None or self.cfg.app_client or self.front_app is None:
             return "adopt_cannot_ask"
+        pid = target_pid(adopt_target)
         bundle = await asyncio.to_thread(self.front_app.bundle_id, pid)
         if bundle is None:
             return "adopt_bundle_unknown"
@@ -1449,7 +1450,7 @@ class Brain:
             if not await self._ask_terminal(confirm, cmd, verdict):
                 return "adopt_declined"
             target, answered_in = self._refocus_target, self._answered_in
-            if self._target_pending or target != pid or answered_in is None or target == answered_in:
+            if self._target_pending or target != adopt_target or answered_in is None or target == answered_in:
                 return "adopt_changed"
             adopted = True
             return None
@@ -1488,7 +1489,7 @@ class Brain:
             else:
                 result = "target_is_terminal"
             return self._refuse_keys(cmd, result)
-        front = await asyncio.to_thread(self.front_app.front_pid)
+        front = await asyncio.to_thread(read_front_target, self.front_app)
         if self._target_pending:
             if front is None or front == answered_in:
                 return self._refuse_keys(cmd, "pending_terminal_in_front")
@@ -1502,7 +1503,7 @@ class Brain:
             # A yes for this app: the ask recorded it as the target (clearing
             # pending) and the app the user answered in.
             target, answered_in = self._refocus_target, self._answered_in
-            front = await asyncio.to_thread(self.front_app.front_pid)
+            front = await asyncio.to_thread(read_front_target, self.front_app)
             if front != target and front != answered_in:
                 return self._refuse_keys(cmd, "other_app_in_front")
             self._log("refocus", line=cmd.verb, result="adopted")
@@ -1524,7 +1525,7 @@ class Brain:
         target = self._send_to
         if target is None or self.front_app is None:
             return None
-        front = await asyncio.to_thread(self.front_app.front_pid)
+        front = await asyncio.to_thread(read_front_target, self.front_app)
         if front == target:
             return None
         self._refocus_due = True
@@ -1563,13 +1564,13 @@ class Brain:
             self._target_pending = True
             self._log("refocus", line=cmd.verb, result=result)
 
-    def _front_after_line(self) -> int | None:
+    def _front_after_line(self) -> FrontTarget | None:
         assert self.front_app is not None
         front = None
         for i in range(max(1, round(RETARGET_WAIT_S / RETARGET_POLL_S))):
             if i:
                 time.sleep(RETARGET_POLL_S)
-            front = self.front_app.front_pid()
+            front = read_front_target(self.front_app)
             if front is not None and front != self._answered_in:
                 return front
         return front
@@ -2781,7 +2782,7 @@ class Brain:
             front = await asyncio.to_thread(self.front_app.front_pid)
             if front is None:
                 return None
-            pids = {front} if self._refocus_target is None else {front, self._refocus_target}
+            pids = {front} if self._refocus_target is None else {front, target_pid(self._refocus_target)}
             bundles = {await asyncio.to_thread(self.front_app.bundle_id, pid) for pid in pids}
         except Exception:
             return None

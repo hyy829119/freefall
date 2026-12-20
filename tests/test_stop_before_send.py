@@ -74,13 +74,13 @@ class Sink(Executor):
         return await super().execute(cmd, frame)
 
 
-def build(hook=None, risk=0, confirm=None, app_client=False):
+def build(hook=None, risk=0, confirm=None, app_client=False, *, platform="macos"):
     clock = SessionClock()
     ring = FrameRing()
     ring.push(Frame(b"\xff\xd8jpeg", 1280, 831, clock.now(), display=DISPLAY))
     ks = KillSwitch()
     decider = FakeDecider({"risk": risk, "step_done": 0.9})
-    gate = Gate(decider, platform="macos", hook=hook, confirm=confirm, live=confirm is not None)
+    gate = Gate(decider, platform=platform, hook=hook, confirm=confirm, live=confirm is not None)
     sink = Sink(DryRunBackend(), clock, ks)
     brain = Brain(
         provider=FakeProvider(script='done "x"\n'),
@@ -90,7 +90,7 @@ def build(hook=None, risk=0, confirm=None, app_client=False):
         gate=gate,
         clock=clock,
         killswitch=ks,
-        config=BrainConfig(max_turns=1, platform="macos", app_client=app_client),
+        config=BrainConfig(max_turns=1, platform=platform, app_client=app_client),
         printer=lambda msg: None,
     )
     brain.table = parse_table(payload(FIELD))
