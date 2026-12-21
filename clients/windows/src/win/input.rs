@@ -388,11 +388,33 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
         }
         OpenTarget::App(app) => {
             let start_memo = probe::memo_start_time();
+            let pe_cache: std::cell::RefCell<std::collections::HashMap<String, Vec<String>>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
+            let pe_names = |path: &str| -> Vec<String> {
+                let key = path.to_ascii_lowercase();
+                pe_cache
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| read_pe_version_names(path))
+                    .clone()
+            };
+            let finish_existing = |found: winlist::AppWindowMatch| -> Result<OpenOutcome, String> {
+                if bring_front {
+                    bring_window_to_front(probe::hwnd(found.hwnd), found.iconic);
+                    sleep_interruptible(Duration::from_millis(120), input_at_start, true)?;
+                }
+                Ok(OpenOutcome {
+                    via: "shell",
+                    kind: Some("app"),
+                    opened_app: bring_front.then(|| app_display_name(&found.image_path)).flatten(),
+                })
+            };
+
             let raws = probe::raw_windows();
 
             // Layer 1: Generic browser request ("browser", "default browser", "浏览器")
-            // resolves dynamically via Windows UserChoice registry, never a hardcoded browser list.
-            if open_target::is_generic_browser_request(&app) {
+            // resolves dynamically via Windows UserChoice registry (never in Private mode).
+            if private_target.is_none() && open_target::is_generic_browser_request(&app) {
                 let default_exe = default_browser_exe();
                 let default_str = default_exe.as_ref().map(|p| p.to_string_lossy().into_owned());
                 let query = winlist::AppWindowQuery {
@@ -402,20 +424,11 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
                     },
                     install_exe_paths: default_str.iter().cloned().collect(),
                     display_names: Vec::new(),
-                    private_target,
+                    private_target: None,
                 };
-                if let Some(found) =
-                    winlist::find_app_window(&raws, &query, &probe::image_path, &start_memo, &read_pe_version_names)
+                if let Some(found) = winlist::find_app_window(&raws, &query, &probe::image_path, &start_memo, &pe_names)
                 {
-                    if bring_front {
-                        bring_window_to_front(probe::hwnd(found.hwnd), found.iconic);
-                        sleep_interruptible(Duration::from_millis(120), input_at_start, true)?;
-                    }
-                    return Ok(OpenOutcome {
-                        via: "shell",
-                        kind: Some("app"),
-                        opened_app: bring_front.then(|| app_display_name(Some(&found.image_path), &app)),
-                    });
+                    return finish_existing(found);
                 }
                 // SAFETY: read-only foreground query.
                 let before_fg = unsafe { GetForegroundWindow() }.0 as isize;
@@ -423,11 +436,13 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
                 if !shell_open(w!("open"), launch_target) {
                     return Err(format!("open_not_found: app {app:?} not found"));
                 }
-                let matched = wait_for_launched_window(&query, before_fg, bring_front, input_at_start)?;
+                let matched = wait_for_launched_window(&query, before_fg, bring_front, input_at_start, &pe_names)?;
                 return Ok(OpenOutcome {
                     via: "shell",
                     kind: Some("app"),
-                    opened_app: bring_front.then(|| app_display_name(matched.as_deref(), &app)),
+                    opened_app: bring_front
+                        .then(|| matched.as_deref().and_then(app_display_name))
+                        .flatten(),
                 });
             }
 
@@ -439,22 +454,10 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
                 display_names: Vec::new(),
                 private_target,
             };
-            if let Some(found) = winlist::find_app_window(
-                &raws,
-                &fast_query,
-                &probe::image_path,
-                &start_memo,
-                &read_pe_version_names,
-            ) {
-                if bring_front {
-                    bring_window_to_front(probe::hwnd(found.hwnd), found.iconic);
-                    sleep_interruptible(Duration::from_millis(120), input_at_start, true)?;
-                }
-                return Ok(OpenOutcome {
-                    via: "shell",
-                    kind: Some("app"),
-                    opened_app: bring_front.then(|| app_display_name(Some(&found.image_path), &app)),
-                });
+            if let Some(found) =
+                winlist::find_app_window(&raws, &fast_query, &probe::image_path, &start_memo, &pe_names)
+            {
+                return finish_existing(found);
             }
 
             // Layer 2b + 3: Dynamic local discovery across Start Menu `.lnk`, Desktop `.lnk`,
@@ -489,22 +492,10 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
                 display_names,
                 private_target,
             };
-            if let Some(found) = winlist::find_app_window(
-                &raws,
-                &full_query,
-                &probe::image_path,
-                &start_memo,
-                &read_pe_version_names,
-            ) {
-                if bring_front {
-                    bring_window_to_front(probe::hwnd(found.hwnd), found.iconic);
-                    sleep_interruptible(Duration::from_millis(120), input_at_start, true)?;
-                }
-                return Ok(OpenOutcome {
-                    via: "shell",
-                    kind: Some("app"),
-                    opened_app: bring_front.then(|| app_display_name(Some(&found.image_path), &app)),
-                });
+            if let Some(found) =
+                winlist::find_app_window(&raws, &full_query, &probe::image_path, &start_memo, &pe_names)
+            {
+                return finish_existing(found);
             }
 
             // Capture foreground HWND before launching so Drive mode can detect a new window.
@@ -535,29 +526,26 @@ fn open_target_windows(name: &str, mode: Mode, private_target: Option<TargetBind
                 return Err(format!("open_not_found: app {app:?} not found"));
             }
 
-            let matched = wait_for_launched_window(&full_query, before_fg, bring_front, input_at_start)?;
+            let matched = wait_for_launched_window(&full_query, before_fg, bring_front, input_at_start, &pe_names)?;
             Ok(OpenOutcome {
                 via: "shell",
                 kind: Some("app"),
-                opened_app: bring_front.then(|| app_display_name(matched.as_deref(), &app)),
+                opened_app: bring_front
+                    .then(|| matched.as_deref().and_then(app_display_name))
+                    .flatten(),
             })
         }
     }
 }
 
-fn app_display_name(image_path: Option<&str>, fallback: &str) -> String {
-    if let Some(path) = image_path {
-        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
-        let stem = file
-            .strip_suffix(".exe")
-            .or_else(|| file.strip_suffix(".EXE"))
-            .unwrap_or(file)
-            .trim();
-        if !stem.is_empty() && stem.len() <= 256 && !stem.chars().any(char::is_control) {
-            return stem.to_string();
-        }
-    }
-    fallback.trim().chars().take(256).collect()
+fn app_display_name(image_path: &str) -> Option<String> {
+    let file = image_path.rsplit(['\\', '/']).next().unwrap_or(image_path);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file)
+        .trim();
+    (!stem.is_empty() && stem.len() <= 256 && !stem.chars().any(char::is_control)).then(|| stem.to_string())
 }
 
 fn sleep_interruptible(duration: Duration, input_at_start: u64, interrupt_on_input: bool) -> Result<(), String> {
@@ -621,11 +609,16 @@ fn wait_for_launched_window(
     before_fg: isize,
     bring_front: bool,
     input_at_start: u64,
+    pe_names: &dyn Fn(&str) -> Vec<String>,
 ) -> Result<Option<String>, String> {
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOOLWINDOW};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
 
     let self_pid = std::process::id();
-    let deadline = Instant::now() + Duration::from_millis(2500);
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(2500);
     while Instant::now() < deadline {
         let count = monitor::user_input_count();
         if count == u64::MAX {
@@ -636,27 +629,44 @@ fn wait_for_launched_window(
         }
         let raws = probe::raw_windows();
         let start_memo = probe::memo_start_time();
-        if let Some(found) =
-            winlist::find_app_window(&raws, query, &probe::image_path, &start_memo, &read_pe_version_names)
-        {
+        if let Some(found) = winlist::find_app_window(&raws, query, &probe::image_path, &start_memo, pe_names) {
             if bring_front {
                 bring_window_to_front(probe::hwnd(found.hwnd), found.iconic);
             }
             sleep_interruptible(Duration::from_millis(180), input_at_start, bring_front)?;
             return Ok(Some(found.image_path));
         }
-        if bring_front && query.private_target.is_none() {
-            // SAFETY: read-only foreground & style queries.
+        // Fallback: if a real-sized non-shell foreground window appears after a
+        // brief grace period, finish waiting without leaking its unverified name.
+        if bring_front && query.private_target.is_none() && started.elapsed() >= Duration::from_millis(300) {
+            // SAFETY: read-only foreground, style, and bounds queries.
             let fg = unsafe { GetForegroundWindow() };
             let fg_raw = fg.0 as isize;
             if fg_raw != 0 && fg_raw != before_fg {
                 let (fg_pid, _) = probe::owner_of(fg);
-                // SAFETY: read-only window style query.
-                let ex = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
+                let mut rect = RECT::default();
+                let (ex, vis, iconic, has_rect) = unsafe {
+                    (
+                        GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32,
+                        IsWindowVisible(fg).as_bool(),
+                        IsIconic(fg).as_bool(),
+                        GetWindowRect(fg, &mut rect).is_ok(),
+                    )
+                };
                 let is_tool = ex & WS_EX_TOOLWINDOW.0 != 0;
-                if fg_pid != 0 && fg_pid != self_pid && !is_tool && !winlist::is_shell_window(&probe::class_name(fg)) {
+                let large_enough = has_rect
+                    && rect.right.saturating_sub(rect.left) >= 64
+                    && rect.bottom.saturating_sub(rect.top) >= 64;
+                if fg_pid != 0
+                    && fg_pid != self_pid
+                    && vis
+                    && !iconic
+                    && large_enough
+                    && !is_tool
+                    && !winlist::is_shell_window(&probe::class_name(fg))
+                {
                     sleep_interruptible(Duration::from_millis(180), input_at_start, bring_front)?;
-                    return Ok(probe::image_path(fg_pid));
+                    return Ok(None);
                 }
             }
         }
@@ -811,18 +821,28 @@ fn resolve_shortcut_info(lnk: &std::path::Path) -> Option<crate::open_target::Ln
 }
 
 fn collect_lnk_entries(roots: Vec<std::path::PathBuf>, max_depth: usize) -> Vec<(String, std::path::PathBuf)> {
+    const MAX_DIRS: usize = 512;
+    const MAX_ENTRIES: usize = 4096;
+
     let mut stack: Vec<(std::path::PathBuf, usize)> = roots.into_iter().rev().map(|r| (r, 0)).collect();
     let mut seen_stems: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut visited_dirs: usize = 0;
+    let mut visited_entries: usize = 0;
     while let Some((dir, depth)) = stack.pop() {
-        if depth > max_depth {
+        if depth > max_depth || visited_dirs >= MAX_DIRS || visited_entries >= MAX_ENTRIES {
             continue;
         }
+        visited_dirs += 1;
         let Ok(read) = std::fs::read_dir(&dir) else { continue };
         for entry in read.flatten() {
+            visited_entries += 1;
+            if visited_entries > MAX_ENTRIES {
+                break;
+            }
             let Ok(ft) = entry.file_type() else { continue };
             let path = entry.path();
-            if ft.is_dir() && !ft.is_symlink() {
+            if ft.is_dir() && !ft.is_symlink() && depth < max_depth {
                 stack.push((path, depth + 1));
             } else if ft.is_file()
                 && path
@@ -857,7 +877,7 @@ fn find_shortcut(app: &str) -> Option<(String, std::path::PathBuf)> {
         return Some(hit);
     }
 
-    // 2. Desktop shortcuts (portable / desktop-only installations).
+    // 2. Desktop top-level shortcuts only (depth 0; never recurse into user folders).
     let mut desktop = Vec::new();
     if let Some(up) = std::env::var_os("USERPROFILE") {
         desktop.push(PathBuf::from(up).join("Desktop"));
@@ -865,7 +885,7 @@ fn find_shortcut(app: &str) -> Option<(String, std::path::PathBuf)> {
     if let Some(pub_dir) = std::env::var_os("PUBLIC") {
         desktop.push(PathBuf::from(pub_dir).join("Desktop"));
     }
-    let desktop_entries = collect_lnk_entries(desktop, 2);
+    let desktop_entries = collect_lnk_entries(desktop, 0);
     crate::open_target::pick_shortcut(&desktop_entries, app)
 }
 

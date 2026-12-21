@@ -281,9 +281,24 @@ pub fn is_script_proxy_exe(file_name: &str) -> bool {
     )
 }
 
-/// Extract a concrete `.exe` path from a Windows registry `shell\open\command`
-/// or `App Paths` value (handling quoted paths, unquoted paths containing spaces
-/// before `.exe`, and `%ENV%` placeholders). Refuses shell/script proxies and
+/// True when `path` is a safe local Windows drive path (`C:\...` or `C:/...`),
+/// rejecting UNC network shares (`\\server\share\...`), NT device paths
+/// (`\\?\...`, `\\.\...`), relative paths, and `..` traversal segments.
+pub fn is_local_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || !matches!(bytes[2], b'\\' | b'/') {
+        return false;
+    }
+    if path.starts_with(r"\\") || path.starts_with("//") {
+        return false;
+    }
+    !path.split(['\\', '/']).any(|seg| seg == "..")
+}
+
+/// Extract a concrete local `.exe` path from a Windows registry
+/// `shell\open\command` or `App Paths` value (handling quoted paths, unquoted
+/// paths containing spaces before `.exe`, and `%ENV%` placeholders). Refuses
+/// UNC/device/relative paths, traversal segments, shell/script proxies, and
 /// malformed/unexpanded values.
 pub fn parse_command_exe(cmd_line: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let trimmed = cmd_line.trim();
@@ -303,7 +318,11 @@ pub fn parse_command_exe(cmd_line: &str, env: &dyn Fn(&str) -> Option<String>) -
     }
     let expanded = expand_env_vars(raw, env);
     let expanded = expanded.trim();
-    if expanded.is_empty() || expanded.contains('%') || expanded.chars().any(char::is_control) {
+    if expanded.is_empty()
+        || expanded.contains('%')
+        || expanded.chars().any(char::is_control)
+        || !is_local_drive_path(expanded)
+    {
         return None;
     }
     let file = expanded.rsplit(['\\', '/']).next().unwrap_or(expanded).trim();
@@ -379,36 +398,65 @@ pub fn running_process_names(name: &str) -> &'static [&'static str] {
     }
 }
 
+/// Split a Windows command-line argument string into quote-aware tokens so
+/// `--processStart` inside another option's quoted value is never misinterpreted.
+fn split_win_args(args: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut has_token = false;
+    for ch in args.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has_token = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 /// Extract the target GUI executable named by a Squirrel/Electron launcher
-/// argument list such as `--processStart Discord.exe` or
-/// `--processStart="Slack.exe"`.
+/// argument list such as `--processStart Discord.exe`,
+/// `--processStart "My App.exe"`, or `--processStart="Slack.exe"`.
 pub fn squirrel_process_start(args: &str) -> Option<String> {
-    let mut rest = args.trim();
-    while !rest.is_empty() {
-        let lower = rest.to_ascii_lowercase();
-        if let Some(idx) = lower.find("--processstart") {
-            let after = &rest[idx + "--processstart".len()..];
-            let value_part = if let Some(eq) = after.strip_prefix('=') {
-                eq.trim_start()
-            } else if after.starts_with(char::is_whitespace) {
-                after.trim_start()
-            } else {
-                rest = after;
-                continue;
-            };
-            let token = if let Some(q) = value_part.strip_prefix('"') {
-                q.split('"').next().unwrap_or("")
-            } else {
-                value_part.split_whitespace().next().unwrap_or("")
-            };
-            let file = token.rsplit(['\\', '/']).next().unwrap_or(token).trim();
-            if file.to_ascii_lowercase().ends_with(".exe") && file.len() > 4 && !is_script_proxy_exe(file) {
+    let tokens = split_win_args(args);
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i].trim();
+        let low = tok.to_ascii_lowercase();
+        let candidate = if low == "--processstart" {
+            i += 1;
+            tokens.get(i).map(String::as_str)
+        } else {
+            tok.get(..15)
+                .filter(|p| p.eq_ignore_ascii_case("--processstart="))
+                .map(|_| &tok[15..])
+        };
+        if let Some(raw) = candidate {
+            let file = raw.rsplit(['\\', '/']).next().unwrap_or(raw).trim();
+            if file.to_ascii_lowercase().ends_with(".exe")
+                && file.len() > 4
+                && !file.chars().any(char::is_control)
+                && !is_script_proxy_exe(file)
+            {
                 return Some(file.to_string());
             }
-            rest = after;
-        } else {
-            break;
         }
+        i += 1;
     }
     None
 }
@@ -476,18 +524,35 @@ pub fn is_launcher_stub_exe(file_name: &str) -> bool {
 }
 
 fn split_win_path(path: &str) -> Option<Vec<String>> {
-    let norm = path.trim().replace('/', "\\");
+    let trimmed_raw = path.trim();
+    if !is_local_drive_path(trimmed_raw) {
+        return None;
+    }
+    let norm = trimmed_raw.replace('/', "\\");
     let trimmed = norm.trim_end_matches('\\');
     let parts: Vec<String> = trimmed
         .split('\\')
         .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s.to_lowercase())
         .collect();
     // Require a drive root (`c:`, ...) and at least one directory + filename.
-    if parts.len() < 3 || parts[0].len() != 2 || !parts[0].ends_with(':') {
+    if parts.len() < 3 {
         return None;
     }
     Some(parts)
+}
+
+/// True when `file_name` is an auxiliary maintenance/crash binary inside an
+/// app's directory tree that Tier 2 install-root matching should never mistake
+/// for the application's main GUI window.
+fn is_auxiliary_maintenance_exe(file_name: &str) -> bool {
+    let low = file_name.to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    stem.starts_with("unins")
+        || stem.contains("uninstall")
+        || stem.contains("crashpad")
+        || stem.contains("crashreport")
+        || stem.contains("crash_report")
 }
 
 /// True when `dir_parts` (normalized lowercase components starting with drive
@@ -545,8 +610,8 @@ pub fn same_install_root(candidate_exe: &str, running_exe: &str) -> bool {
     if is_shared_container_dir(cand_dir) || is_shared_container_dir(run_dir) {
         return false;
     }
-    // Never match a running script/system host as the target app.
-    if is_script_proxy_exe(run_file) {
+    // Never match a running script/system host or uninstaller/crash reporter as the target app.
+    if is_script_proxy_exe(run_file) || is_auxiliary_maintenance_exe(run_file) {
         return false;
     }
     if !run_dir.starts_with(cand_dir) {
@@ -613,29 +678,38 @@ pub fn pick_shortcut<P: Clone>(entries: &[(String, P)], app: &str) -> Option<(St
     None
 }
 
-/// True when a running executable's local PE `VS_VERSION_INFO` display string
-/// (`ProductName` or `FileDescription`) matches `query`.
+/// Strength of a local PE `VS_VERSION_INFO` display-name match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayNameMatch {
+    /// Exact case-insensitive or compact-alphanumeric match (`"WPS Office"` == `"WPSOffice"`).
+    Exact,
+    /// Word-boundary prefix match (`"WPS"` -> `"WPS Office"`).
+    Prefix,
+}
+
+/// Classify how a running executable's local PE `VS_VERSION_INFO` display
+/// string (`ProductName` or `FileDescription`) matches `query`.
 ///
 /// Skips generic Windows OS umbrella strings (`"Microsoft® Windows® Operating System"`)
 /// so `open "Microsoft"` cannot match arbitrary system utilities.
-pub fn display_name_matches(meta: &str, query: &str) -> bool {
+pub fn display_name_match_kind(meta: &str, query: &str) -> Option<DisplayNameMatch> {
     let meta_low = meta.trim().to_lowercase();
     let query_raw = query.trim().to_lowercase();
     let query_low = query_raw.strip_suffix(".exe").unwrap_or(&query_raw).trim();
     if meta_low.is_empty() || query_low.is_empty() {
-        return false;
+        return None;
     }
     // Generic OS umbrella string shared by every inbox Windows binary.
     if meta_low.contains("windows") && meta_low.contains("operating system") {
-        return false;
+        return None;
     }
     if meta_low == query_low {
-        return true;
+        return Some(DisplayNameMatch::Exact);
     }
     let meta_compact = compact_alnum(&meta_low);
     let query_compact = compact_alnum(query_low);
     if !query_compact.is_empty() && meta_compact == query_compact {
-        return true;
+        return Some(DisplayNameMatch::Exact);
     }
     let allow_prefix = query_low.chars().count() >= 3 || (!query_low.is_ascii() && query_low.chars().count() >= 2);
     if allow_prefix
@@ -645,9 +719,14 @@ pub fn display_name_matches(meta: &str, query: &str) -> bool {
             .next()
             .is_some_and(|c| c.is_whitespace() || matches!(c, '-' | '_' | '(' | '（' | '®' | '™'))
     {
-        return true;
+        return Some(DisplayNameMatch::Prefix);
     }
-    false
+    None
+}
+
+/// Convenience boolean wrapper around [`display_name_match_kind`].
+pub fn display_name_matches(meta: &str, query: &str) -> bool {
+    display_name_match_kind(meta, query).is_some()
 }
 
 /// Extract `ProductName` and `FileDescription` strings from a PE32 or PE32+
@@ -696,7 +775,10 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
     if num_sections == 0 || num_sections > MAX_SECTIONS || !(120..=4096).contains(&opt_size) {
         return Vec::new();
     }
-    let Some(opt) = read_exact_at(reader, pe_off + 24, opt_size) else {
+    let Some(opt_off) = pe_off.checked_add(24) else {
+        return Vec::new();
+    };
+    let Some(opt) = read_exact_at(reader, opt_off, opt_size) else {
         return Vec::new();
     };
     let (num_rva_off, data_dir_off) = match u16_le(&opt, 0) {
@@ -717,7 +799,9 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
         return Vec::new();
     }
 
-    let sec_table_off = pe_off + 24 + opt_size as u64;
+    let Some(sec_table_off) = opt_off.checked_add(opt_size as u64) else {
+        return Vec::new();
+    };
     let Some(sec_bytes) = read_exact_at(reader, sec_table_off, num_sections * 40) else {
         return Vec::new();
     };
@@ -735,7 +819,7 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
             if rva >= vaddr {
                 let delta = rva - vaddr;
                 if delta < span && delta < rsize {
-                    return Some(u64::from(rptr) + u64::from(delta));
+                    return u64::from(rptr).checked_add(u64::from(delta));
                 }
             }
         }
@@ -745,13 +829,19 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
     let Some(rsrc_base) = rva_to_off(rsrc_rva) else {
         return Vec::new();
     };
-    let read_dir = |r: &mut R, dir_off: u64| -> Option<Vec<(u32, u32)>> {
+    let read_dir = |r: &mut R, dir_off: u64, id_only: bool| -> Option<Vec<(u32, u32)>> {
         let hdr = read_exact_at(r, dir_off, 16)?;
         let named = u16_le(&hdr, 12)? as usize;
         let by_id = u16_le(&hdr, 14)? as usize;
-        let total = named.saturating_add(by_id).min(MAX_DIR_ENTRIES);
-        let raw = read_exact_at(r, dir_off + 16, total * 8)?;
-        let mut entries = Vec::with_capacity(total);
+        let (skip_bytes, count) = if id_only {
+            // Skip named entries directly so >256 named resource types never hide RT_VERSION.
+            ((named as u64).checked_mul(8)?, by_id.min(MAX_DIR_ENTRIES))
+        } else {
+            (0u64, named.saturating_add(by_id).min(MAX_DIR_ENTRIES))
+        };
+        let entries_off = dir_off.checked_add(16)?.checked_add(skip_bytes)?;
+        let raw = read_exact_at(r, entries_off, count * 8)?;
+        let mut entries = Vec::with_capacity(count);
         for e in raw.chunks_exact(8) {
             entries.push((u32_le(e, 0)?, u32_le(e, 4)?));
         }
@@ -759,7 +849,7 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
     };
 
     // Level 1: resource type == RT_VERSION (16).
-    let Some(l1) = read_dir(reader, rsrc_base) else {
+    let Some(l1) = read_dir(reader, rsrc_base, true) else {
         return Vec::new();
     };
     let Some(&(_, ver_sub)) = l1
@@ -768,16 +858,20 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let l2_off = rsrc_base + u64::from(ver_sub & 0x7FFF_FFFF);
-    let Some(l2) = read_dir(reader, l2_off) else {
+    let Some(l2_off) = rsrc_base.checked_add(u64::from(ver_sub & 0x7FFF_FFFF)) else {
+        return Vec::new();
+    };
+    let Some(l2) = read_dir(reader, l2_off, false) else {
         return Vec::new();
     };
     // Level 2: version resource ID (normally 1); walk first subdirectory.
     let Some(&(_, lang_sub)) = l2.iter().find(|&&(_, off)| (off & 0x8000_0000) != 0) else {
         return Vec::new();
     };
-    let l3_off = rsrc_base + u64::from(lang_sub & 0x7FFF_FFFF);
-    let Some(l3) = read_dir(reader, l3_off) else {
+    let Some(l3_off) = rsrc_base.checked_add(u64::from(lang_sub & 0x7FFF_FFFF)) else {
+        return Vec::new();
+    };
+    let Some(l3) = read_dir(reader, l3_off, false) else {
         return Vec::new();
     };
 
@@ -787,7 +881,9 @@ pub fn pe_version_names<R: Read + Seek>(reader: &mut R) -> Vec<String> {
         .filter(|&&(_, off)| (off & 0x8000_0000) == 0)
         .take(MAX_LANGUAGES)
     {
-        let entry_off = rsrc_base + u64::from(data_entry_rel);
+        let Some(entry_off) = rsrc_base.checked_add(u64::from(data_entry_rel)) else {
+            continue;
+        };
         let Some(entry) = read_exact_at(reader, entry_off, 16) else {
             continue;
         };
@@ -991,6 +1087,7 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
     }
 
     let mut link_info_target: Option<String> = None;
+    let mut link_info_lossy_ansi = false;
     if flags & HAS_LINK_INFO != 0 {
         let info_size = read_u32(pos)? as usize;
         if info_size < 4 {
@@ -1029,7 +1126,11 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
                         let suffix = (suffix_off >= hdr_size)
                             .then(|| info.get(suffix_off..).and_then(read_cstr))
                             .flatten();
-                        link_info_target = Some(join_local_and_suffix(base, suffix));
+                        let joined = join_local_and_suffix(base, suffix);
+                        // Non-UTF-8 legacy codepage bytes (e.g. GBK/Shift-JIS) decode with U+FFFD;
+                        // remember so we prefer a lossless UTF-16LE EnvironmentVariableDataBlock if present.
+                        link_info_lossy_ansi = joined.contains('\u{FFFD}');
+                        link_info_target = Some(joined);
                     }
                 }
             }
@@ -1090,7 +1191,8 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
     }
 
     let mut env_target: Option<String> = None;
-    if link_info_target.is_none() {
+    let mut env_target_utf16 = false;
+    if link_info_target.is_none() || link_info_lossy_ansi {
         // Scan ExtraData blocks for EnvironmentVariableDataBlock (788 bytes: 8 header + 260 ANSI + 520 UTF-16).
         while pos + 4 <= bytes.len() {
             let Some(block_size) = read_u32(pos).map(|v| v as usize) else {
@@ -1112,6 +1214,7 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
                         && let Some(s) = read_utf16_cstr(&block[8 + 260..])
                     {
                         env_target = Some(s);
+                        env_target_utf16 = true;
                         break;
                     }
                     if let Some(s) = read_cstr(&block[8..8 + 260]) {
@@ -1124,13 +1227,46 @@ pub fn parse_lnk(bytes: &[u8]) -> Option<LnkInfo> {
         }
     }
 
-    let target = link_info_target.or(env_target).or(relative_path)?;
+    let target = if link_info_lossy_ansi && env_target_utf16 {
+        env_target.or(link_info_target)
+    } else {
+        link_info_target.or(env_target).or(relative_path)
+    }?;
     Some(LnkInfo { target, arguments })
 }
 
 /// Convenience wrapper returning only the target path from a `.lnk` file.
 pub fn parse_lnk_target(bytes: &[u8]) -> Option<String> {
     parse_lnk(bytes).map(|info| info.target)
+}
+
+fn is_reserved_dos_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Resolve `name` into a safe `OpenTarget` using an injected `is_dir` check.
@@ -1164,7 +1300,10 @@ pub fn resolve(name: &str, home: &Path, is_dir: &dyn Fn(&Path) -> bool) -> Resul
     if (as_path.is_absolute() || trimmed.starts_with('~')) && is_dir(&as_path) {
         return Ok(OpenTarget::Folder(as_path));
     }
-    if trimmed.contains(['/', '\\', ':', ';', '&', '|', '`', '$', '%', '^', '>', '<', '"', '\''])
+    if trimmed.len() > 128
+        || trimmed.ends_with('.')
+        || is_reserved_dos_device_name(trimmed)
+        || trimmed.contains(['/', '\\', ':', ';', '&', '|', '`', '$', '%', '^', '>', '<', '"', '\''])
         || trimmed.contains("..")
     {
         return Err("bad_command: open target is not an existing folder or app name".into());
@@ -1568,5 +1707,137 @@ mod tests {
         assert_eq!(pick_shortcut(&entries, "360安全").map(|(_, p)| p), Some("360.lnk"));
         // Uninstaller never selected unless asked.
         assert_eq!(pick_shortcut(&[("Uninstall Zoom".to_string(), "u.lnk")], "Zoom"), None);
+    }
+
+    #[test]
+    fn round1_to_round3_security_parser_and_ambiguity_edge_cases() {
+        let env = |_: &str| None;
+        // UNC shares, NT device prefixes, relative paths, and traversal are rejected.
+        assert_eq!(parse_command_exe(r#""\\attacker\share\browser.exe" "%1""#, &env), None);
+        assert_eq!(parse_command_exe(r#""\\?\C:\Apps\browser.exe" "%1""#, &env), None);
+        assert_eq!(parse_command_exe(r#"browser.exe "%1""#, &env), None);
+        assert_eq!(parse_command_exe(r#""C:\Apps\..\Windows\evil.exe" "%1""#, &env), None);
+
+        // DOS reserved device names and trailing dots are refused by resolve().
+        let home = Path::new("/tmp/home");
+        for bad in ["CON", "nul", "NUL.exe", "COM1", "LPT9", "Notepad."] {
+            assert!(resolve(bad, home, &|_| false).is_err(), "{bad} must be refused");
+        }
+
+        // Quote-aware Squirrel --processStart ignores flags inside quoted values.
+        assert_eq!(
+            squirrel_process_start(r#"--note="--processStart Fake.exe" --processStart "My App.exe""#).as_deref(),
+            Some("My App.exe")
+        );
+        assert_eq!(
+            squirrel_process_start(r#"--processStart="Slack.exe" --silent"#).as_deref(),
+            Some("Slack.exe")
+        );
+
+        // Install-root matching skips uninstallers/crash reporters and invalid drive roots.
+        assert!(!same_install_root(
+            r"C:\Apps\Kingsoft\WPS Office\ksolaunch.exe",
+            r"C:\Apps\Kingsoft\WPS Office\12.1\uninst.exe"
+        ));
+        assert!(!same_install_root(
+            r"C:\Apps\Kingsoft\WPS Office\ksolaunch.exe",
+            r"C:\Apps\Kingsoft\WPS Office\12.1\crashpad_handler.exe"
+        ));
+        assert!(!same_install_root(
+            r"1:\Apps\MyApp\launcher.exe",
+            r"1:\Apps\MyApp\sub\app.exe"
+        ));
+        assert!(!same_install_root(
+            r"\\server\share\MyApp\launcher.exe",
+            r"\\server\share\MyApp\sub\app.exe"
+        ));
+
+        // Lossy ANSI LinkInfo (invalid UTF-8 GBK bytes) yields to lossless UTF-16LE EnvDataBlock.
+        let mut gbk_path = b"C:\\Apps\\".to_vec();
+        gbk_path.extend_from_slice(&[0xCC, 0xDA, 0xD1, 0xB6]); // GBK bytes
+        gbk_path.extend_from_slice(b"\\app.exe\0");
+        let mut lnk = vec![0u8; 0x4C];
+        lnk[0..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        lnk[0x14..0x18].copy_from_slice(&(1u32 << 1).to_le_bytes());
+        let info_hdr = 0x1Cu32;
+        let info_size = info_hdr + gbk_path.len() as u32;
+        lnk.extend_from_slice(&info_size.to_le_bytes());
+        lnk.extend_from_slice(&info_hdr.to_le_bytes());
+        lnk.extend_from_slice(&1u32.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&info_hdr.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        lnk.extend_from_slice(&gbk_path);
+        let mut env_block = vec![0u8; 788];
+        env_block[0..4].copy_from_slice(&788u32.to_le_bytes());
+        env_block[4..8].copy_from_slice(&0xA000_0001u32.to_le_bytes());
+        let wide: Vec<u16> = r"C:\Apps\腾讯\app.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        for (i, u) in wide.iter().enumerate() {
+            env_block[8 + 260 + i * 2..8 + 260 + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        lnk.extend_from_slice(&env_block);
+        lnk.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_lnk_target(&lnk).as_deref(), Some(r"C:\Apps\腾讯\app.exe"));
+
+        // PE with e_lfanew = u32::MAX never overflows or panics.
+        let mut bad_pe = vec![0u8; 128];
+        bad_pe[0..2].copy_from_slice(b"MZ");
+        bad_pe[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(pe_version_names(&mut Cursor::new(&bad_pe)).is_empty());
+
+        // PE with >256 named Level-1 resource entries before RT_VERSION still locates RT_VERSION.
+        let mut pe_many_named = build_synthetic_pe(true, "Quark", "Quark Browser");
+        let rsrc_raw = 0x200usize;
+        let orig_rsrc = pe_many_named[rsrc_raw..].to_vec();
+        let named_count: u16 = 300;
+        let shift: u32 = u32::from(named_count) * 8;
+        let mut new_rsrc = Vec::new();
+        // Rebuild L1 header: 300 named entries + 1 ID entry (RT_VERSION).
+        new_rsrc.extend_from_slice(&[0u8; 12]);
+        new_rsrc.extend_from_slice(&named_count.to_le_bytes());
+        new_rsrc.extend_from_slice(&1u16.to_le_bytes());
+        for i in 0..u32::from(named_count) {
+            new_rsrc.extend_from_slice(&(0x8000_0000u32 | i).to_le_bytes());
+            new_rsrc.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // RT_VERSION entry pointing to shifted L2 directory.
+        new_rsrc.extend_from_slice(&16u32.to_le_bytes());
+        new_rsrc.extend_from_slice(&(0x8000_0000u32 | (24u32 + shift)).to_le_bytes());
+        // Append L2, L3, DataEntry, blob with shifted relative offsets.
+        let mut tail = orig_rsrc[24..].to_vec();
+        // L2 entry offset (at tail[20..24]) points to L3 (48 + shift).
+        tail[20..24].copy_from_slice(&(0x8000_0000u32 | (48u32 + shift)).to_le_bytes());
+        // L3 entry offset (at tail[44..48]) points to DataEntry (72 + shift).
+        tail[44..48].copy_from_slice(&(72u32 + shift).to_le_bytes());
+        // DataEntry OffsetToData RVA (at tail[48..52]) = 0x1000 + 88 + shift.
+        tail[48..52].copy_from_slice(&(0x1000u32 + 88u32 + shift).to_le_bytes());
+        new_rsrc.extend_from_slice(&tail);
+        pe_many_named.truncate(rsrc_raw);
+        pe_many_named.extend_from_slice(&new_rsrc);
+        let new_len = new_rsrc.len() as u32;
+        // Patch OptionalHeader rsrc_size & .rsrc section sizes.
+        let opt = 0x80 + 24;
+        pe_many_named[opt + 112 + 20..opt + 112 + 24].copy_from_slice(&new_len.to_le_bytes());
+        let sec = opt + 240;
+        pe_many_named[sec + 8..sec + 12].copy_from_slice(&new_len.to_le_bytes());
+        pe_many_named[sec + 16..sec + 20].copy_from_slice(&new_len.to_le_bytes());
+        assert_eq!(
+            pe_version_names(&mut Cursor::new(&pe_many_named)),
+            vec!["Quark".to_string(), "Quark Browser".to_string()]
+        );
+
+        // DisplayNameMatch distinguishes Exact vs Prefix cleanly.
+        assert_eq!(
+            display_name_match_kind("WPS Office", "WPSOffice"),
+            Some(DisplayNameMatch::Exact)
+        );
+        assert_eq!(
+            display_name_match_kind("WPS Office", "WPS"),
+            Some(DisplayNameMatch::Prefix)
+        );
     }
 }

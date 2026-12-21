@@ -264,7 +264,7 @@ pub fn find_app_window(
     let mut images: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
     let mut eligible: Vec<(isize, bool, String)> = Vec::new();
     for w in raws {
-        if !w.visible || w.cloaked || w.tool || is_shell_window(&w.class) {
+        if w.hwnd == 0 || !w.visible || w.cloaked || w.tool || is_shell_window(&w.class) {
             continue;
         }
         let width = w.bounds[2].saturating_sub(w.bounds[0]);
@@ -331,19 +331,71 @@ pub fn find_app_window(
     }
 
     // Tier 3: lazy PE VS_VERSION_INFO display-name fallback (memoized by path).
+    // Split into Tier 3a (exact / compact match) and Tier 3b (unambiguous prefix match
+    // across distinct executables so a generic vendor prefix like "Adobe" never guesses
+    // between two different running apps).
     if !query.display_names.is_empty() {
+        use crate::open_target::{DisplayNameMatch, display_name_match_kind};
+
         let mut meta_cache: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-        if let Some(m) = pick(&mut |img| {
+        let mut best_exact_min: Option<AppWindowMatch> = None;
+        let mut prefix_hits: Vec<AppWindowMatch> = Vec::new();
+        let mut prefix_distinct_exes: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for (hwnd, iconic, img) in &eligible {
             let key = img.to_ascii_lowercase();
-            let names = meta_cache.entry(key).or_insert_with(|| pe_names(img));
-            names.iter().any(|meta| {
-                query
-                    .display_names
-                    .iter()
-                    .any(|q| crate::open_target::display_name_matches(meta, q))
-            })
-        }) {
+            let names = meta_cache.entry(key.clone()).or_insert_with(|| pe_names(img));
+            let mut strength: Option<DisplayNameMatch> = None;
+            for meta in names {
+                for q in &query.display_names {
+                    match display_name_match_kind(meta, q) {
+                        Some(DisplayNameMatch::Exact) => {
+                            strength = Some(DisplayNameMatch::Exact);
+                            break;
+                        }
+                        Some(DisplayNameMatch::Prefix) => {
+                            strength.get_or_insert(DisplayNameMatch::Prefix);
+                        }
+                        None => {}
+                    }
+                }
+                if strength == Some(DisplayNameMatch::Exact) {
+                    break;
+                }
+            }
+            match strength {
+                Some(DisplayNameMatch::Exact) => {
+                    let m = AppWindowMatch {
+                        hwnd: *hwnd,
+                        iconic: *iconic,
+                        image_path: img.clone(),
+                    };
+                    if !*iconic {
+                        return Some(m);
+                    }
+                    best_exact_min.get_or_insert(m);
+                }
+                Some(DisplayNameMatch::Prefix) => {
+                    prefix_distinct_exes.insert(key);
+                    prefix_hits.push(AppWindowMatch {
+                        hwnd: *hwnd,
+                        iconic: *iconic,
+                        image_path: img.clone(),
+                    });
+                }
+                None => {}
+            }
+        }
+        if let Some(m) = best_exact_min {
             return Some(m);
+        }
+        if prefix_distinct_exes.len() == 1 {
+            if let Some(vis) = prefix_hits.iter().find(|m| !m.iconic) {
+                return Some(vis.clone());
+            }
+            if let Some(min) = prefix_hits.into_iter().next() {
+                return Some(min);
+            }
         }
     }
 
@@ -1250,6 +1302,38 @@ mod open_window_tests {
         assert_eq!(
             find_app_window(&[wps_win], &private_q, &image, &|p| Some(p as u64), &pe),
             None
+        );
+
+        // Tier 3b refuses ambiguous prefix matches across two distinct running apps,
+        // while allowing multiple windows of the same unambiguous executable.
+        let acro = win(401, 50, [0, 0, 900, 700]);
+        let photo = win(402, 51, [0, 0, 900, 700]);
+        let acro2 = win(403, 50, [20, 20, 920, 720]);
+        let adobe_img = |pid: u32| match pid {
+            50 => Some(r"C:\Program Files\Adobe\Acrobat\Acrobat.exe".into()),
+            51 => Some(r"C:\Program Files\Adobe\Photoshop\Photoshop.exe".into()),
+            _ => None,
+        };
+        let adobe_pe = |path: &str| {
+            if path.ends_with("Acrobat.exe") {
+                vec!["Adobe Acrobat".into()]
+            } else {
+                vec!["Adobe Photoshop".into()]
+            }
+        };
+        let adobe_q = AppWindowQuery {
+            display_names: vec!["Adobe".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(&[acro.clone(), photo], &adobe_q, &adobe_img, &|_| Some(1), &adobe_pe),
+            None,
+            "ambiguous vendor prefix across distinct apps must not guess"
+        );
+        assert_eq!(
+            find_app_window(&[acro, acro2], &adobe_q, &adobe_img, &|_| Some(1), &adobe_pe).map(|m| m.hwnd),
+            Some(401),
+            "multiple windows of one app remain unambiguous"
         );
     }
 }
