@@ -751,19 +751,36 @@ impl<T: Transport> Client<T> {
     }
 
     /// `open "name"`: no input events. A session with a target app opens only
-    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
-    /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; live modes
+    /// delegate to the input backend (Background never steals focus; Private
+    /// stays on the bound app).
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
-        if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
-            && app(name) != app(target)
-        {
-            return Err("off_target_app".into());
-        }
+        let private_target = match &self.cfg.scope {
+            CaptureScope::Private {
+                name: target, binding, ..
+            } => {
+                if app(name) != app(target) {
+                    return Err("off_target_app".into());
+                }
+                Some(*binding)
+            }
+            CaptureScope::FullScreen { .. } => None,
+        };
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let outcome = self.b.input.open(name, self.cfg.mode, private_target)?;
+        let mut obs = json!({ "via": outcome.via });
+        if let Some(kind) = outcome.kind {
+            obs["open"] = json!(kind);
+        }
+        if self.cfg.mode == Mode::Drive
+            && let Some(opened_app) = outcome.opened_app
+        {
+            obs["opened_app"] = json!(opened_app);
+        }
+        Ok(obs)
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {

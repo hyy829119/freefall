@@ -875,6 +875,88 @@ fn open_is_planned_in_dry_run_and_never_leaves_the_target() {
 }
 
 #[test]
+fn open_delegates_to_input_backend_and_gates_opened_app_to_drive_mode() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use freefall_client_core::backend::{Input, OpenOutcome};
+    use freefall_client_core::plan::PlannedEvent;
+
+    type OpenCalls = Rc<RefCell<Vec<(String, Mode, Option<TargetBinding>)>>>;
+
+    struct OpeningInput {
+        calls: OpenCalls,
+    }
+    impl Input for OpeningInput {
+        fn name(&self) -> &'static str {
+            "opening-fake"
+        }
+        fn post(&mut self, _: &[PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
+            Ok("noop")
+        }
+        fn open(
+            &mut self,
+            target: &str,
+            mode: Mode,
+            private_target: Option<TargetBinding>,
+        ) -> Result<OpenOutcome, String> {
+            self.calls.borrow_mut().push((target.to_string(), mode, private_target));
+            Ok(OpenOutcome {
+                via: "shell",
+                kind: Some("app"),
+                opened_app: Some("WPS Office".into()),
+            })
+        }
+    }
+
+    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
+    let start_opening = |cfg: ClientConfig, calls: OpenCalls, owner: Option<TargetBinding>| {
+        let (client_end, brain_end) = mem_pair();
+        let (mut b, _) = fakes::backends(owner);
+        b.input = Box::new(OpeningInput { calls });
+        let mut brain = Brain(brain_end);
+        brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+        let mut c = Client::new(cfg, client_end, b);
+        c.start(Duration::from_secs(1)).unwrap();
+        let _ = brain.expect("session.create");
+        (c, brain)
+    };
+
+    // Drive full-screen reports `open` and `opened_app`.
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let (mut c, mut brain) = start_opening(cfg, calls.clone(), None);
+    let r = command(&mut brain, &mut c, open("WPS Office", "drive"));
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "shell", "open": "app", "opened_app": "WPS Office"})
+    );
+    assert_eq!(calls.borrow().as_slice(), &[("WPS Office".into(), Mode::Drive, None)]);
+
+    // Background + Private passes the bound target, suppresses `opened_app`, and still refuses other apps.
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let (mut c, mut brain) = start_opening(cfg, calls.clone(), Some(APP));
+    let denied = command(&mut brain, &mut c, open("OtherApp", "background"));
+    assert_eq!(denied[0]["error"], json!("off_target_app"));
+    assert!(calls.borrow().is_empty());
+    let ok = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    assert_eq!(ok[0]["observed"], json!({"via": "shell", "open": "app"}));
+    assert_eq!(
+        calls.borrow().as_slice(),
+        &[("fixtureapp.exe".into(), Mode::Background, Some(APP))]
+    );
+}
+
+#[test]
 fn client_state_never_names_another_app() {
     let (mut c, mut brain, _) = session(Mode::DryRun, true);
     let other = TargetBinding { pid: 7, start_time: 7 };

@@ -26,6 +26,7 @@ pub mod brain;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod open_target;
 pub mod uia;
 pub mod winlist;
 

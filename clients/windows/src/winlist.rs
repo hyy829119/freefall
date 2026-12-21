@@ -205,6 +205,151 @@ pub fn first_window(candidates: &[isize], fallback: isize) -> isize {
     candidates.iter().copied().find(|h| *h != 0).unwrap_or(fallback)
 }
 
+/// Minimum width and height (physical pixels) for a visible window to be
+/// treated as a primary app window over tiny Chromium/Electron helper surfaces.
+const MIN_MAIN_WINDOW_PX: i32 = 64;
+
+/// Strictly local criteria for matching an already-running window during
+/// `open "<app>"` (never sent to the brain).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppWindowQuery {
+    /// Executable file names (with or without `.exe`) matched via [`exe_matches`].
+    pub exe_names: Vec<String>,
+    /// Full executable paths (from `.lnk` target, Registry `App Paths`, or
+    /// default browser) matched via [`crate::open_target::same_install_root`]
+    /// to catch launcher stubs such as `WPS Office\ksolaunch.exe -> ...\wps.exe`.
+    pub install_exe_paths: Vec<String>,
+    /// Display names matched locally against running executables' PE
+    /// `VS_VERSION_INFO` (`ProductName` / `FileDescription`) when direct exe
+    /// and install-root matching find nothing.
+    pub display_names: Vec<String>,
+    /// Optional Private-mode binding: when set, only windows owned by this
+    /// bound process instance may match.
+    pub private_target: Option<TargetBinding>,
+}
+
+/// An existing window matched by [`find_app_window`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppWindowMatch {
+    pub hwnd: isize,
+    pub iconic: bool,
+    pub image_path: String,
+}
+
+/// Find the topmost existing window of an app matching `query` (for
+/// `open "<app>"`), including minimized (`iconic`) windows so an already
+/// running browser or app is reused instead of spawning a duplicate instance.
+///
+/// Matches in three strict priority tiers (preferring a normal-sized visible
+/// window >= 64x64 px over a minimized window within each tier):
+/// 1. Direct executable match (`query.exe_names`).
+/// 2. Same app install-root / launcher-stub match (`query.install_exe_paths`).
+/// 3. Local PE `VS_VERSION_INFO` display-name match (`query.display_names`,
+///    read lazily and memoized per executable path only when tiers 1–2 miss).
+///
+/// Tiny non-iconic helper surfaces (< 64x64 px, such as Edge Startup Boost or
+/// Chromium/Electron 1x1 background windows), tool windows, cloaked windows,
+/// shell windows, and non-folder `explorer.exe` windows are ignored.
+pub fn find_app_window(
+    raws: &[RawWindow],
+    query: &AppWindowQuery,
+    image: &dyn Fn(u32) -> Option<String>,
+    start_time: &dyn Fn(u32) -> Option<u64>,
+    pe_names: &dyn Fn(&str) -> Vec<String>,
+) -> Option<AppWindowMatch> {
+    if query.exe_names.is_empty() && query.install_exe_paths.is_empty() && query.display_names.is_empty() {
+        return None;
+    }
+
+    let mut images: std::collections::HashMap<u32, Option<String>> = std::collections::HashMap::new();
+    let mut eligible: Vec<(isize, bool, String)> = Vec::new();
+    for w in raws {
+        if !w.visible || w.cloaked || w.tool || is_shell_window(&w.class) {
+            continue;
+        }
+        let width = w.bounds[2].saturating_sub(w.bounds[0]);
+        let height = w.bounds[3].saturating_sub(w.bounds[1]);
+        if !w.iconic && (width < MIN_MAIN_WINDOW_PX || height < MIN_MAIN_WINDOW_PX) {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        if pid == 0 {
+            continue;
+        }
+        if let Some(bound) = query.private_target
+            && (pid != bound.pid || start_time(pid) != Some(bound.start_time))
+        {
+            continue;
+        }
+        let path = images.entry(pid).or_insert_with(|| image(pid));
+        let Some(img) = path.as_deref() else {
+            continue;
+        };
+        // Explorer owns auxiliary hidden/shell windows; only match real folder windows.
+        if exe_matches(img, "explorer.exe") && !FOLDER_CLASSES.contains(&w.class.as_str()) {
+            continue;
+        }
+        eligible.push((w.hwnd, w.iconic, img.to_string()));
+    }
+
+    let pick = |pred: &mut dyn FnMut(&str) -> bool| -> Option<AppWindowMatch> {
+        let mut minimized: Option<AppWindowMatch> = None;
+        for (hwnd, iconic, img) in &eligible {
+            if !pred(img) {
+                continue;
+            }
+            let m = AppWindowMatch {
+                hwnd: *hwnd,
+                iconic: *iconic,
+                image_path: img.clone(),
+            };
+            if !*iconic {
+                return Some(m);
+            }
+            minimized.get_or_insert(m);
+        }
+        minimized
+    };
+
+    // Tier 1: direct executable name match.
+    if !query.exe_names.is_empty()
+        && let Some(m) = pick(&mut |img| query.exe_names.iter().any(|c| exe_matches(img, c)))
+    {
+        return Some(m);
+    }
+
+    // Tier 2: same app install-root / launcher-stub match.
+    if !query.install_exe_paths.is_empty()
+        && let Some(m) = pick(&mut |img| {
+            query
+                .install_exe_paths
+                .iter()
+                .any(|cand| crate::open_target::same_install_root(cand, img))
+        })
+    {
+        return Some(m);
+    }
+
+    // Tier 3: lazy PE VS_VERSION_INFO display-name fallback (memoized by path).
+    if !query.display_names.is_empty() {
+        let mut meta_cache: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        if let Some(m) = pick(&mut |img| {
+            let key = img.to_ascii_lowercase();
+            let names = meta_cache.entry(key).or_insert_with(|| pe_names(img));
+            names.iter().any(|meta| {
+                query
+                    .display_names
+                    .iter()
+                    .any(|q| crate::open_target::display_name_matches(meta, q))
+            })
+        }) {
+            return Some(m);
+        }
+    }
+
+    None
+}
+
 /// `--private NAME`: the executable's file stem, case-insensitive
 /// (`notepad`, `Notepad.exe` and a full path all match notepad.exe).
 pub fn exe_matches(image_path: &str, name: &str) -> bool {
@@ -949,5 +1094,162 @@ mod layout_tests {
         assert_eq!(stale_monitor_keys(&old, &new), vec![-1, -2]);
         let shorter = vec![m(1, [0, 0, 100, 100])];
         assert_eq!(stale_monitor_keys(&old, &shorter), vec![-2]);
+    }
+}
+
+#[cfg(test)]
+mod open_window_tests {
+    use std::cell::Cell;
+
+    use freefall_client_core::privacy::TargetBinding;
+
+    use super::{AppWindowQuery, RawWindow, find_app_window};
+
+    fn win(hwnd: isize, pid: u32, bounds: [i32; 4]) -> RawWindow {
+        RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn find_app_window_prefers_visible_main_over_minimized_and_skips_tiny_helpers() {
+        let tiny_helper = win(99, 20, [0, 0, 1, 1]);
+        let mut minimized = win(101, 20, [0, 0, 0, 0]);
+        minimized.iconic = true;
+        let visible = win(102, 20, [100, 100, 1200, 900]);
+        let mut tray = win(201, 30, [0, 0, 1920, 40]);
+        tray.class = "NotifyIconOverflowWindow".into();
+        let mut folder = win(202, 30, [50, 50, 800, 600]);
+        folder.class = "CabinetWClass".into();
+
+        let image = |pid: u32| -> Option<String> {
+            match pid {
+                20 => Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".into()),
+                30 => Some(r"C:\Windows\explorer.exe".into()),
+                _ => None,
+            }
+        };
+        let pe_calls = Cell::new(0usize);
+        let pe = |_: &str| {
+            pe_calls.set(pe_calls.get() + 1);
+            Vec::new()
+        };
+
+        let q = AppWindowQuery {
+            exe_names: vec!["Microsoft Edge".into(), "msedge.exe".into()],
+            display_names: vec!["Microsoft Edge".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(
+                &[tiny_helper.clone(), minimized.clone(), visible],
+                &q,
+                &image,
+                &|_| Some(1),
+                &pe
+            )
+            .map(|m| (m.hwnd, m.iconic)),
+            Some((102, false))
+        );
+        assert_eq!(pe_calls.get(), 0, "Tier 1 hit must not read PE metadata");
+        assert_eq!(
+            find_app_window(&[tiny_helper.clone(), minimized], &q, &image, &|_| Some(1), &pe)
+                .map(|m| (m.hwnd, m.iconic)),
+            Some((101, true))
+        );
+        assert_eq!(find_app_window(&[tiny_helper], &q, &image, &|_| Some(1), &pe), None);
+
+        let exp_q = AppWindowQuery {
+            exe_names: vec!["explorer.exe".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(&[tray.clone()], &exp_q, &image, &|_| Some(1), &pe),
+            None
+        );
+        assert_eq!(
+            find_app_window(&[tray, folder], &exp_q, &image, &|_| Some(1), &pe).map(|m| m.hwnd),
+            Some(202)
+        );
+    }
+
+    #[test]
+    fn find_app_window_matches_wps_launcher_by_install_root_and_arbitrary_apps_by_pe_metadata() {
+        let wps_win = win(301, 40, [80, 80, 1280, 900]);
+        let word_win = win(302, 41, [80, 80, 1280, 900]);
+        let image = |pid: u32| -> Option<String> {
+            match pid {
+                40 => Some(r"C:\Apps\Kingsoft\WPS Office\12.1.0.17147\office6\wps.exe".into()),
+                41 => Some(r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE".into()),
+                _ => None,
+            }
+        };
+
+        // Tier 2: WPS shortcut target `ksolaunch.exe` matches running `wps.exe` under the same install tree.
+        let wps_q = AppWindowQuery {
+            exe_names: vec!["WPS Office".into(), "ksolaunch.exe".into()],
+            install_exe_paths: vec![r"C:\Apps\Kingsoft\WPS Office\ksolaunch.exe".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(
+                &[word_win.clone(), wps_win.clone()],
+                &wps_q,
+                &image,
+                &|_| Some(1),
+                &|_| Vec::new()
+            )
+            .map(|m| m.hwnd),
+            Some(301)
+        );
+
+        // Tier 2 MUST NOT match Word when looking for Excel in the same Office16 directory.
+        let excel_q = AppWindowQuery {
+            exe_names: vec!["Excel".into(), "EXCEL.EXE".into()],
+            install_exe_paths: vec![r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(std::slice::from_ref(&word_win), &excel_q, &image, &|_| Some(1), &|_| {
+                Vec::new()
+            }),
+            None
+        );
+
+        // Tier 3: even with no shortcut or install path, PE ProductName matches a running WPS window.
+        let pe = |path: &str| {
+            if path.ends_with("wps.exe") {
+                vec!["WPS Office".into(), "WPS Writer".into()]
+            } else {
+                vec!["Microsoft Office".into(), "Microsoft Word".into()]
+            }
+        };
+        let meta_only_q = AppWindowQuery {
+            exe_names: vec!["WPS Office".into()],
+            display_names: vec!["WPS Office".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(&[word_win, wps_win.clone()], &meta_only_q, &image, &|_| Some(1), &pe).map(|m| m.hwnd),
+            Some(301)
+        );
+
+        // Private mode target binding prevents matching any other process.
+        let private_q = AppWindowQuery {
+            exe_names: vec!["wps.exe".into()],
+            private_target: Some(TargetBinding {
+                pid: 999,
+                start_time: 1,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            find_app_window(&[wps_win], &private_q, &image, &|p| Some(p as u64), &pe),
+            None
+        );
     }
 }
