@@ -928,3 +928,212 @@ def test_session_media_isolates_audio_during_live_start_and_stop(monkeypatch):
         assert not s.audio_overflow
 
     asyncio.run(run_stop_race())
+
+
+def test_custom_realtime_speak_true_parallel_tools_and_openai_error_recovery():
+    from freefall.live.openai import CustomRealtimeBackend
+
+    # 1. CustomRealtimeBackend(speak=True) has _turns=None and must keep server_vad create_response=True.
+    custom = CustomRealtimeBackend("qwen3-omni", base_url="ws://127.0.0.1:8000/v1/realtime", speak=True)
+    upd = custom.session_update("sys", [])
+    assert upd["session"]["output_modalities"] == ["audio"]
+    assert upd["session"]["audio"]["input"]["turn_detection"]["create_response"] is True
+    assert upd["session"]["audio"]["input"]["turn_detection"]["interrupt_response"] is True
+
+    # 2. Parallel tool calls emit exactly one response.create after BOTH finish; dict arguments,
+    #    null deltas, and string errors never crash events().
+    class _SeqWS:
+        def __init__(self, incoming):
+            self._in = list(incoming)
+            self.sent: list[dict] = []
+
+        async def send(self, payload: str):
+            self.sent.append(json.loads(payload))
+
+        async def recv(self):
+            if not self._in:
+                from websockets.exceptions import ConnectionClosedOK
+                from websockets.frames import Close
+
+                raise ConnectionClosedOK(Close(1000, "done"), None)
+            return json.dumps(self._in.pop(0))
+
+    async def run_parallel_tools():
+        ws = _SeqWS(
+            [
+                {"type": "response.created"},
+                {
+                    "type": "response.output_item.done",
+                    "item": {"type": "function_call", "call_id": "c1", "name": "act", "arguments": {"x": 1}},
+                },
+                {
+                    "type": "response.output_item.done",
+                    "item": {"type": "function_call", "call_id": "c2", "name": "check", "arguments": "{}"},
+                },
+                {"type": "response.text.delta", "delta": None},
+                {"type": "conversation.item.input_audio_transcription.completed", "transcript": None},
+                {"type": "error", "error": "transient_string_error"},
+                {"type": "response.done", "response": {"status": "completed"}},
+            ]
+        )
+        custom._ws = ws
+        evs = [e async for e in custom.events()]
+        tool_calls = [e for e in evs if e.kind == "tool_call"]
+        assert [(t.call_id, t.args) for t in tool_calls] == [("c1", {"x": 1}), ("c2", {})]
+        assert any(e.kind == "error" and "transient_string_error" in e.text for e in evs)
+        # No premature response.create before both tools finish.
+        await custom.send_tool_result("c1", "act", {"ok": True})
+        assert [m["type"] for m in ws.sent if m["type"] == "response.create"] == []
+        await custom.send_tool_result("c2", "check", {"ok": True})
+        assert [m["type"] for m in ws.sent if m["type"] == "response.create"] == ["response.create"]
+
+    asyncio.run(run_parallel_tools())
+
+    # 3. OpenAIRealtimeBackend(speak=True) releases SpokenTurns.responding on non-freefall_voice_ error.
+    async def run_openai_error_recovery():
+        oa = OpenAIRealtimeBackend("gpt-realtime-2.1", api_key=TEST_KEY, speak=True)
+        ws = _SeqWS([{"type": "error", "error": {"code": "rate_limit_exceeded"}}])
+        oa._ws = ws
+        oa._turns.begin()
+        assert not oa.accepts_mic()
+        evs = [e async for e in oa.events()]
+        assert any(e.kind == "error" and e.text == "rate_limit_exceeded" for e in evs)
+        assert oa.accepts_mic(), "mic must reopen after non-fatal response.create error"
+
+    asyncio.run(run_openai_error_recovery())
+
+
+def test_egress_live_allowlist_and_stt_disclosure_and_cjk_stop_words(monkeypatch):
+    from freefall.audio.utterance import guard_transcript, is_stop
+    from freefall.safety import egress
+
+    # 1. Non-owner client cannot bypass remote live_base_url via openai-compatible:<model>.
+    cfg = Config(
+        live_provider="gemini-live:gemini-4-live",
+        live_base_url="wss://remote-omni.example.com/v1/realtime",
+        base_urls={"openai-compatible": "http://127.0.0.1:8000/v1"},
+    )
+    assert not egress.is_local("live provider", "openai-compatible:qwen3-omni", cfg)
+    with pytest.raises(ValueError, match="not allowed"):
+        egress.check("live provider", "openai-compatible:qwen3-omni", cfg)
+
+    # 2. self_hosted_endpoints reports real STT base URL (including wss://), not default localhost.
+    monkeypatch.setenv("FREEFALL_STT_BASE_URL", "wss://remote-stt.example.com/api-ws/v1?api_key=secret")
+    cfg_stt = Config(
+        stt="openai-compatible:whisper-1",
+        base_urls={"openai-compatible": "http://127.0.0.1:8000/v1"},
+    )
+    eps = egress.self_hosted_endpoints(cfg_stt)
+    assert eps["stt"] == "wss://remote-stt.example.com"
+
+    # 3. Repeated unspaced multi-char CJK stop words must trigger stop, never drop as repetition.
+    for phrase in (
+        "停止停止停止停止停止",
+        "取消取消取消取消取消",
+        "停下停下停下停下停下",
+        "やめてやめてやめてやめてやめて",
+    ):
+        assert is_stop(phrase)
+        text, reason = guard_transcript(phrase)
+        assert reason is None
+        assert text == phrase
+
+    # 4. resample_pcm16 handles 1-byte / zero-rate safely without IndexError / ZeroDivisionError.
+    assert resample_pcm16(b"\x01", 24000, 16000) == b""
+    assert resample_pcm16(VOICED, 0, 16000) == b""
+
+
+def test_live_agent_safety_and_session_early_lifecycle_and_dashscope_urls(monkeypatch):
+    from freefall.audio.early import EarlyTranscriber
+
+    # 1. LiveAgent.tool_task("delegate") refuses queuing when session is stopping/paused;
+    #    tool_check refuses when frames_held; tool_draw accepts "error" inside quoted label text.
+    class _FakeSession:
+        def __init__(self):
+            self.stopping = True
+            self.status = "Paused"
+            self.acting = False
+            self.job = asyncio.get_running_loop().create_future()
+            self.frames_held = "password field focused"
+            self.ring = SimpleNamespace(newest=lambda: None)
+            self.emitted = []
+
+        def guard_tripped(self):
+            return False
+
+        def held_message(self):
+            return f"held: {self.frames_held}"
+
+        async def start(self, text, user=False):
+            raise ValueError("busy, stop the active task first")
+
+        async def live_act(self, lines):
+            return ['label 10 10 "Check error log" (ok)']
+
+    async def run_agent_checks():
+        s = _FakeSession()
+        backend = SimpleNamespace(name="fake:live", prefers_crops=False, max_fps=1.0)
+        agent = LiveAgent(s, backend, SimpleNamespace(), SimpleNamespace(), speak=False)
+        res_del = await agent.tool_task("delegate", "open browser")
+        assert res_del["ok"] is False
+        assert not agent.tasks
+
+        res_chk = await agent.tool_check("is it done?")
+        assert res_chk["ok"] is False
+        assert "password field focused" in res_chk["error"]
+
+        res_draw = await agent.tool_draw(['label 10 10 "Check error log"'])
+        assert res_draw["ok"] is True
+
+    asyncio.run(run_agent_checks())
+
+    # 2. Immediate stop after input.audio.end cancels EarlyTranscriber._task (no orphan).
+    async def run_orphan_check():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class _SlowSTT:
+            name = "fake:slow"
+
+            async def transcribe(self, pcm: bytes, rate: int) -> str:
+                started.set()
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return "never"
+
+        s = Session(Config(stt="fake:slow"))
+        early = EarlyTranscriber(_SlowSTT(), 24000, noise_db=-40.0, heard=True)
+        # Verify heard=True preserves calibrated vad.noise_db instead of clobbering on quiet dip.
+        early._level(b"\x00\x00" * 480)
+        assert early.noise_db > -45.0
+        early._start(VOICED)
+        await started.wait()
+        s.early = early
+        s.audio.extend(VOICED)
+        await s.receive(json.dumps({"type": "input.audio.end", "data": {}}))
+        # Immediately stop before s.transcription has run its first step.
+        await s.stop()
+        await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+        assert cancelled.is_set()
+
+    asyncio.run(run_orphan_check())
+
+    # 3. Qwen Live normalizes base_urls["dashscope"], Config allows wss:// for qwen,
+    #    and dashscope: STT honors base_urls["dashscope"].
+    monkeypatch.delenv("FREEFALL_LIVE_BASE_URL", raising=False)
+    monkeypatch.delenv("FREEFALL_STT_BASE_URL", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", TEST_KEY)
+    cfg = Config(
+        base_urls={
+            "dashscope": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            "qwen": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+        }
+    )
+    assert cfg.base_url("qwen") == "wss://dashscope.aliyuncs.com/api-ws/v1/realtime"
+    backend = make_backend("qwen:qwen3.8-omni-flash-realtime", cfg)
+    assert backend.url() == "wss://dashscope-intl.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime"
+    rec = make_stt("dashscope:qwen3-asr-flash", cfg)
+    assert rec.base_url == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"

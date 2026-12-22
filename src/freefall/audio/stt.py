@@ -545,6 +545,9 @@ class GeminiTranscription:
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if self.key_missing:
             raise MissingSTTKey(self.name)
+        if rate <= 0 or len(pcm) < 2:
+            return ""
+        pcm = pcm[: len(pcm) - (len(pcm) % 2)]
         audio_b64 = base64.b64encode(pcm_to_wav(pcm, rate)).decode("ascii")
         payload = {
             "contents": [
@@ -634,6 +637,9 @@ class LocalWhisper(OpenAITranscription):
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         from .sources import resample
 
+        if rate <= 0 or len(pcm) < 2:
+            return ""
+        pcm = pcm[: len(pcm) - (len(pcm) % 2)]
         t0 = time.perf_counter()
         data = self.form()
         self.last_request = data
@@ -713,6 +719,9 @@ class DeepSeekTranscription:
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         if self.key_missing:
             raise MissingSTTKey(self.name)
+        if rate <= 0 or len(pcm) < 2:
+            return ""
+        pcm = pcm[: len(pcm) - (len(pcm) % 2)]
         # Checked before upload: a longer recording would only come back as an
         # error after leaving the Mac. (Push to talk can run past 2 minutes.)
         if (seconds := pcm_seconds(pcm, rate)) > self.MAX_SECONDS:
@@ -1055,7 +1064,11 @@ def make_stt(spec: str, config: Config) -> STT:
     if vendor in {"openai", "groq", "openai-compatible"}:
         return OpenAITranscription(model, config.stt_api_key(vendor), config.stt_base_url_for(vendor), vendor, language)
     if vendor in {"qwen", "dashscope"}:
-        return QwenTranscription(model, config.stt_api_key("dashscope"), config.stt_base_url_for("qwen"), language)
+        if vendor == "dashscope" and not config.has_stt_base_url_override():
+            base = config.base_url("dashscope") or config.stt_base_url_for("qwen")
+        else:
+            base = config.stt_base_url_for("qwen")
+        return QwenTranscription(model, config.stt_api_key("dashscope"), base, language)
     if vendor in {"ark", "doubao"}:
         return ArkTranscription(model, config, language, vendor=vendor)
     if vendor == "deepseek":

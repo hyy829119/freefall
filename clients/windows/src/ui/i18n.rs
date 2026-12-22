@@ -1540,6 +1540,7 @@ const ZH: &[(&str, &str)] = &[
     ),
     ("Download failed", "下载失败"),
     ("Not available on this PC", "此电脑暂不支持"),
+    ("Could not check speech models", "无法检查语音模型"),
     ("The download stopped. Try again.", "下载已中断，请重试。"),
     ("Small mouse nudges stop Drive at once.", "轻微移动鼠标即立刻停止接管。"),
     (

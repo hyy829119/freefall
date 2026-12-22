@@ -32,6 +32,7 @@ cloud service may then be called twice for one request); "off" never.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -98,6 +99,7 @@ class EarlyTranscriber:
     after_margin_db: float = 6.0  # quiet is at most this far above the floor ...
     after_min_db: float = SILENCE_DBFS + 3.0  # ... or at most this loud
     noise_db: float = -60.0
+    heard: bool = False
     stats: EarlyStats = field(default_factory=EarlyStats)
     last_drop_reason: str = "none"  # none | no_snapshot | continued_speech | tail_sound | empty | error
     _seed_windows: int = 0  # initial pre-speech windows used for fast room-noise calibration
@@ -108,6 +110,11 @@ class EarlyTranscriber:
     _task: asyncio.Task | None = None
     _rest: bytes = b""  # an incomplete window carried to the next chunk
     _covered_rest: int = 0  # bytes of _rest already inside the running snapshot
+
+    def __post_init__(self) -> None:
+        if self.heard:
+            self._heard = True
+            self._seed_windows = 4
 
     @property
     def _window_bytes(self) -> int:
@@ -172,6 +179,10 @@ class EarlyTranscriber:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # no event loop: the caller transcribes at the end as before
+        # Retrieve any exception from a superseded completed run so asyncio never warns.
+        if self._task is not None and self._task.done() and not self._task.cancelled():
+            with contextlib.suppress(Exception):
+                self._task.exception()
         self._snap_len = len(pcm)
         self._valid = True
         self.stats.started += 1

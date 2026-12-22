@@ -133,12 +133,24 @@ impl Monitor {
     /// Install both hooks with the given pointer takeover tolerance rule.
     pub fn start_with_rule(rule: PointerRule) -> Result<Monitor, String> {
         let owner = Arc::new(());
-        {
-            let mut current = OWNER.lock().map_err(|_| "monitor: poisoned")?;
-            if current.upgrade().is_some() {
-                return Err("monitor: already running or still shutting down".into());
+        // Wait briefly if a retiring session worker's Monitor is still tearing down
+        // its hook thread (e.g. mic/AEC switch, History Replay, or rapid Stop -> Start).
+        let mut acquired = false;
+        for attempt in 0..=25 {
+            {
+                let mut current = OWNER.lock().map_err(|_| "monitor: poisoned")?;
+                if current.upgrade().is_none() {
+                    *current = Arc::downgrade(&owner);
+                    acquired = true;
+                    break;
+                }
             }
-            *current = Arc::downgrade(&owner);
+            if attempt < 25 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !acquired {
+            return Err("monitor: already running or still shutting down".into());
         }
         let worker_owner = owner.clone();
         let (tx, rx) = channel();

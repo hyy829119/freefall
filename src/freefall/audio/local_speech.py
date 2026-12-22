@@ -2047,7 +2047,12 @@ class Qwen3ASRModelRunner:
         finally:
             wav_path.unlink(missing_ok=True)
         if not resp.get("ok"):
-            raise LocalSpeechError(f"Qwen3-ASR transcription failed: {resp.get('error', 'unknown error')}")
+            if resp.get("fatal"):
+                self.close()
+            from ..redact import redact
+
+            raw_err = " ".join(redact(str(resp.get("error") or "unknown error")).split())[:240]
+            raise LocalSpeechError(f"Qwen3-ASR transcription failed: {raw_err}")
         text = str(resp.get("text") or "").strip()
         dropped_echo = False
         if text and is_qwen_context_echo(text, use_ctx, audio_s=trimmed_s, speech_dbfs=report.speech_rms_db):

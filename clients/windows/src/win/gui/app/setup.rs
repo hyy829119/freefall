@@ -226,6 +226,9 @@ impl App {
         let r = self.model.recipients.clone();
         self.settings.disclosure.accept(&r);
         self.store.save_settings(&self.settings);
+        if self.wants_live && !self.model.live {
+            self.wants_live = false;
+        }
         self.refresh_disclosure();
     }
 
@@ -506,6 +509,7 @@ impl App {
                     cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT);
                 }
             } else {
+                cmd.env_remove("FREEFALL_STT_BASE_URL");
                 cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT);
             }
             if self.settings.is_custom_live() {
@@ -543,6 +547,8 @@ impl App {
         }
         if allow_cleartext_env {
             cmd.env("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", "1");
+        } else {
+            cmd.env_remove("FREEFALL_ALLOW_CLEARTEXT_BASE_URL");
         }
         let effort = self.settings.reasoning_effort.env_value();
         if effort.is_empty() {
@@ -911,6 +917,10 @@ impl App {
             if pg.kind == PageKind::Settings {
                 pg.settings.voice_key_draft.clear();
                 pg.settings.live_key_draft.clear();
+                pg.settings.voice_stt_url_draft = None;
+                pg.settings.voice_stt_model_draft = None;
+                pg.settings.live_url_draft = None;
+                pg.settings.live_model_draft = None;
                 pg.settings.voice_stt_url_error = None;
                 pg.settings.live_url_error = None;
             }
@@ -1333,7 +1343,7 @@ impl App {
             check: st.check,
             mode: self.model.mode,
             confirm_risky: self.settings.confirm_risky,
-            voice_local: self.settings.voice_local,
+            voice_local: self.settings.voice_stays_local(),
             voice_on: self.settings.voice_on,
             voice_engine: self.settings.voice_engine,
             talk_hotkey: &self.talk_hotkey_display,
@@ -1704,6 +1714,8 @@ impl App {
                 None,
             );
             let _ = DestroyMenu(menu);
+            // Re-post event wakeup in case WM_APP_EVENT arrived while TrackPopupMenu held APP.
+            let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
             (cmd.0 as usize).checked_sub(100).filter(|n| *n < items.len())
         }
     }

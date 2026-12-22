@@ -271,7 +271,9 @@ pub fn run_persistent<T: Transport>(
 
     let mut reported = c.results.len();
     let mut said = c.said.len();
-    let mut task_active = false;
+    let mut running_task = false;
+    let mut pending_audio = false;
+    let mut inserting: Option<bool> = None;
     let mut live_on = false;
     let mut listening_voice = false;
     let origin = Instant::now();
@@ -281,14 +283,24 @@ pub fn run_persistent<T: Transport>(
 
     loop {
         let mut drained = 0usize;
-        while drained < 64
-            && let Ok(cmd) = cmds.try_recv()
-        {
+        while drained < 64 {
+            let cmd = match cmds.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    c.deny_pending_confirm();
+                    let _ = c.release_input();
+                    if live_on {
+                        let _ = c.send_live_stop();
+                    }
+                    return;
+                }
+            };
             drained += 1;
             match cmd {
                 WorkerCmd::Submit { text, replay } => {
                     emit(SessionEvent::Submitted { text: text.clone() });
-                    task_active = true;
+                    running_task = true;
                     push_state(&mut c);
                     let _ = c.capture_once();
                     last_frame = origin.elapsed();
@@ -296,7 +308,7 @@ pub fn run_persistent<T: Transport>(
                     response = None;
                     let _ = c.take_actions();
                     if let Err(e) = c.send_text_ex(&text, replay) {
-                        task_active = false;
+                        running_task = false;
                         emit(SessionEvent::Ended {
                             error: Some(e),
                             stopped: false,
@@ -307,7 +319,7 @@ pub fn run_persistent<T: Transport>(
                     let _ = c.reply_confirm(&id, approved);
                 }
                 WorkerCmd::AnswerInsert { text } => {
-                    task_active = true;
+                    inserting = Some(false);
                     push_state(&mut c);
                     let _ = c.capture_once();
                     last_frame = origin.elapsed();
@@ -315,7 +327,7 @@ pub fn run_persistent<T: Transport>(
                     response = None;
                     let _ = c.take_actions();
                     if let Err(e) = c.send_answer_insert(&text) {
-                        task_active = false;
+                        inserting = None;
                         emit(SessionEvent::Ended {
                             error: Some(e),
                             stopped: false,
@@ -335,7 +347,7 @@ pub fn run_persistent<T: Transport>(
                 }
                 WorkerCmd::AudioEnd => {
                     listening_voice = false;
-                    task_active = true;
+                    pending_audio = true;
                     push_state(&mut c);
                     let _ = c.capture_once();
                     last_frame = origin.elapsed();
@@ -343,11 +355,13 @@ pub fn run_persistent<T: Transport>(
                     response = None;
                     let _ = c.take_actions();
                     if let Err(e) = c.send_audio_end() {
-                        task_active = false;
-                        emit(SessionEvent::Ended {
-                            error: Some(e),
-                            stopped: false,
-                        });
+                        pending_audio = false;
+                        if !running_task {
+                            emit(SessionEvent::Ended {
+                                error: Some(e),
+                                stopped: false,
+                            });
+                        }
                     }
                 }
                 WorkerCmd::LiveStart { provider, speak } => {
@@ -362,7 +376,7 @@ pub fn run_persistent<T: Transport>(
                 }
                 WorkerCmd::LiveStop => {
                     live_on = false;
-                    if !task_active {
+                    if !running_task && inserting.is_none() {
                         response = None;
                         let _ = c.take_actions();
                     }
@@ -385,7 +399,7 @@ pub fn run_persistent<T: Transport>(
                             error: None,
                         });
                     }
-                    if task_active {
+                    if running_task || pending_audio || inserting.is_some() || listening_voice {
                         emit(SessionEvent::Ended {
                             error: None,
                             stopped: true,
@@ -413,11 +427,13 @@ pub fn run_persistent<T: Transport>(
                     error: None,
                 });
             }
-            if task_active {
+            if running_task || pending_audio || inserting.is_some() || listening_voice {
                 emit(SessionEvent::Ended {
                     error: Some(e),
                     stopped: false,
                 });
+            } else {
+                emit(SessionEvent::Unreachable { note: e });
             }
             return;
         }
@@ -431,16 +447,15 @@ pub fn run_persistent<T: Transport>(
                     error: None,
                 });
             }
-            if task_active {
-                emit(SessionEvent::Ended {
-                    error: None,
-                    stopped: true,
-                });
-            }
+            emit(SessionEvent::Ended {
+                error: None,
+                stopped: true,
+            });
             return;
         }
         let now = origin.elapsed();
-        let pump_wait = if task_active || live_on {
+        let streaming_frames = running_task || live_on || inserting.is_some();
+        let pump_wait = if streaming_frames {
             next_capture_due(last_frame, regular, response)
                 .saturating_sub(now)
                 .min(Duration::from_millis(50))
@@ -458,7 +473,7 @@ pub fn run_persistent<T: Transport>(
                         error: None,
                     });
                 }
-                if task_active {
+                if running_task || pending_audio || inserting.is_some() {
                     emit(SessionEvent::Ended {
                         error: Some(e.clone()),
                         stopped: false,
@@ -471,34 +486,77 @@ pub fn run_persistent<T: Transport>(
             }
         };
         if let Some(ev) = &event {
+            let mut insert_finished = false;
             match ev {
                 BrainEvent::LiveState(ls) => {
                     live_on = ls.on;
                 }
                 BrainEvent::TaskUpdated(t) if matches!(t.state.as_str(), "active" | "running" | "in_progress") => {
-                    task_active = true;
+                    running_task = true;
+                    pending_audio = false;
                 }
-                BrainEvent::Error(err) if task_active => {
-                    // Brain failed before/during a task (e.g. missing STT key): ensure UI does not stay stuck.
-                    task_active = false;
-                    response = None;
-                    let _ = c.take_actions();
-                    let _ = emit_brain_event(&c, ev, emit);
-                    let ended_err = (err.code != "insert").then(|| err.message.clone());
-                    emit(SessionEvent::Ended {
-                        error: ended_err,
-                        stopped: false,
-                    });
-                    flush_draws(&draw_queue, emit);
-                    flush_pointers(&pointer_queue, emit);
-                    flush_results(&c, &mut reported, &mut said, emit);
-                    continue;
+                BrainEvent::Commands(_) if inserting == Some(false) => {
+                    inserting = Some(true);
+                }
+                BrainEvent::Label(l) if l.label == "Paused" => {
+                    pending_audio = false;
+                    inserting = None;
+                }
+                BrainEvent::Label(l) if l.label == "Listening" && inserting == Some(true) => {
+                    inserting = None;
+                    insert_finished = true;
+                }
+                BrainEvent::Error(err) => {
+                    if matches!(err.code.as_str(), "audio" | "audio_empty" | "audio_busy") {
+                        let had_audio = pending_audio;
+                        pending_audio = false;
+                        let _ = emit_brain_event(&c, ev, emit);
+                        if !running_task && had_audio {
+                            response = None;
+                            let _ = c.take_actions();
+                            emit(SessionEvent::Ended {
+                                error: Some(err.message.clone()),
+                                stopped: false,
+                            });
+                        }
+                        flush_draws(&draw_queue, emit);
+                        flush_pointers(&pointer_queue, emit);
+                        flush_results(&c, &mut reported, &mut said, emit);
+                        continue;
+                    }
+                    if err.code == "insert" && inserting.is_some() {
+                        inserting = None;
+                        let _ = emit_brain_event(&c, ev, emit);
+                        flush_draws(&draw_queue, emit);
+                        flush_pointers(&pointer_queue, emit);
+                        flush_results(&c, &mut reported, &mut said, emit);
+                        continue;
+                    }
+                    if running_task || pending_audio || inserting.is_some() {
+                        // Brain failed before/during a task (e.g. missing key): ensure UI does not stay stuck.
+                        running_task = false;
+                        pending_audio = false;
+                        inserting = None;
+                        response = None;
+                        let _ = c.take_actions();
+                        let _ = emit_brain_event(&c, ev, emit);
+                        emit(SessionEvent::Ended {
+                            error: Some(err.message.clone()),
+                            stopped: false,
+                        });
+                        flush_draws(&draw_queue, emit);
+                        flush_pointers(&pointer_queue, emit);
+                        flush_results(&c, &mut reported, &mut said, emit);
+                        continue;
+                    }
                 }
                 _ => {}
             }
-            if let Some(res) = emit_brain_event(&c, ev, emit) {
-                if task_active {
-                    task_active = false;
+            let ended = emit_brain_event(&c, ev, emit);
+            if let Some(res) = ended {
+                if running_task || pending_audio {
+                    running_task = false;
+                    pending_audio = false;
                     response = None;
                     let _ = c.take_actions();
                     emit(SessionEvent::Ended {
@@ -506,6 +564,13 @@ pub fn run_persistent<T: Transport>(
                         stopped: false,
                     });
                 }
+            } else if insert_finished && !running_task {
+                response = None;
+                let _ = c.take_actions();
+                emit(SessionEvent::Ended {
+                    error: None,
+                    stopped: false,
+                });
             }
         }
         flush_draws(&draw_queue, emit);
@@ -521,12 +586,10 @@ pub fn run_persistent<T: Transport>(
                     error: None,
                 });
             }
-            if task_active {
-                emit(SessionEvent::Ended {
-                    error: None,
-                    stopped: true,
-                });
-            }
+            emit(SessionEvent::Ended {
+                error: None,
+                stopped: true,
+            });
             return;
         }
         let actions = c.take_actions();
@@ -534,7 +597,8 @@ pub fn run_persistent<T: Transport>(
         if actions != 0 {
             response = schedule_repaint(now, actions, response);
         }
-        if (task_active || live_on) && now >= next_capture_due(last_frame, regular, response) {
+        let streaming_frames = running_task || live_on || inserting.is_some();
+        if streaming_frames && now >= next_capture_due(last_frame, regular, response) {
             if let Err(e) = c.poll_user() {
                 c.deny_pending_confirm();
                 if live_on {
@@ -544,11 +608,13 @@ pub fn run_persistent<T: Transport>(
                         error: None,
                     });
                 }
-                if task_active {
+                if running_task || pending_audio || inserting.is_some() || listening_voice {
                     emit(SessionEvent::Ended {
                         error: Some(e),
                         stopped: false,
                     });
+                } else {
+                    emit(SessionEvent::Unreachable { note: e });
                 }
                 return;
             }
@@ -562,12 +628,10 @@ pub fn run_persistent<T: Transport>(
                         error: None,
                     });
                 }
-                if task_active {
-                    emit(SessionEvent::Ended {
-                        error: None,
-                        stopped: true,
-                    });
-                }
+                emit(SessionEvent::Ended {
+                    error: None,
+                    stopped: true,
+                });
                 return;
             }
             push_state(&mut c);
@@ -1201,5 +1265,154 @@ mod tests {
             frames >= 2,
             "expected initial frame plus post-action repaint frame within 650ms, got {frames}"
         );
+    }
+
+    #[test]
+    fn persistent_worker_isolates_audio_errors_completes_insert_and_exits_on_disconnect() {
+        // 1. AnswerInsert completes on Label("Listening") after Commands, emitting Ended(Ok),
+        //    and dropping `tx` causes `run_persistent` to exit immediately (no Monitor leak).
+        let (transport, mut brain) = mem_pair();
+        brain_script(
+            &mut brain,
+            &[
+                (ev::SESSION_CREATED, json!({"session": "s_ins", "brain": "test"})),
+                (
+                    ev::COMMANDS,
+                    json!({"cmds": [{"cmd_id": "ins1", "line": "type \"hi\"", "frame_seq": 1, "mode": "dry-run"}]}),
+                ),
+                (ev::LABEL_UPDATED, json!({"label": "Listening"})),
+            ],
+        );
+        let (backends, _) = fakes::backends(None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(WorkerCmd::AnswerInsert { text: "hi".into() }).unwrap();
+        let mut events = Vec::new();
+        let mut tx_opt = Some(tx);
+        run_persistent(
+            ClientConfig::new("freefall-windows/0.1"),
+            || Ok(transport),
+            backends,
+            with_stop(Box::new(Vec::new), Arc::new(AtomicBool::new(false))),
+            None,
+            rx,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            &mut |e| {
+                if matches!(
+                    e,
+                    SessionEvent::Ended {
+                        error: None,
+                        stopped: false
+                    }
+                ) {
+                    // Drop the sender instead of sending Shutdown: worker must exit on Disconnected.
+                    let _ = tx_opt.take();
+                }
+                events.push(e);
+            },
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            SessionEvent::Ended {
+                error: None,
+                stopped: false
+            }
+        )));
+
+        // 2. Voice error (`audio_empty`) arriving while a real planner task is running
+        //    emits BrainError without terminating the active task prematurely.
+        let (transport2, mut brain2) = mem_pair();
+        brain_script(
+            &mut brain2,
+            &[
+                (ev::SESSION_CREATED, json!({"session": "s_aud", "brain": "test"})),
+                (
+                    ev::TASK_UPDATED,
+                    json!({"task_id": 7, "state": "active", "title": "Open notes"}),
+                ),
+                (ev::ERROR, json!({"code": "audio_empty", "message": "No audio"})),
+                (
+                    ev::TASK_UPDATED,
+                    json!({"task_id": 7, "state": "done", "title": "Open notes"}),
+                ),
+            ],
+        );
+        let (backends2, _) = fakes::backends(None);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(WorkerCmd::Submit {
+            text: "Open notes".into(),
+            replay: false,
+        })
+        .unwrap();
+        tx2.send(WorkerCmd::AudioEnd).unwrap();
+        let tx2_stop = tx2.clone();
+        let mut events2 = Vec::new();
+        run_persistent(
+            ClientConfig::new("freefall-windows/0.1"),
+            || Ok(transport2),
+            backends2,
+            with_stop(Box::new(Vec::new), Arc::new(AtomicBool::new(false))),
+            None,
+            rx2,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            &mut |e| {
+                if matches!(e, SessionEvent::Ended { .. }) {
+                    let _ = tx2_stop.send(WorkerCmd::Shutdown);
+                }
+                events2.push(e);
+            },
+        );
+        let ended_events: Vec<_> = events2
+            .iter()
+            .filter(|e| matches!(e, SessionEvent::Ended { .. }))
+            .collect();
+        assert_eq!(ended_events.len(), 1, "stray audio_empty must not end the active task");
+        assert!(matches!(
+            ended_events[0],
+            SessionEvent::Ended {
+                error: None,
+                stopped: false
+            }
+        ));
+        assert!(
+            events2
+                .iter()
+                .any(|e| matches!(e, SessionEvent::BrainError { code, .. } if code == "audio_empty"))
+        );
+
+        // 3. Low-level monitor stop while idle still emits Ended { stopped: true } so UI drops mic.
+        let (transport3, mut brain3) = mem_pair();
+        brain_script(
+            &mut brain3,
+            &[(ev::SESSION_CREATED, json!({"session": "s_stp", "brain": "test"}))],
+        );
+        let (backends3, _) = fakes::backends(None);
+        let (_tx3, rx3) = std::sync::mpsc::channel();
+        let mut events3 = Vec::new();
+        run_persistent(
+            ClientConfig::new("freefall-windows/0.1"),
+            || Ok(transport3),
+            backends3,
+            with_stop(Box::new(Vec::new), Arc::new(AtomicBool::new(true))),
+            None,
+            rx3,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            &mut |e| events3.push(e),
+        );
+        assert!(matches!(
+            events3.last(),
+            Some(SessionEvent::Ended {
+                error: None,
+                stopped: true
+            })
+        ));
     }
 }

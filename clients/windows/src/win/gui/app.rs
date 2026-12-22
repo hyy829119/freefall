@@ -144,6 +144,13 @@ impl PageKind {
     }
 }
 
+/// Origin tag on `App::events` so stale probes or retiring workers cannot corrupt a newer session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EventSource {
+    Probe(u64),
+    Worker(u64),
+}
+
 /// The History and Settings windows.
 struct Page {
     kind: PageKind,
@@ -170,8 +177,10 @@ struct App {
     model: Model,
     store: Store,
     settings: Settings,
-    events: Receiver<SessionEvent>,
-    sender: Sender<SessionEvent>,
+    events: Receiver<(EventSource, SessionEvent)>,
+    sender: Sender<(EventSource, SessionEvent)>,
+    probe_gen: u64,
+    worker_gen: u64,
     stop: Arc<AtomicBool>,
     clock: Instant,
     brain: Option<Child>,
@@ -459,6 +468,8 @@ unsafe fn setup() -> Result<(), String> {
             settings,
             events: rx,
             sender: tx,
+            probe_gen: 0,
+            worker_gen: 0,
             stop: Arc::new(AtomicBool::new(false)),
             clock: Instant::now(),
             brain: None,
@@ -802,6 +813,8 @@ impl App {
                 None,
             );
             let _ = DestroyMenu(menu);
+            // Re-post event wakeup in case WM_APP_EVENT arrived while TrackPopupMenu held APP.
+            let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
             match cmd.0 as usize {
                 MENU_OPEN => self.show_popover(),
                 MENU_HISTORY => self.open_page(PageKind::History),
@@ -1039,7 +1052,13 @@ impl App {
                 self.model.answer = None;
                 self.model.answer_note = None;
             }
-            Hit::DismissNotice => self.model.notice = None,
+            Hit::DismissNotice => {
+                self.model.notice = None;
+                if self.wants_live && !self.model.live {
+                    self.wants_live = false;
+                    self.refresh_disclosure();
+                }
+            }
             Hit::Stop => self.stop_everything(),
             Hit::History => self.open_page(PageKind::History),
             Hit::Quit => {
@@ -1096,6 +1115,10 @@ impl App {
         let text = String::from_utf16_lossy(&buf[..n]).trim().to_string();
         if text.is_empty() || self.model.busy() {
             return;
+        }
+        if self.wants_live && !self.model.live {
+            self.wants_live = false;
+            self.refresh_disclosure();
         }
         if !self.model.consent {
             self.model.notice = Some("Read what is sent and to whom, then press I understand.".into());
@@ -1165,17 +1188,20 @@ impl App {
     /// Demo model always runs as a dry run or Guide.
     pub(super) fn start_task_in(&mut self, text: String, forced: Option<Mode>, replay: bool) {
         self.stop_speech();
+        if self.model.listening {
+            self.abort_active_listening_for_task();
+        }
         self.restore_drive_foreground(forced.unwrap_or(self.settings.mode));
         if forced.is_some() {
             // Forced mode (e.g. Dry-run demo or replay) gets a fresh session in that mode.
-            self.reset_session();
+            self.reset_idle_worker();
         }
         self.ensure_session(forced);
         if !self.send_worker(WorkerCmd::Submit {
             text: text.clone(),
             replay,
         }) {
-            self.reset_session();
+            self.reset_idle_worker();
             self.ensure_session(forced);
             let _ = self.send_worker(WorkerCmd::Submit { text, replay });
         }
@@ -1200,6 +1226,8 @@ impl App {
             }
         };
         self.model.apply(SessionEvent::Connecting, self.now(), unix_now());
+        self.probe_gen = self.probe_gen.wrapping_add(1).max(1);
+        let probe_gen = self.probe_gen;
         let tx = self.sender.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
@@ -1207,7 +1235,7 @@ impl App {
             let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
             cfg.owner_token = token;
             let e = worker::check(cfg, || WsTransport::connect(&brain, Duration::from_secs(3)), backends);
-            let _ = tx.send(e);
+            let _ = tx.send((EventSource::Probe(probe_gen), e));
             // SAFETY: as in start_task.
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
@@ -1216,14 +1244,30 @@ impl App {
     }
 
     fn on_events(&mut self) {
+        let mut any = false;
         let mut ended = false;
         while let Ok(c) = self.checks.try_recv() {
+            any = true;
             self.key_checked(c);
         }
-        self.drain_bg_messages();
+        any |= self.drain_bg_messages();
         let now = self.now();
         let unix = unix_now();
-        while let Ok(e) = self.events.try_recv() {
+        while let Ok((src, e)) = self.events.try_recv() {
+            match src {
+                EventSource::Worker(g) if g != self.worker_gen => continue,
+                EventSource::Probe(g) => {
+                    if g != self.probe_gen {
+                        continue;
+                    }
+                    // Never let an older connectivity probe tear down an active worker session.
+                    if self.worker_tx.is_some() && self.worker_alive.load(Ordering::Acquire) {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            any = true;
             let was_local_live = self.model.local_live;
             let unreachable = matches!(e, SessionEvent::Unreachable { .. });
             let end = match &e {
@@ -1272,11 +1316,17 @@ impl App {
                     }
                 }
                 SessionEvent::Unreachable { .. } => {
-                    self.worker_tx = None;
-                    self.worker_mode = None;
-                    self.mic = None;
-                    self.talk_held = false;
+                    if matches!(src, EventSource::Worker(_)) {
+                        self.worker_gen = self.worker_gen.wrapping_add(1);
+                        self.worker_alive.store(false, Ordering::Release);
+                        self.worker_tx = None;
+                        self.worker_mode = None;
+                    }
+                    self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
                     self.mic_auto_stop_gen.store(0, Ordering::Release);
+                    self.mic = None;
+                    self.mic_streamed_speech.store(false, Ordering::Release);
+                    self.talk_held = false;
                     self.mic_level_bits.store(0, Ordering::Relaxed);
                     self.wants_live = false;
                     self.voice_player.flush();
@@ -1288,16 +1338,30 @@ impl App {
             if was_local_live && !self.model.local_live {
                 self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
                 self.mic_auto_stop_gen.store(0, Ordering::Release);
-                self.mic_streamed_speech.store(false, Ordering::Release);
                 self.mic = None;
+                self.mic_streamed_speech.store(false, Ordering::Release);
                 self.mic_level_bits.store(0, Ordering::Relaxed);
                 self.refresh_disclosure();
             }
             if let Some((error, stopped)) = end {
                 if stopped {
+                    self.worker_gen = self.worker_gen.wrapping_add(1);
+                    self.worker_alive.store(false, Ordering::Release);
                     self.worker_tx = None;
                     self.worker_mode = None;
+                    self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
+                    self.mic_auto_stop_gen.store(0, Ordering::Release);
+                    self.mic = None;
+                    self.mic_streamed_speech.store(false, Ordering::Release);
+                    self.talk_held = false;
+                    self.mic_level_bits.store(0, Ordering::Relaxed);
+                    self.wants_live = false;
+                    self.model.live = false;
+                    self.model.live_detail = None;
+                    self.model.clear_voice_activity();
                     self.stop_speech();
+                    self.voice_player.flush();
+                    self.refresh_disclosure();
                 }
                 self.demo_ended(error);
             }
@@ -1320,6 +1384,9 @@ impl App {
                 }
             }
         }
+        if !any {
+            return;
+        }
         if ended {
             self.store.save_history(&self.model.history);
         }
@@ -1330,7 +1397,9 @@ impl App {
         self.relayout();
     }
 
-    fn recheck_later(&self) {
+    fn recheck_later(&mut self) {
+        self.probe_gen = self.probe_gen.wrapping_add(1).max(1);
+        let probe_gen = self.probe_gen;
         let hwnd = self.popover.0 as isize;
         let tx = self.sender.clone();
         // Only while the brain the app started loads: always ours, with its token.
@@ -1343,7 +1412,7 @@ impl App {
             let mut cfg = ClientConfig::new(crate::CLIENT_NAME);
             cfg.owner_token = token;
             let e = worker::check(cfg, || WsTransport::connect(&brain, Duration::from_secs(3)), backends);
-            let _ = tx.send(e);
+            let _ = tx.send((EventSource::Probe(probe_gen), e));
             // SAFETY: as in start_task.
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
@@ -1354,6 +1423,9 @@ impl App {
     // ---- frame tick: the companion, the popover's live parts ----
 
     fn tick(&mut self) {
+        // Drain any background/session events whose WM_APP_EVENT wakeup was dropped
+        // while a modal TrackPopupMenu held APP's RefCell borrow.
+        self.on_events();
         let now = self.now();
         let dt = if self.last_tick > 0.0 {
             (now - self.last_tick).clamp(0.001, 0.1)
@@ -1398,8 +1470,14 @@ impl App {
         } else {
             false
         };
-        if (double_esc && (self.model.live || self.model.listening || self.model.busy() || self.model.transcribing))
-            || (self.stop.load(Ordering::SeqCst) && (self.model.local_live || self.model.listening))
+        if (double_esc
+            && (self.model.live
+                || self.model.listening
+                || self.model.busy()
+                || self.model.transcribing
+                || self.mic_test.is_busy()))
+            || (self.stop.load(Ordering::SeqCst)
+                && (self.model.live || self.model.listening || self.mic_test.is_busy()))
         {
             self.stop_everything();
         } else if let Some(conf) = self.model.confirm.as_ref() {
@@ -1407,7 +1485,7 @@ impl App {
             let (front, empty) = unsafe {
                 (
                     GetForegroundWindow() == self.popover,
-                    GetWindowTextLengthW(self.edit) == 0,
+                    GetWindowTextLengthW(self.edit) == 0 || self.edit_voice_synced,
                 )
             };
             if esc_edge {
@@ -1968,8 +2046,12 @@ impl App {
         }
         let mut voice_changed = self.pages[i].kind == PageKind::Settings
             && self.pages[i].settings.tab == 1
+            && !self.settings.voice_stays_local()
             && self.flush_voice_stt_fields(i);
-        if self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 1 && self.settings.is_custom_live()
+        if self.pages[i].kind == PageKind::Settings
+            && self.pages[i].settings.tab == 1
+            && !self.settings.voice_stays_local()
+            && self.settings.is_custom_live()
         {
             voice_changed |= self.flush_live_fields(i);
         }
@@ -2113,15 +2195,22 @@ impl App {
         self.voice_player.flush();
         self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
         self.mic_auto_stop_gen.store(0, Ordering::Release);
-        self.mic_streamed_speech.store(false, Ordering::Release);
+        // Drop `self.mic` first so its WinMM flush completes before clearing shared atomics.
         self.mic = None;
+        self.mic_streamed_speech.store(false, Ordering::Release);
         self.talk_held = false;
         self.mic_level_bits.store(0, Ordering::Relaxed);
+        let had_wants_live = self.wants_live;
+        self.wants_live = false;
         self.model.clear_voice_activity();
         self.model.confirm = None;
         if self.model.live {
             self.set_live(false);
+        } else if had_wants_live {
+            self.refresh_disclosure();
         }
+        self.worker_gen = self.worker_gen.wrapping_add(1);
+        self.worker_alive.store(false, Ordering::Release);
         self.worker_mode = None;
         if let Some(tx) = self.worker_tx.take() {
             let _ = tx.send(WorkerCmd::Stop);

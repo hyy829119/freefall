@@ -66,7 +66,8 @@ pub const CONFIRM_ARM_S: f64 = 0.4;
 
 /// Safety timeout for clearing the "Transcribing…" ask-field placeholder if
 /// the brain never replies after `input.audio.end` (e.g. a dropped message).
-const TRANSCRIBING_TIMEOUT_S: f64 = 20.0;
+/// Kept comfortably above the brain's 30 s STT timeout and 30 s MaxDuration VAD cap.
+const TRANSCRIBING_TIMEOUT_S: f64 = 45.0;
 /// Cooldown after a task finishes before local Live re-arms the microphone.
 pub const LOCAL_LIVE_POST_TASK_COOLDOWN_S: f64 = 0.45;
 /// Cooldown after spoken TTS playback ends so speaker tail/reverb dies out.
@@ -492,6 +493,15 @@ impl Model {
                 LocalLiveStep::None
             };
         }
+        if self.busy() || self.confirm.is_some() {
+            self.local_live_rearm_at = None;
+            self.live_detail = Some("Waiting for reply\u{2026}".into());
+            return if self.listening {
+                LocalLiveStep::PauseMicForSpeech
+            } else {
+                LocalLiveStep::None
+            };
+        }
         if self.listening {
             let want = self.local_live_ready_detail();
             if self.live_detail.as_deref() != Some(want.as_str()) {
@@ -499,7 +509,7 @@ impl Model {
             }
             return LocalLiveStep::None;
         }
-        if self.transcribing || self.busy() || self.confirm.is_some() {
+        if self.transcribing {
             self.local_live_rearm_at = None;
             self.live_detail = Some("Waiting for reply\u{2026}".into());
             return LocalLiveStep::None;
@@ -549,6 +559,28 @@ impl Model {
         self.transcribing = false;
         self.transcribing_since = None;
         self.pending_ask_text = None;
+    }
+
+    /// Clear transient session-owned state when the persistent worker is reset
+    /// (mode/scope change, provider switch, or brain restart) so UI never locks up.
+    pub fn reset_session_state(&mut self, now: f64) {
+        self.current = None;
+        self.confirm = None;
+        self.flight_target = None;
+        self.click_ripple_at = None;
+        self.live = false;
+        self.local_live = false;
+        self.live_detail = None;
+        self.local_live_label = None;
+        self.local_live_rearm_at = None;
+        self.local_live_errors = 0;
+        self.clear_voice_activity();
+        if self.answer_note.as_deref() == Some("Inserting\u{2026}") {
+            self.answer_note = None;
+        }
+        if !matches!(self.buddy, BuddyState::Done | BuddyState::Error) {
+            self.set_buddy(BuddyState::Idle, "", now);
+        }
     }
 
     /// Take the latest recognized voice text waiting to populate the ask field.
@@ -910,6 +942,9 @@ impl Model {
                 }
                 if code == "insert" {
                     self.answer_note = Some(message);
+                } else if self.busy() && matches!(code.as_str(), "audio" | "audio_empty" | "audio_busy") {
+                    // Keep the active task's Now card and Buddy status intact when a stray voice tap fails.
+                    self.notice = Some(message);
                 } else {
                     self.answer = Some(problem_words(&message));
                     self.answer_is_problem = true;
@@ -1647,8 +1682,11 @@ mod tests {
         assert!(m.transcribing);
         assert_eq!(m.take_pending_ask_text(), None);
 
-        // Safety timeout guarantees placeholder never stays stuck on "Transcribing…".
+        // Must NOT prematurely time out at 20 s (below the 30 s STT / MaxDuration window),
+        // and must still clear once past TRANSCRIBING_TIMEOUT_S.
         m.tick(23.5);
+        assert!(m.transcribing);
+        m.tick(3.0 + TRANSCRIBING_TIMEOUT_S + 0.5);
         assert!(!m.transcribing);
         assert_eq!(m.ask_placeholder(), "Ask Freefall to do something");
     }
@@ -2105,5 +2143,45 @@ mod tests {
             "",
             Some("Notepad")
         ));
+    }
+
+    #[test]
+    fn reset_session_state_and_local_live_busy_guard_prevent_lockout() {
+        let mut m = Model::new("Ctrl+Space", true, Vec::new());
+        m.start_local_live(Some("Qwen3-ASR 1.7B".into()), 1.0);
+        m.begin_listening();
+        m.apply(
+            SessionEvent::Submitted {
+                text: "Open WPS".into(),
+            },
+            1.2,
+            1000,
+        );
+        m.answer_note = Some("Inserting\u{2026}".into());
+        // Local Live must pause an unexpectedly open mic while a task is busy.
+        assert_eq!(m.step_local_live(1.3, false), LocalLiveStep::PauseMicForSpeech);
+
+        // Stray voice error during an active task surfaces as notice without overwriting buddy to Error.
+        m.set_buddy(BuddyState::Working, "Working", 1.4);
+        m.apply(
+            SessionEvent::BrainError {
+                code: "audio_empty".into(),
+                message: "No audio".into(),
+            },
+            1.5,
+            1000,
+        );
+        assert_eq!(m.notice.as_deref(), Some("No audio"));
+        assert_eq!(m.buddy, BuddyState::Working);
+
+        // Full session reset clears task, live, local_live, listening, confirm, and Inserting… note.
+        m.reset_session_state(2.0);
+        assert!(!m.busy());
+        assert!(!m.live);
+        assert!(!m.local_live);
+        assert!(!m.listening);
+        assert!(m.confirm.is_none());
+        assert!(m.answer_note.is_none());
+        assert_eq!(m.buddy, BuddyState::Idle);
     }
 }

@@ -424,7 +424,7 @@ class Config:
     def base_url(self, vendor: str) -> str:
         url = self.base_url_unchecked(vendor)
         if url:
-            check_base_url(vendor, url, allow_ws=vendor in ("dashscope", "qwen-omni", "custom-realtime"))
+            check_base_url(vendor, url, allow_ws=vendor in ("qwen", "dashscope", "qwen-omni", "custom-realtime"))
         return url
 
     def live_base_url_for(self, vendor: str) -> str:

@@ -473,7 +473,7 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
-        self.cancel_tools()
+        cancelled_tools = self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
@@ -481,9 +481,11 @@ class LiveAgent:
             t.add_done_callback(_consume_result)
         if self._delegate is not None:
             await self.s.cancel_delegate(self._delegate)
-        if others:
-            # Bounded: a send that never comes back must not hold the stop.
-            await asyncio.wait(others, timeout=PUMP_CLOSE_WAIT_S)
+        wait_tasks = [*others, *cancelled_tools]
+        if wait_tasks:
+            # Bounded: a send or cancelled tool cleanup must unwind before live_stop returns
+            # (so Session.acting is released) without ever hanging stop.
+            await asyncio.wait(wait_tasks, timeout=PUMP_CLOSE_WAIT_S)
         # The provider's own close gets the same bounded wait as the pumps, and
         # for the same reason: it runs as its own task, and the stop waits on it
         # for PUMP_CLOSE_WAIT_S rather than waiting for its cancellation to
@@ -968,10 +970,14 @@ class LiveAgent:
             out = await self.s.live_act(ready)
             if any(act_denied(o) for o in out):
                 self.denials += 1
-        failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
+        failed = any(
+            o.startswith("busy") or act_failed(o) or (_trailing_group(o) or "").startswith("not drawn") for o in out
+        )
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
+        if getattr(self.s, "frames_held", None) is not None:
+            return {"ok": False, "error": self.s.held_message()}
         if self.act_lock.locked() or self.last_act_t is not None:
             # A backend can send act and check together. Wait for the action
             # to finish without holding the action lock while the screen catches up.
@@ -980,6 +986,8 @@ class LiveAgent:
 
             if await self.s.ring.wait_for(ready, timeout=1.2) is None:
                 return {"ok": False, "error": "no fresh screen frame after the action"}
+            if getattr(self.s, "frames_held", None) is not None:
+                return {"ok": False, "error": self.s.held_message()}
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
@@ -1013,9 +1021,18 @@ class LiveAgent:
                 # looping, say): the new request used to die here as a bare
                 # "busy" error the voice model could only apologise for, and
                 # no task was ever created for it. Queue it behind the job
-                # instead. A busy Live act batch is short and stays a refusal.
+                # instead. Never queue while stopping, paused, or guard-tripped.
                 job = getattr(s, "job", None)
-                if not (job is not None and not job.done() and not getattr(s, "acting", False)):
+                can_queue = (
+                    "busy" in str(exc).lower()
+                    and job is not None
+                    and not job.done()
+                    and not getattr(s, "acting", False)
+                    and not getattr(s, "stopping", False)
+                    and getattr(s, "status", None) != "Paused"
+                    and not s.guard_tripped()
+                )
+                if not can_queue:
                     return {"ok": False, "error": str(exc)}
                 watcher = asyncio.create_task(self._queued_delegate(text.strip()))
                 self.tasks.add(watcher)
@@ -1052,15 +1069,21 @@ class LiveAgent:
         then report its end like a delegate that started right away."""
         s = self.s
         while not self.closed:
+            if getattr(s, "stopping", False) or getattr(s, "status", None) == "Paused" or s.guard_tripped():
+                return
             job = getattr(s, "job", None)
-            if job is None or job.done():
+            if (job is None or job.done()) and not getattr(s, "acting", False):
                 break
             await asyncio.sleep(0.25)
-        if self.closed:
+        if self.closed or getattr(s, "stopping", False) or getattr(s, "status", None) == "Paused" or s.guard_tripped():
             return
         try:
             t = await s.start(text, user=False)
-        except Exception:
+        except Exception as exc:
+            try:
+                await self.backend.send_text(f"[queued task did not start: {str(exc)[:160]}]")
+            except Exception:
+                pass
             return
         self._delegate = getattr(s, "job", None)
         await self._watch_delegate(t["task_id"], self._delegate)

@@ -23,7 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
-use super::{App, HOTKEY_OPEN_ID, HOTKEY_STOP_ID, HOTKEY_TALK_ID, LAST_FOREGROUND, PageKind, WM_APP_EVENT, unix_now};
+use super::{
+    App, EventSource, HOTKEY_OPEN_ID, HOTKEY_STOP_ID, HOTKEY_TALK_ID, LAST_FOREGROUND, PageKind, WM_APP_EVENT, unix_now,
+};
 use crate::ui::app_notes;
 use crate::ui::brain::{self, LOCAL_SPEECH_MODELS};
 use crate::ui::draw::{FieldId, Hit};
@@ -47,6 +49,10 @@ pub(super) enum BgMsg {
     SpeechStatus {
         epoch: u64,
         line: String,
+    },
+    SpeechStatusDone {
+        epoch: u64,
+        ok: bool,
     },
     SpeechInstallLine {
         job_id: u64,
@@ -212,7 +218,9 @@ impl App {
         if self.worker_tx.is_some() && self.worker_alive.load(Ordering::Acquire) && self.worker_mode == Some(mode) {
             return;
         }
-        self.reset_session();
+        self.reset_idle_worker();
+        self.worker_gen = self.worker_gen.wrapping_add(1).max(1);
+        let worker_gen = self.worker_gen;
         self.stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = self.stop.clone();
         let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -264,7 +272,7 @@ impl App {
                 let _alive_guard = AliveGuard(alive);
                 let pointer_tx = tx.clone();
                 let pointer_push: worker::PointerPush = Arc::new(move |e: SessionEvent| {
-                    let _ = pointer_tx.send(e);
+                    let _ = pointer_tx.send((EventSource::Worker(worker_gen), e));
                     // SAFETY: wakes UI thread on our own window so the Drop begins
                     // flying before a Drive-mode smooth glide finishes.
                     unsafe {
@@ -272,7 +280,7 @@ impl App {
                     }
                 });
                 let mut emit = |e: SessionEvent| {
-                    let _ = tx.send(e);
+                    let _ = tx.send((EventSource::Worker(worker_gen), e));
                     unsafe {
                         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
                     }
@@ -351,12 +359,52 @@ impl App {
             .ok();
     }
 
-    pub(super) fn reset_session(&mut self) {
-        self.stop_speech();
+    /// Shut down only the background worker thread and invalidate its event generation
+    /// (used internally when replacing an idle worker while preserving caller-owned state).
+    pub(super) fn reset_idle_worker(&mut self) {
+        self.worker_gen = self.worker_gen.wrapping_add(1);
         self.worker_alive.store(false, Ordering::Release);
         self.worker_mode = None;
         if let Some(tx) = self.worker_tx.take() {
             let _ = tx.send(WorkerCmd::Shutdown);
+        }
+    }
+
+    /// Tear down the persistent worker AND all session-owned UI/audio state (mic, Live,
+    /// current task, confirmation, demo) when settings, capture scope, or brain config change.
+    pub(super) fn reset_session(&mut self) {
+        self.stop_speech();
+        self.voice_player.flush();
+        self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
+        self.mic_auto_stop_gen.store(0, Ordering::Release);
+        self.mic = None;
+        self.mic_streamed_speech.store(false, Ordering::Release);
+        self.talk_held = false;
+        self.mic_level_bits.store(0, Ordering::Relaxed);
+        self.wants_live = false;
+        self.reset_idle_worker();
+        let now = self.now();
+        self.model.reset_session_state(now);
+        if self.demo == crate::ui::onboarding::Demo::Running {
+            self.demo = crate::ui::onboarding::Demo::Idle;
+        }
+    }
+
+    /// Abort an open microphone capture before starting a typed task so VAD auto-stop
+    /// never fires `AudioEnd` concurrently with the new task.
+    pub(super) fn abort_active_listening_for_task(&mut self) {
+        if !self.model.listening {
+            return;
+        }
+        self.talk_held = false;
+        self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
+        self.mic_auto_stop_gen.store(0, Ordering::Release);
+        self.mic = None;
+        let had_partial = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
+        self.mic_level_bits.store(0, Ordering::Relaxed);
+        self.model.end_listening(false, self.now());
+        if had_partial && !self.model.busy() {
+            self.reset_idle_worker();
         }
     }
 
@@ -403,7 +451,7 @@ impl App {
     }
 
     pub(super) fn speak_if_enabled(&mut self, text: &str) {
-        if !self.settings.voice_on || self.model.cloud_live() {
+        if text.trim().is_empty() || !self.settings.voice_on || self.model.cloud_live() {
             return;
         }
         let cfg = self.speak_config();
@@ -457,22 +505,32 @@ impl App {
         if !self.model.local_live || !self.model.listening {
             return;
         }
-        let streamed = self.mic_streamed_speech.load(Ordering::Acquire);
-        if streamed {
-            self.stop_listening_with_reason("tts_pause");
-            return;
-        }
-        // No speech onset yet: drop mic cleanly without sending `AudioEnd` or erroring.
+        // Drop `self.mic` first so its WinMM flush finishes before checking whether speech streamed.
         self.talk_held = false;
         self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
         self.mic_auto_stop_gen.store(0, Ordering::Release);
-        self.mic_streamed_speech.store(false, Ordering::Release);
         self.mic = None;
+        let streamed = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
         self.mic_level_bits.store(0, Ordering::Relaxed);
         let now = self.now();
-        self.model.end_listening(false, now);
-        self.model
-            .schedule_local_live_rearm(now, crate::ui::model::LOCAL_LIVE_POST_TTS_COOLDOWN_S);
+        if streamed && !self.model.busy() && self.model.confirm.is_none() {
+            self.restore_drive_foreground(self.settings.mode);
+            let sent = self.send_worker(WorkerCmd::AudioEnd);
+            self.model.end_listening(sent, now);
+            if sent {
+                self.model
+                    .set_buddy(crate::ui::theme::BuddyState::Thinking, "Thinking", now);
+            }
+        } else {
+            self.model.end_listening(false, now);
+            if streamed && !self.model.busy() {
+                self.reset_idle_worker();
+            }
+            if !self.model.busy() && self.model.confirm.is_none() {
+                self.model
+                    .schedule_local_live_rearm(now, crate::ui::model::LOCAL_LIVE_POST_TTS_COOLDOWN_S);
+            }
+        }
         self.relayout();
     }
 
@@ -480,12 +538,17 @@ impl App {
         if self.mic_test.is_recording() {
             self.stop_mic_test_if_recording();
         }
+        if self.wants_live && !self.model.live {
+            self.wants_live = false;
+            self.refresh_disclosure();
+        }
         if !self.model.consent {
             self.model.notice = Some("Read what is sent and to whom, then press I understand.".into());
             self.show_popover();
             self.relayout();
             return false;
         }
+        self.stop.store(false, Ordering::SeqCst);
         if !local_live_turn {
             self.stop_speech();
         }
@@ -599,11 +662,11 @@ impl App {
         self.talk_held = false;
         self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
         self.mic_auto_stop_gen.store(0, Ordering::Release);
-        self.mic_level_bits.store(0, Ordering::Relaxed);
         if !self.model.cloud_live() {
             // Dropping `self.mic` flushes the final partial WinMM buffer into `worker_tx`
-            // strictly before `WorkerCmd::AudioEnd` is queued.
+            // strictly before `WorkerCmd::AudioEnd` is queued and before zeroing `mic_level_bits`.
             self.mic = None;
+            self.mic_level_bits.store(0, Ordering::Relaxed);
             let streamed = !self.model.local_live || self.mic_streamed_speech.swap(false, Ordering::AcqRel);
             let chunks = self.mic_chunks_sent.load(Ordering::Acquire);
             let vad_snap = self.mic_vad_snapshot.lock().ok().and_then(|g| *g);
@@ -692,7 +755,7 @@ impl App {
                         (!s.is_empty()).then(|| s.to_string())
                     });
                 self.model.start_local_live(model_label, self.now());
-                if !self.model.transcribing {
+                if !self.model.transcribing && !self.model.busy() && self.model.confirm.is_none() {
                     self.clear_ask_edit();
                     if !self.start_local_live_turn() {
                         self.model.stop_local_live(self.now());
@@ -719,6 +782,18 @@ impl App {
             if self.mic_test.is_recording() {
                 self.stop_mic_test_if_recording();
             }
+            if self.model.listening {
+                // Cleanly abort any active click-to-talk / hold-to-talk capture before
+                // opening Cloud Live so `model.listening` never sticks true and leaks hot mic.
+                self.talk_held = false;
+                self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
+                self.mic_auto_stop_gen.store(0, Ordering::Release);
+                self.mic = None;
+                self.mic_streamed_speech.store(false, Ordering::Release);
+                self.mic_level_bits.store(0, Ordering::Relaxed);
+                self.model.end_listening(false, self.now());
+            }
+            self.stop.store(false, Ordering::SeqCst);
             self.stop_speech();
             self.ensure_session(None);
             let Some(tx) = self.worker_tx.clone() else { return };
@@ -759,16 +834,17 @@ impl App {
                 self.talk_held = false;
                 self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
                 self.mic_auto_stop_gen.store(0, Ordering::Release);
-                let had_partial_audio = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
+                // Drop `self.mic` first so its WinMM flush completes before inspecting `mic_streamed_speech`.
                 self.mic = None;
+                let had_partial_audio = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
                 self.mic_level_bits.store(0, Ordering::Relaxed);
                 self.model.stop_local_live(self.now());
                 self.stop_speech();
                 self.voice_player.flush();
                 // If user cancelled mid-sentence after audio chunks were already sent,
-                // reset the idle session so partial PCM never prepends to the next utterance.
+                // reset the idle worker so partial PCM never prepends to the next utterance.
                 if had_partial_audio && !self.model.busy() {
-                    self.reset_session();
+                    self.reset_idle_worker();
                 }
             } else {
                 self.model.live = false;
@@ -868,16 +944,17 @@ impl App {
     pub(super) fn restart_active_mic_if_needed(&mut self) {
         self.stop_mic_test_if_recording();
         if self.model.local_live && self.model.listening {
-            let had_partial = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
             self.mic_listen_gen = self.mic_listen_gen.wrapping_add(1).max(1);
             self.mic_auto_stop_gen.store(0, Ordering::Release);
+            // Drop `self.mic` first so WinMM flush completes before checking `mic_streamed_speech`.
             self.mic = None;
+            let had_partial = self.mic_streamed_speech.swap(false, Ordering::AcqRel);
             self.mic_level_bits.store(0, Ordering::Relaxed);
             self.model.end_listening(false, self.now());
             // Discard any partial PCM already buffered in the brain so old-mic fragments
             // never prepend to the next utterance after switching device / AEC.
             if had_partial && !self.model.busy() {
-                self.reset_session();
+                self.reset_idle_worker();
             }
             if !self.start_local_live_turn() {
                 self.model.stop_local_live(self.now());
@@ -1033,11 +1110,14 @@ impl App {
                     if let Some(ref s) = stt_spec {
                         cmd.args(["--stt", s]);
                     }
-                    // Scrub inherited planner/owner credentials before injecting only the scoped STT key.
+                    // Scrub inherited planner/live/owner credentials before injecting only the scoped STT key.
                     for acc in brain::key_accounts() {
                         cmd.env_remove(acc);
                     }
                     cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT);
+                    cmd.env_remove(brain::LIVE_API_KEY_ACCOUNT);
+                    cmd.env_remove("FREEFALL_LIVE_BASE_URL");
+                    cmd.env_remove("FREEFALL_ALLOW_CLEARTEXT_BASE_URL");
                     cmd.env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV);
                     cmd.env_remove("FREEFALL_APP_KEYS");
                     for (k, v) in &env_keys {
@@ -1066,6 +1146,9 @@ impl App {
                         if !has_voice_key {
                             cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT);
                         }
+                    } else {
+                        cmd.env_remove("FREEFALL_STT_BASE_URL");
+                        cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT);
                     }
                     let res = cmd.output();
                     let _ = std::fs::remove_file(&wav_path);
@@ -1236,16 +1319,22 @@ impl App {
                 .args(["-m", "freefall.cli", "speech-model", "status", "--all-runtimes"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
-            if let Ok(o) = out {
-                for line in String::from_utf8_lossy(&o.stdout).lines() {
-                    let _ = tx.send(BgMsg::SpeechStatus {
-                        epoch,
-                        line: line.to_string(),
-                    });
+            let ok = match out {
+                Ok(o) => {
+                    let success = o.status.success();
+                    for line in String::from_utf8_lossy(&o.stdout).lines() {
+                        let _ = tx.send(BgMsg::SpeechStatus {
+                            epoch,
+                            line: line.to_string(),
+                        });
+                    }
+                    success
                 }
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
-                }
+                Err(_) => false,
+            };
+            let _ = tx.send(BgMsg::SpeechStatusDone { epoch, ok });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
             }
         });
     }
@@ -1371,10 +1460,14 @@ impl App {
 
     pub(super) fn remove_speech_model(&mut self, idx: usize) {
         let Some(sm) = LOCAL_SPEECH_MODELS.get(idx) else { return };
-        if sm.is_built_in() || self.speech_install.working.is_some() {
+        if !self.speech_install.begin_remove(sm.id) {
             return;
         }
-        let Some((py, flags)) = self.brain_python() else { return };
+        let Some((py, flags)) = self.brain_python() else {
+            self.speech_install
+                .remove_failed(sm.id, "Freefall brain runtime not found.".into());
+            return;
+        };
         let id = sm.id.to_string();
         // If the brain we started currently uses this model, switch away and stop it
         // BEFORE deleting files so Windows releases open ONNX / worker file handles.
@@ -1472,6 +1565,7 @@ impl App {
                 cmd.env_remove(account);
             }
             cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
+                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
                 .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
                 .env_remove("FREEFALL_APP_KEYS")
                 .env_remove("HF_TOKEN")
@@ -1615,16 +1709,24 @@ impl App {
         system::open_settings(&url);
     }
 
-    pub(super) fn drain_bg_messages(&mut self) {
+    pub(super) fn drain_bg_messages(&mut self) -> bool {
+        let mut any = false;
         while let Ok(status) = self.chatgpt_rx.try_recv() {
+            any = true;
             self.chatgpt_sign_in = status;
             self.refresh_disclosure();
         }
         while let Ok(msg) = self.bg_rx.try_recv() {
+            any = true;
             match msg {
                 BgMsg::SpeechStatus { epoch, line } => {
                     if epoch == self.speech_status_gen {
                         self.speech_install.feed_status(&line);
+                    }
+                }
+                BgMsg::SpeechStatusDone { epoch, ok } => {
+                    if epoch == self.speech_status_gen {
+                        self.speech_install.finish_refresh(ok);
                     }
                 }
                 BgMsg::SpeechInstallLine { job_id, line } => {
@@ -1716,6 +1818,7 @@ impl App {
                 }
             }
         }
+        any
     }
 
     // ---- Complete Settings tab clicks ----
@@ -1859,6 +1962,8 @@ impl App {
                 {
                     if self.model.cloud_live() {
                         self.set_live(false);
+                    } else if self.wants_live {
+                        self.wants_live = false;
                     }
                     self.settings.live_provider = spec.to_string();
                     if !brain::is_custom_live_provider(spec)
@@ -1990,7 +2095,9 @@ impl App {
             Hit::DownloadSpeechModel(idx) => self.install_speech_model(idx),
             Hit::ImportSpeechModel(idx) => self.pick_speech_model_import(i, idx),
             Hit::UseSpeechModel(idx) => {
-                if let Some(sm) = LOCAL_SPEECH_MODELS.get(idx) {
+                if let Some(sm) = LOCAL_SPEECH_MODELS.get(idx)
+                    && !self.speech_install.is_removing(sm.id)
+                {
                     self.clear_cloud_voice_drafts();
                     self.settings.speech_model = sm.id.to_string();
                     self.store.save_settings(&self.settings);
@@ -2071,8 +2178,8 @@ impl App {
             Hit::Tab(t) => {
                 if self.pages[i].settings.tab == 1 && t != 1 {
                     self.stop_mic_test_if_recording();
-                    let mut changed = self.flush_voice_stt_fields(i);
-                    if self.settings.is_custom_live() {
+                    let mut changed = !self.settings.voice_stays_local() && self.flush_voice_stt_fields(i);
+                    if !self.settings.voice_stays_local() && self.settings.is_custom_live() {
                         changed |= self.flush_live_fields(i);
                     }
                     self.pages[i].settings.voice_key_draft.clear();

@@ -39,9 +39,18 @@ HTTP_DECIDER_DEFAULT_URL = "http://127.0.0.1:8199/v1"  # decide/http_decider.py'
 UNKNOWN_ENDPOINT = "unknown"
 
 
-def _loopback_server(cfg: Config, vendor: str) -> bool:
+def _loopback_server(cfg: Config, vendor: str, *, kind: str | None = None) -> bool:
     try:
-        url = cfg.live_base_url_for(vendor) if vendor == "custom-realtime" else cfg.base_url(vendor)
+        has_live_override = getattr(cfg, "has_live_base_url_override", None)
+        if vendor == "custom-realtime" or (
+            kind == "live provider"
+            and vendor == "openai-compatible"
+            and callable(has_live_override)
+            and has_live_override()
+        ):
+            url = cfg.live_base_url_for(vendor)
+        else:
+            url = cfg.base_url(vendor)
     except ValueError:
         return False
     if not url and vendor == "nemotron":
@@ -51,8 +60,8 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
     return _is_loopback(urlsplit(url).hostname)
 
 
-def sanitize_endpoint(url: str) -> str:
-    """Return `scheme://host[:port]` for an http(s) URL, else `unknown`.
+def sanitize_endpoint(url: str, *, allow_ws: bool = False) -> str:
+    """Return `scheme://host[:port]` for an http(s) (or optionally ws(s)) URL, else `unknown`.
 
     Never echoes credentials, path, query or fragment so a separate client can
     disclose the real self-hosted destination safely (public #2286).
@@ -67,7 +76,8 @@ def sanitize_endpoint(url: str) -> str:
         port = parts.port
     except ValueError:
         return UNKNOWN_ENDPOINT
-    if scheme not in ("http", "https") or not host:
+    allowed = ("http", "https", "ws", "wss") if allow_ws else ("http", "https")
+    if scheme not in allowed or not host:
         return UNKNOWN_ENDPOINT
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host):
         return UNKNOWN_ENDPOINT
@@ -89,6 +99,8 @@ def _self_hosted_vendor(kind: str, spec: str | None) -> str | None:
 
 def self_hosted_endpoints(cfg: Config, *, voice_local: bool = False) -> dict[str, str]:
     """Sanitized endpoint origins for configured self-hosted jobs (public #2286)."""
+    import os
+
     jobs = (
         ("provider", cfg.provider),
         ("decider", cfg.decider),
@@ -99,12 +111,17 @@ def self_hosted_endpoints(cfg: Config, *, voice_local: bool = False) -> dict[str
         vendor = _self_hosted_vendor(job, spec)
         if vendor is None:
             continue
-        raw = cfg.base_url_unchecked(vendor)
+        if job == "stt":
+            raw = (os.environ.get("FREEFALL_STT_BASE_URL") or getattr(cfg, "stt_base_url", "") or "").strip()
+            if not raw:
+                raw = cfg.base_url_unchecked(vendor)
+        else:
+            raw = cfg.base_url_unchecked(vendor)
         if not raw and vendor == "nemotron":
             raw = NEMOTRON_DEFAULT_URL
         elif not raw and vendor == "http":
             raw = HTTP_DECIDER_DEFAULT_URL
-        out[job] = sanitize_endpoint(raw)
+        out[job] = sanitize_endpoint(raw, allow_ws=(job == "stt"))
     return out
 
 
@@ -116,10 +133,10 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
             return True
         if vendor == "structured":  # structured:<provider spec>
             return bool(rest) and is_local("provider", rest, cfg)
-        return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
+        return vendor in SELF_HOSTED and _loopback_server(cfg, vendor, kind=kind)
     if vendor in OFFLINE_PROVIDERS:
         return True
-    return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
+    return vendor in SELF_HOSTED and _loopback_server(cfg, vendor, kind=kind)
 
 
 def _same(spec: str, allowed: str) -> bool:

@@ -93,6 +93,7 @@ class OpenAIRealtimeBackend:
         self._turns = SpokenTurns() if speak and self.vendor == "openai" else None
         self._response_active = False
         self._pending_response_create = False
+        self._pending_tools: set[str] = set()
 
     def url(self) -> str:
         return realtime_ws_url(self.base_url, self.model)
@@ -107,7 +108,7 @@ class OpenAIRealtimeBackend:
                 "interrupt_response": True,
             },
         }
-        if self.speak:
+        if self._turns is not None:
             audio_in["noise_reduction"] = {"type": "far_field"}
             # Keep speech detection, but only Freefall may start a spoken turn.
             audio_in["turn_detection"].update(
@@ -146,19 +147,25 @@ class OpenAIRealtimeBackend:
             proxy=ws_proxy(url),
         )
         self._ws = await self._cm.__aenter__()
-        await self._send(self.session_update(system, tools))
+        try:
+            await self._send(self.session_update(system, tools))
+        except BaseException:
+            await self.close()
+            raise
         self._images.clear()
         self._crops_since_full = 0
+        self._pending_tools.clear()
         self.prefers_crops = False  # no full screen in the new conversation yet
 
     async def _send(self, payload: dict) -> None:
-        if self._ws is None:
-            raise ProviderError("Realtime WebSocket is not connected")
         async with self._lock:
+            ws = self._ws
+            if ws is None:
+                raise ProviderError("Realtime WebSocket is not connected")
             # Speech may have started while an image occupied the socket.
             if payload["type"] == "input_audio_buffer.append" and not self.accepts_mic():
                 return
-            await self._ws.send(json.dumps(payload))
+            await ws.send(json.dumps(payload))
 
     def accepts_mic(self) -> bool:
         return self._turns is None or self._turns.listening(time.monotonic())
@@ -207,10 +214,11 @@ class OpenAIRealtimeBackend:
 
     async def _respond(self) -> None:
         if self._turns is None:
-            if self._response_active:
+            if self._response_active or self._pending_tools:
                 self._pending_response_create = True
                 return
             self._pending_response_create = False
+            self._response_active = True
             await self._send({"type": "response.create"})
             return
         request = {"type": "response.create"}
@@ -239,6 +247,7 @@ class OpenAIRealtimeBackend:
         # A stopped tool must not start another spoken turn during teardown.
         cancelled = result.get("cancelled") is True
         if self._turns is None:
+            self._pending_tools.discard(call_id)
             if not cancelled:
                 await self._respond()
         else:
@@ -268,7 +277,11 @@ class OpenAIRealtimeBackend:
             kind = ev.get("type", "")
             turns = self._turns
             if turns is not None and kind == "session.updated":
-                settings = ev.get("session", {}).get("audio", {}).get("input", {}).get("turn_detection") or {}
+                sess = ev.get("session") if isinstance(ev.get("session"), dict) else {}
+                audio_cfg = sess.get("audio") if isinstance(sess.get("audio"), dict) else {}
+                audio_in_cfg = audio_cfg.get("input") if isinstance(audio_cfg.get("input"), dict) else {}
+                td = audio_in_cfg.get("turn_detection")
+                settings = td if isinstance(td, dict) else {}
                 if settings.get("create_response") is not False or settings.get("interrupt_response") is not False:
                     yield LiveEvent("error", text="OpenAI did not enable manual voice turns")
                     yield LiveEvent("closed")
@@ -284,32 +297,41 @@ class OpenAIRealtimeBackend:
                 if isinstance(response_id, str) and response_id in cancelled_responses:
                     continue
                 if kind in self.text_delta_events:
-                    yield LiveEvent("transcript_out", text=ev.get("delta", ""))
+                    delta = ev.get("delta")
+                    yield LiveEvent("transcript_out", text=delta if isinstance(delta, str) else "")
                 else:
                     try:
-                        audio = base64.b64decode(ev.get("delta", ""))
+                        raw_audio = ev.get("delta")
+                        if not isinstance(raw_audio, str):
+                            continue
+                        audio = base64.b64decode(raw_audio)
                     except (binascii.Error, ValueError, TypeError):
                         continue
                     if turns is not None:
                         turns.playback(len(audio), time.monotonic())
                     yield LiveEvent("audio_out", audio=audio)
             elif kind == "conversation.item.input_audio_transcription.delta":
-                yield LiveEvent("transcript_in", text=ev.get("delta", ""))
+                delta = ev.get("delta")
+                yield LiveEvent("transcript_in", text=delta if isinstance(delta, str) else "")
             elif kind == "conversation.item.input_audio_transcription.completed":
-                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
+                transcript = ev.get("transcript")
+                yield LiveEvent("transcript_in", text=transcript if isinstance(transcript, str) else "", final=True)
             elif kind == "input_audio_buffer.speech_started":
                 if turns is not None:
-                    turns.speech_started(ev.get("item_id", ""), time.monotonic())
+                    turns.speech_started(str(ev.get("item_id") or ""), time.monotonic())
                 yield LiveEvent("activity", active=True)
             elif kind == "input_audio_buffer.speech_stopped":
                 yield LiveEvent("activity", active=False)
             elif kind == "input_audio_buffer.committed":
-                if turns is not None and turns.accept(ev.get("item_id", ""), time.monotonic()):
+                if turns is not None and turns.accept(str(ev.get("item_id") or ""), time.monotonic()):
                     await self._respond()
             elif kind == self.function_call_event or kind in self.extra_function_call_events:
                 if kind == "response.output_item.done":
                     # The argument stream can end even when the call is interrupted.
-                    ev = ev.get("item") or {}
+                    item = ev.get("item")
+                    if not isinstance(item, dict):
+                        continue
+                    ev = item
                     status_ok = ev.get("status") == "completed" or (
                         self.accept_missing_status and ev.get("status") is None
                     )
@@ -322,15 +344,22 @@ class OpenAIRealtimeBackend:
                     seen_calls[call_id] = None
                     if len(seen_calls) > 256:
                         del seen_calls[next(iter(seen_calls))]
-                try:
-                    args = json.loads(ev.get("arguments") or "{}")
-                except ValueError:
-                    args = {"_raw": ev.get("arguments")}
+                raw_args = ev.get("arguments")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    try:
+                        args = json.loads(raw_args or "{}")
+                    except (ValueError, TypeError):
+                        args = {"_raw": raw_args}
                 if not isinstance(args, dict):
                     args = {"_raw": args}
                 if turns is not None:
                     turns.tool_started(call_id)
-                yield LiveEvent("tool_call", call_id=call_id, name=ev.get("name", ""), args=args)
+                elif call_id:
+                    self._pending_tools.add(call_id)
+                name = ev.get("name")
+                yield LiveEvent("tool_call", call_id=call_id, name=name if isinstance(name, str) else "", args=args)
             elif kind == "response.done":
                 self._response_active = False
                 resp = ev.get("response")
@@ -358,20 +387,26 @@ class OpenAIRealtimeBackend:
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
                 yield LiveEvent("turn_complete")
-                if turns is None and self._pending_response_create:
-                    self._pending_response_create = False
-                    await self._send({"type": "response.create"})
+                if turns is None and self._pending_response_create and not self._pending_tools:
+                    await self._respond()
             elif kind == "error":
                 self._response_active = False
-                err = ev.get("error") or {}
+                raw_err = ev.get("error")
+                err = raw_err if isinstance(raw_err, dict) else {"message": str(raw_err) if raw_err else "error"}
+                event_id = str(err.get("event_id") or "")
+                closing = turns is not None and event_id.startswith("freefall_voice_")
+                if turns is not None and turns.responding and not closing:
+                    # Release half-duplex mic gate when a response.create fails without response.done.
+                    turns.done("failed", time.monotonic())
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
-                if turns is not None and str(err.get("event_id", "")).startswith("freefall_voice_"):
+                if closing:
                     yield LiveEvent("closed")
                     return
 
     async def close(self) -> None:
         self._response_active = False
         self._pending_response_create = False
+        self._pending_tools.clear()
         if self._turns is not None:
             self._turns = SpokenTurns()
         cm, self._cm, self._ws = self._cm, None, None

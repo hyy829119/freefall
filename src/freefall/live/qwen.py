@@ -193,7 +193,7 @@ def _resolve_base_url(config) -> str:
         return qwen_realtime_base_url(config.live_base_url_for("dashscope"))
     explicit = config.base_url("dashscope")
     if explicit:
-        return explicit
+        return qwen_realtime_base_url(explicit)
     has_override = getattr(config, "has_stt_base_url_override", None)
     if _is_qwen_stt(config) and callable(has_override) and has_override():
         return qwen_realtime_base_url(config.stt_base_url_for("qwen"))

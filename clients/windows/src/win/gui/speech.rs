@@ -168,6 +168,7 @@ impl Speaker {
     pub fn shutdown(&self) {
         self.openai_active.store(false, Ordering::SeqCst);
         self.openai_streaming.store(0, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         self.player.flush();
         self.sapi.shutdown();
     }
@@ -411,7 +412,7 @@ fn stream_openai_tts(
     speed: f64,
     text: &str,
     player: &VoicePlayer,
-    epoch_ref: &AtomicU64,
+    epoch_ref: &Arc<AtomicU64>,
     epoch: u64,
 ) -> bool {
     let body = serde_json::json!({
@@ -544,13 +545,13 @@ fn stream_openai_tts(
                     return true;
                 }
                 let chunk: Vec<u8> = pending.drain(..STREAM_CHUNK_BYTES).collect();
-                player.play(chunk);
+                player.play_gated(chunk, epoch_ref.clone(), epoch);
                 played = true;
             }
         }
         if epoch_ref.load(Ordering::SeqCst) == epoch && pending.len() >= 2 {
             let even = pending.len() - (pending.len() % 2);
-            player.play(pending[..even].to_vec());
+            player.play_gated(pending[..even].to_vec(), epoch_ref.clone(), epoch);
             played = true;
         }
         played

@@ -90,6 +90,8 @@ pub struct SpeechInstall {
     pub qwen_setup_error: Option<String>,
     /// Resumable on-disk partial download progress in `(0.0, 1.0)` per model id.
     pub partial: HashMap<String, f64>,
+    /// Model id currently being deleted on a background thread.
+    pub removing: Option<String>,
 }
 
 impl SpeechInstall {
@@ -122,6 +124,41 @@ impl SpeechInstall {
                 );
             }
         }
+    }
+
+    /// Finish a `speech-model status` probe when the subprocess exited without emitting
+    /// a `qwen-asr-runtime` line (or failed to launch), preventing permanent "Checking…".
+    pub fn finish_refresh(&mut self, ok: bool) {
+        if !ok {
+            if self.qwen_runtime_ready.is_none() {
+                self.qwen_runtime_ready = Some(false);
+            }
+            for m in LOCAL_SPEECH_MODELS {
+                if !m.is_built_in()
+                    && self.working.as_deref() != Some(m.id)
+                    && matches!(self.states.get(m.id), None | Some(SpeechModelState::Checking))
+                {
+                    self.states.insert(
+                        m.id.to_string(),
+                        SpeechModelState::Unavailable("Could not check speech models".into()),
+                    );
+                }
+            }
+        } else if self.qwen_runtime_ready.is_none() {
+            self.qwen_runtime_ready = Some(false);
+        }
+    }
+
+    pub fn begin_remove(&mut self, id: &str) -> bool {
+        if self.working.is_some() || self.removing.is_some() || Self::find_model(id).is_none_or(|m| m.is_built_in()) {
+            return false;
+        }
+        self.removing = Some(id.to_string());
+        true
+    }
+
+    pub fn is_removing(&self, id: &str) -> bool {
+        self.removing.as_deref() == Some(id)
     }
 
     pub fn partial_progress(&self, id: &str) -> Option<f64> {
@@ -196,6 +233,7 @@ impl SpeechInstall {
         };
         if model.is_built_in()
             || self.working.is_some()
+            || self.removing.is_some()
             || self.no_brain
             || ((self.unavailable || self.needs_runtime) && model.needs_onnx_runtime())
             || self.states.get(id) == Some(&SpeechModelState::Ready)
@@ -391,6 +429,9 @@ impl SpeechInstall {
     }
 
     pub fn removed(&mut self, id: &str) {
+        if self.removing.as_deref() == Some(id) {
+            self.removing = None;
+        }
         if self.working.as_deref() == Some(id) || Self::find_model(id).is_some_and(|m| m.is_built_in()) {
             return;
         }
@@ -399,6 +440,9 @@ impl SpeechInstall {
     }
 
     pub fn remove_failed(&mut self, id: &str, msg: String) {
+        if self.removing.as_deref() == Some(id) {
+            self.removing = None;
+        }
         if self.working.as_deref() == Some(id) || Self::find_model(id).is_some_and(|m| m.is_built_in()) {
             return;
         }
@@ -525,6 +569,12 @@ impl SpeechWorker {
     /// Queue one utterance under `epoch`. Lines sharing the current epoch play
     /// sequentially; lines from an older epoch are skipped automatically.
     pub fn enqueue(&self, epoch: u64, job: SpeechJob) {
+        // Hold `pending` across the epoch check, send, and slot update so a stale
+        // fallback thread can never overwrite a newer epoch's completion receiver.
+        let Ok(mut slot) = self.pending.lock() else { return };
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let (pending_tx, finished_rx) = mpsc::channel::<()>();
         if self
             .tx
@@ -534,7 +584,6 @@ impl SpeechWorker {
                 pending: pending_tx,
             })
             .is_ok()
-            && let Ok(mut slot) = self.pending.lock()
         {
             *slot = Some(finished_rx);
         }
@@ -898,5 +947,39 @@ mod tests {
         worker.enqueue(0, job("hello"));
         worker.shutdown();
         assert!(!worker.speaking());
+    }
+
+    #[test]
+    fn speech_install_finish_refresh_remove_guard_and_stale_epoch_enqueue() {
+        let mut inst = SpeechInstall::new();
+        inst.begin_refresh();
+        assert_eq!(inst.qwen_runtime_ready, None);
+        inst.finish_refresh(false);
+        assert_eq!(inst.qwen_runtime_ready, Some(false));
+        assert!(matches!(inst.state("parakeet:v3"), SpeechModelState::Unavailable(_)));
+
+        // Duplicate concurrent removal and installing while removing are rejected.
+        inst.feed_status("parakeet:v3 ready");
+        assert!(inst.begin_remove("parakeet:v3"));
+        assert!(inst.is_removing("parakeet:v3"));
+        assert!(!inst.begin_remove("parakeet:v3"));
+        assert!(!inst.can_install("whisper:small"));
+        inst.removed("parakeet:v3");
+        assert!(!inst.is_removing("parakeet:v3"));
+        assert_eq!(inst.state("parakeet:v3"), SpeechModelState::Missing);
+
+        // Enqueueing a stale epoch must never overwrite an active newer epoch's speaking() state.
+        let (events, seen) = mpsc::channel();
+        let (go, resume) = mpsc::channel();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let worker = SpeechWorker::spawn(epoch.clone(), move || Some(Box::new(FakeBackend { events, resume })));
+        worker.enqueue(1, job("active"));
+        assert_eq!(seen.recv_timeout(Duration::from_secs(2)).unwrap(), "active");
+        assert!(worker.speaking());
+        // Stale epoch 0 arrives late from a fallback thread: must be ignored without clobbering `speaking()`.
+        worker.enqueue(0, job("stale-fallback"));
+        assert!(worker.speaking());
+        go.send(()).unwrap();
+        worker.shutdown();
     }
 }

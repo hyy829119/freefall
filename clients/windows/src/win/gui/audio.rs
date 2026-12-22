@@ -5,7 +5,7 @@
 //! calling WinMM from a callback thread).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -532,7 +532,10 @@ impl Drop for MicCapture {
 }
 
 enum PlayerMsg {
-    Play(Vec<u8>),
+    Play {
+        pcm: Vec<u8>,
+        gate: Option<(Arc<AtomicU64>, u64)>,
+    },
     Flush,
     Shutdown,
 }
@@ -628,19 +631,29 @@ impl VoicePlayer {
                             } else {
                                 idle_ticks = 0;
                             }
+                        } else {
+                            playing_bg.store(false, Ordering::Relaxed);
                         }
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match msg {
-                    PlayerMsg::Play(pcm) => {
+                    PlayerMsg::Play { pcm, gate } => {
+                        if let Some((ref epoch_ref, expected)) = gate
+                            && epoch_ref.load(Ordering::SeqCst) != expected
+                        {
+                            playing_bg.store(!active.is_empty(), Ordering::Relaxed);
+                            continue;
+                        }
                         if pcm.len() < 2 {
+                            playing_bg.store(!active.is_empty(), Ordering::Relaxed);
                             continue;
                         }
                         idle_ticks = 0;
                         let even = pcm.len() - (pcm.len() % 2);
                         if !open_device(&mut hwo) {
+                            playing_bg.store(false, Ordering::Relaxed);
                             continue;
                         }
                         let handle = hwo.unwrap();
@@ -716,7 +729,19 @@ impl VoicePlayer {
     pub fn play(&self, pcm: Vec<u8>) {
         if pcm.len() >= 2 {
             self.playing.store(true, Ordering::Relaxed);
-            let _ = self.tx.send(PlayerMsg::Play(pcm));
+            let _ = self.tx.send(PlayerMsg::Play { pcm, gate: None });
+        }
+    }
+
+    /// Queue PCM only if `epoch_ref` still matches `expected` both now and when
+    /// the audio worker thread dequeues the buffer (prevents post-stop/barge-in audio leaks).
+    pub fn play_gated(&self, pcm: Vec<u8>, epoch_ref: Arc<AtomicU64>, expected: u64) {
+        if pcm.len() >= 2 && epoch_ref.load(Ordering::SeqCst) == expected {
+            self.playing.store(true, Ordering::Relaxed);
+            let _ = self.tx.send(PlayerMsg::Play {
+                pcm,
+                gate: Some((epoch_ref, expected)),
+            });
         }
     }
 

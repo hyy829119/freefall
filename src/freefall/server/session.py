@@ -674,6 +674,8 @@ class Session:
         audio_db = rms_dbfs(pcm)
         early_status = "none"
         try:
+            if self.live is not None or self._live_starting:
+                return
             failure = None
             text = None
             if early is not None:
@@ -683,6 +685,8 @@ class Session:
                 early_status = getattr(early, "last_drop_reason", "used" if text is not None else "discarded")
                 if text is not None and self.telemetry:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if self.live is not None or self._live_starting:
+                return
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 voiced = heard_speech(pcm, 24000)
@@ -695,6 +699,8 @@ class Session:
                     text = ""
                 else:
                     text = await self.speech().transcribe(pcm, 24000)
+            if self.live is not None or self._live_starting:
+                return
             # Drop noise tags, ASR silent-audio outro hallucinations, and decode loops
             # so background chatter never launches a desktop task.
             raw_chars = len((text or "").strip())
@@ -839,7 +845,10 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                task = asyncio.create_task(self.listen(bytes(self.audio), early))
+                if early is not None:
+                    task.add_done_callback(lambda _, e=early: e.cancel())
+                self.transcription = task
                 self.audio.clear()
             case "input.text.append":
                 self.request_pointer = _point(d.get("pointer"))
@@ -1538,6 +1547,10 @@ class Session:
             return
         self._live_starting = True
         gen = self._live_gen
+        # Cancel any in-flight push-to-talk transcription so a stale clip cannot
+        # start a planner task, trigger stop(), or emit audio errors after Live begins.
+        if self.transcription is not None and not self.transcription.done():
+            self.transcription.cancel()
         try:
             cfg = self.cfg
             if provider is not None and not isinstance(provider, str):

@@ -431,7 +431,24 @@ def main() -> int:
                             supports_context = False
                     _emit(proto_out, {"ok": True, **runtime_info})
                 except Exception as exc:
-                    _emit(proto_out, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    low = err_text.lower()
+                    is_cuda = "cuda" in low or "cublas" in low or "cudnn" in low
+                    is_oom = "out of memory" in low
+                    fatal = is_cuda and not is_oom
+                    if (
+                        is_cuda
+                        and torch_mod is not None
+                        and hasattr(torch_mod, "cuda")
+                        and hasattr(torch_mod.cuda, "empty_cache")
+                    ):
+                        try:
+                            torch_mod.cuda.empty_cache()
+                        except Exception:
+                            fatal = True
+                    _emit(proto_out, {"ok": False, "error": err_text, "fatal": fatal})
+                    if fatal:
+                        return 1
                 continue
             if cmd == "transcribe":
                 if model is None:
@@ -525,7 +542,24 @@ def main() -> int:
                     }
                     _emit(proto_out, reply)
                 except Exception as exc:
-                    _emit(proto_out, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                    err_text = f"{type(exc).__name__}: {exc}"
+                    low = err_text.lower()
+                    is_cuda = "cuda" in low or "cublas" in low or "cudnn" in low
+                    is_oom = "out of memory" in low
+                    fatal = is_cuda and not is_oom
+                    if (
+                        is_cuda
+                        and torch_mod is not None
+                        and hasattr(torch_mod, "cuda")
+                        and hasattr(torch_mod.cuda, "empty_cache")
+                    ):
+                        try:
+                            torch_mod.cuda.empty_cache()
+                        except Exception:
+                            fatal = True
+                    _emit(proto_out, {"ok": False, "error": err_text, "fatal": fatal})
+                    if fatal:
+                        return 1
                 continue
             _emit(proto_out, {"ok": False, "error": f"unknown command: {cmd!r}"})
         return 0
