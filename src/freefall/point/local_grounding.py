@@ -15,6 +15,7 @@ checks, and SHA-256 verification whenever the Hub reports an LFS hash.
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
 import json
 import os
@@ -263,13 +264,23 @@ class RemoteFile:
     sha256: str | None = None
 
 
+def _is_disk_full(exc: BaseException) -> bool:
+    return getattr(exc, "errno", None) in (errno.ENOSPC, 28) or getattr(exc, "winerror", None) == 112
+
+
+def _safe_filename(name: str) -> bool:
+    if not name or "/" in name or "\\" in name or ".." in name:
+        return False
+    return all(ord(c) >= 32 and ord(c) != 127 for c in name)
+
+
 def _pick_from_siblings(
     entry: GroundingModelSpec, siblings: list[dict[str, Any]]
 ) -> tuple[RemoteFile, RemoteFile] | None:
     by_name: dict[str, dict[str, Any]] = {}
     for item in siblings:
         rf = str(item.get("rfilename") or "").strip()
-        if rf and rf.lower().endswith(".gguf") and "/" not in rf:
+        if rf and rf.lower().endswith(".gguf") and _safe_filename(rf):
             by_name[rf] = item
 
     def to_rf(item: dict[str, Any]) -> RemoteFile:
@@ -331,17 +342,21 @@ def _download_one_resumable(
     on_bytes: Callable[[int, int | None], None],
 ) -> None:
     """Download one GGUF file with HTTP Range `.resume` support and HF -> mirror fallback."""
+    if not _safe_filename(rf.filename):
+        raise LocalGroundingError(f"unsafe remote filename {rf.filename!r}")
+    resume = dest.with_name(dest.name + _RESUME_SUFFIX)
     if _is_valid_gguf(dest):
         if rf.sha256 is None or _sha256_file(dest) == rf.sha256:
+            resume.unlink(missing_ok=True)
             sz = dest.stat().st_size
             on_bytes(sz, sz)
             return
 
-    resume = dest.with_name(dest.name + _RESUME_SUFFIX)
     last_err: Exception | None = None
 
     for host in hosts:
         url = f"{host}/{repo}/resolve/main/{rf.filename}"
+        prev_written = -1
         for _attempt in range(MAX_RESUME_CONTINUATIONS):
             existing = resume.stat().st_size if resume.is_file() else 0
             if existing >= 4:
@@ -399,14 +414,33 @@ def _download_one_resumable(
                         fh.flush()
 
                     if total_hint is not None and written < total_hint:
-                        # Short stream: keep `.resume` and continue from `written`.
+                        if written <= prev_written:
+                            last_err = LocalGroundingError(
+                                f"short stream without progress for {rf.filename} from {host}"
+                            )
+                            break
+                        prev_written = written
+                        # Short stream with forward progress: keep `.resume` and continue from `written`.
                         continue
                     break
-            except (httpx.HTTPError, OSError) as exc:
+            except OSError as exc:
+                if _is_disk_full(exc):
+                    raise LocalGroundingError(
+                        "Cannot save the grounding model: not enough disk space. "
+                        "Free up space and try again. Partial progress was saved and will resume next time."
+                    ) from exc
+                last_err = exc
+                progressed = resume.is_file() and resume.stat().st_size > existing
+                if progressed:
+                    prev_written = resume.stat().st_size
+                    continue
+                break
+            except httpx.HTTPError as exc:
                 last_err = exc
                 # Try continuing if we made progress on this host; else fail over to next host.
                 progressed = resume.is_file() and resume.stat().st_size > existing
                 if progressed:
+                    prev_written = resume.stat().st_size
                     continue
                 break
         else:
@@ -449,11 +483,26 @@ def install(
     timeout = httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0)
     with httpx.Client(timeout=timeout, transport=transport, headers={"User-Agent": "freefall-grounding/1"}) as client:
         weight_rf, mmproj_rf = resolve_remote_files(entry, client, hosts=use_hosts)
+        mmproj_dest = d / mmproj_rf.filename
+        weight_dest = d / weight_rf.filename
+
+        def _existing_bytes(dest_path: Path) -> int:
+            for cand in (dest_path, dest_path.with_name(dest_path.name + _RESUME_SUFFIX)):
+                if cand.is_file():
+                    try:
+                        return cand.stat().st_size
+                    except OSError:
+                        pass
+            return 0
+
         known_totals: dict[str, int] = {
             "weight": weight_rf.size or int(entry.approx_bytes * 0.82),
             "mmproj": mmproj_rf.size or int(entry.approx_bytes * 0.18),
         }
-        done_bytes: dict[str, int] = {"weight": 0, "mmproj": 0}
+        done_bytes: dict[str, int] = {
+            "weight": min(_existing_bytes(weight_dest), known_totals["weight"]),
+            "mmproj": min(_existing_bytes(mmproj_dest), known_totals["mmproj"]),
+        }
         last_pct = -1.0
 
         def emit_progress(slot: str, cur: int, total: int | None) -> None:
@@ -467,8 +516,6 @@ def install(
                 last_pct = frac
                 progress(frac)
 
-        mmproj_dest = d / mmproj_rf.filename
-        weight_dest = d / weight_rf.filename
         _download_one_resumable(
             client,
             entry.repo,
@@ -521,17 +568,31 @@ def import_model(
             if progress:
                 progress(min(0.99, copied / total))
             continue
-        tmp = Path(tempfile.mktemp(prefix=".import-", suffix=".part", dir=str(d)))
+        tmp: Path | None = None
         try:
-            with src_file.open("rb") as fin, tmp.open("wb") as fout:
-                while buf := fin.read(CHUNK):
-                    fout.write(buf)
-                    copied += len(buf)
-                    if progress:
-                        progress(min(0.99, copied / total))
+            with tempfile.NamedTemporaryFile(
+                mode="wb", delete=False, dir=str(d), prefix=".import-", suffix=".part"
+            ) as fout:
+                tmp = Path(fout.name)
+                with src_file.open("rb") as fin:
+                    while buf := fin.read(CHUNK):
+                        fout.write(buf)
+                        copied += len(buf)
+                        if progress:
+                            progress(min(0.99, copied / total))
             os.replace(tmp, dest)
+            dest.with_name(dest.name + _RESUME_SUFFIX).unlink(missing_ok=True)
+        except OSError as exc:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            if _is_disk_full(exc):
+                raise LocalGroundingError(
+                    "Cannot import the grounding model: not enough disk space. Free up space and try again."
+                ) from exc
+            raise LocalGroundingError(f"failed to import {src_file.name}: {exc}") from exc
         except Exception:
-            tmp.unlink(missing_ok=True)
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
             raise
     _write_manifest(canon, src_weight.name, src_mmproj.name, base_dir=base_dir)
     if progress:
@@ -543,8 +604,18 @@ def remove(spec: str, *, base_dir: Path | None = None) -> None:
     canon = canonical_spec(spec)
     stop_server(canon)
     d = model_dir(canon, base_dir)
-    if d.exists():
-        shutil.rmtree(d)
+    if not d.exists():
+        return
+    last_err: OSError | None = None
+    for attempt in range(4):
+        try:
+            shutil.rmtree(d)
+            return
+        except OSError as exc:
+            last_err = exc
+            if attempt < 3:
+                time.sleep(0.2)
+    raise LocalGroundingError(f"could not remove {canon}: {last_err}") from last_err
 
 
 # ---------------------------------------------------------------------------
@@ -564,10 +635,16 @@ def find_llama_server() -> Path | None:
         if p.is_file():
             return p
     names = ("llama-server.exe", "llama-server") if sys.platform == "win32" else ("llama-server",)
+    rt_dir = llama_runtime_dir()
     for name in names:
-        candidate = llama_runtime_dir() / name
+        candidate = rt_dir / name
         if candidate.is_file():
             return candidate
+    if rt_dir.is_dir():
+        for name in names:
+            for nested in sorted(rt_dir.glob(f"*/{name}")):
+                if nested.is_file():
+                    return nested
     for name in names:
         found = shutil.which(name)
         if found:
@@ -611,29 +688,49 @@ class _RunningServer:
 _SERVERS_LOCK = threading.Lock()
 _START_LOCK = threading.Lock()
 _SERVERS: dict[str, _RunningServer] = {}
+_STOP_GEN = 0
+
+
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def server_alive(spec: str) -> bool:
+    canon = canonical_spec(spec)
+    with _SERVERS_LOCK:
+        srv = _SERVERS.get(canon)
+        return srv is not None and srv.alive()
 
 
 def stop_server(spec: str | None = None) -> None:
     """Stop one or all managed local `llama-server` child processes."""
+    global _STOP_GEN
     with _SERVERS_LOCK:
+        _STOP_GEN += 1
         if spec is None:
             targets = list(_SERVERS.keys())
         else:
             canon = canonical_spec(spec)
             targets = [canon] if canon in _SERVERS else []
+        procs = []
         for key in targets:
             srv = _SERVERS.pop(key, None)
-            if srv is None:
-                continue
-            try:
-                if srv.alive():
-                    srv.proc.terminate()
-                    try:
-                        srv.proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        srv.proc.kill()
-            except Exception:
-                pass
+            if srv is not None:
+                procs.append(srv.proc)
+    for proc in procs:
+        _terminate_proc(proc)
 
 
 atexit.register(stop_server)
@@ -652,20 +749,19 @@ def ensure_server_running(
     canon = canonical_spec(spec)
     with _START_LOCK:
         with _SERVERS_LOCK:
+            start_gen = _STOP_GEN
             existing = _SERVERS.get(canon)
             if existing is not None and existing.alive():
                 return existing.base_url
             if existing is not None:
                 _SERVERS.pop(canon, None)
             # Keep at most one local grounding model loaded in GPU VRAM at a time.
+            stale_procs = []
             for other_key in list(_SERVERS.keys()):
                 other = _SERVERS.pop(other_key)
-                try:
-                    if other.alive():
-                        other.proc.terminate()
-                        other.proc.wait(timeout=2.0)
-                except Exception:
-                    pass
+                stale_procs.append(other.proc)
+        for p in stale_procs:
+            _terminate_proc(p)
 
         pair = installed_paths(canon, base_dir)
         if pair is None:
@@ -685,7 +781,8 @@ def ensure_server_running(
         log_dir = Path(base_dir) if base_dir is not None else (Path.home() / ".freefall")
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "grounding-server.log"
-        ngl = os.environ.get("FREEFALL_GROUNDING_NGL", "auto").strip() or "auto"
+        # Use numeric 99 layers by default for broad llama.cpp compatibility across CUDA, Vulkan, and CPU builds.
+        ngl = os.environ.get("FREEFALL_GROUNDING_NGL", "99").strip() or "99"
         cmd = [
             str(exe or "llama-server"),
             "--host",
@@ -726,42 +823,48 @@ def ensure_server_running(
 
         def default_health(url: str) -> bool:
             try:
-                with httpx.Client(timeout=1.5, proxy=None) as hc:
+                # trust_env=False ensures HTTP_PROXY/ALL_PROXY (Clash/v2ray) never hijacks 127.0.0.1 health checks.
+                with httpx.Client(timeout=1.5, trust_env=False) as hc:
                     r = hc.get(url)
                     return r.status_code == 200
             except Exception:
                 return False
 
         probe = health_check or default_health
-        deadline = time.monotonic() + max(2.0, float(timeout_s))
+        deadline = time.monotonic() + max(0.5, float(timeout_s))
         ready = False
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                tail = _read_log_tail(log_path)
-                raise LocalGroundingError(
-                    f"llama-server exited early (code {proc.returncode}) while loading {canon}"
-                    + (f": {tail}" if tail else "")
-                )
-            if probe(health_url):
-                ready = True
-                break
-            time.sleep(0.2)
+        try:
+            while time.monotonic() < deadline:
+                with _SERVERS_LOCK:
+                    aborted = _STOP_GEN != start_gen
+                if aborted:
+                    _terminate_proc(proc)
+                    raise LocalGroundingError("llama-server startup cancelled")
+                if proc.poll() is not None:
+                    tail = _read_log_tail(log_path)
+                    raise LocalGroundingError(
+                        f"llama-server exited early (code {proc.returncode}) while loading {canon}"
+                        + (f": {tail}" if tail else "")
+                    )
+                if probe(health_url):
+                    ready = True
+                    break
+                time.sleep(0.2)
+        except BaseException:
+            _terminate_proc(proc)
+            raise
 
         if not ready:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+            _terminate_proc(proc)
             raise LocalGroundingError(
                 f"llama-server did not become ready on 127.0.0.1:{chosen_port} within {timeout_s:.0f} s"
             )
 
         srv = _RunningServer(spec=canon, port=chosen_port, proc=proc, log_path=log_path)
         with _SERVERS_LOCK:
+            if _STOP_GEN != start_gen:
+                _terminate_proc(proc)
+                raise LocalGroundingError("llama-server startup cancelled")
             _SERVERS[canon] = srv
         return base_url
 
@@ -807,20 +910,31 @@ class LocalGroundingProvider:
     ):
         import asyncio
 
-        try:
-            inner = await asyncio.to_thread(self._ensure_inner)
-        except LocalGroundingError as exc:
-            raise ProviderError(str(exc)) from exc
-        gen = inner.stream(messages, images=images, tools=tools, max_tokens=max_tokens, **_kw)
-        try:
-            async for delta in gen:
+        for attempt in range(2):
+            try:
+                inner = await asyncio.to_thread(self._ensure_inner)
+            except LocalGroundingError as exc:
+                raise ProviderError(str(exc)) from exc
+            yielded = False
+            gen = inner.stream(messages, images=images, tools=tools, max_tokens=max_tokens, **_kw)
+            try:
+                async for delta in gen:
+                    yielded = True
+                    self.timing = inner.timing
+                    yield delta
+                return
+            except ProviderError:
+                # If llama-server crashed mid-turn before producing any token, restart once cleanly.
+                if attempt == 0 and not yielded and not server_alive(self.spec):
+                    self._inner = None
+                    self._inner_url = ""
+                    continue
+                raise
+            finally:
                 self.timing = inner.timing
-                yield delta
-        finally:
-            self.timing = inner.timing
-            aclose = getattr(gen, "aclose", None)
-            if callable(aclose):
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+                aclose = getattr(gen, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception:
+                        pass

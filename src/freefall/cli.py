@@ -1991,7 +1991,11 @@ def cmd_grounding_model(args):
         )
         return 0
 
-    spec = local_grounding.canonical_spec(args.model)
+    try:
+        spec = local_grounding.canonical_spec(args.model)
+    except local_grounding.LocalGroundingError as exc:
+        print(f"error {exc}", flush=True)
+        return 1
     if args.action == "remove":
         try:
             local_grounding.remove(spec)

@@ -160,7 +160,7 @@ impl GroundingInstall {
         if !LOCAL_GROUNDING_MODELS.iter().any(|m| m.id == id) {
             return;
         }
-        if self.working.as_deref() == Some(id) {
+        if self.working.as_deref() == Some(id) || self.removing.as_deref() == Some(id) {
             return;
         }
         match status {
@@ -262,15 +262,30 @@ impl GroundingInstall {
     }
 
     /// Called when the install/import child exits; returns the model id if it reached `Ready`.
-    pub fn ended(&mut self) -> Option<String> {
+    pub fn ended(&mut self, exit_ok: bool) -> Option<String> {
         let id = self.working.take()?;
         match self.states.get(&id) {
             Some(GroundingModelState::Ready) => Some(id),
             Some(GroundingModelState::Failed(_)) => None,
             _ => {
-                self.states.insert(id, GroundingModelState::Missing);
+                if exit_ok {
+                    self.states.insert(id, GroundingModelState::Missing);
+                } else {
+                    self.states.insert(
+                        id,
+                        GroundingModelState::Failed(
+                            "The download stopped unexpectedly. Partial progress was kept; try again.".into(),
+                        ),
+                    );
+                }
                 None
             }
+        }
+    }
+
+    pub fn fail_working(&mut self, msg: String) {
+        if let Some(id) = self.working.take() {
+            self.states.insert(id, GroundingModelState::Failed(msg));
         }
     }
 
@@ -354,9 +369,32 @@ mod tests {
 
         assert!(g.begin_download("holo3.1:4b"));
         g.feed_install("ready");
-        assert_eq!(g.ended(), Some("holo3.1:4b".into()));
+        assert_eq!(g.ended(true), Some("holo3.1:4b".into()));
         assert_eq!(g.state("holo3.1:4b"), GroundingModelState::Ready);
         assert_eq!(g.partial_progress("holo3.1:4b"), None);
+    }
+
+    #[test]
+    fn unexpected_non_zero_exit_records_failure_and_remove_ignores_stale_status() {
+        let mut g = GroundingInstall::new();
+        g.begin_refresh();
+        g.feed_status("holo3.1:4b missing");
+        g.feed_status("ui-tars:1.5-7b ready");
+        g.finish_refresh(true);
+
+        assert!(g.begin_download("holo3.1:4b"));
+        g.feed_install("progress 0.25");
+        assert_eq!(g.ended(false), None);
+        assert!(matches!(g.state("holo3.1:4b"), GroundingModelState::Failed(_)));
+        assert_eq!(g.partial_progress("holo3.1:4b"), Some(0.25));
+
+        // While removing ui-tars, stale status lines must not clobber the state.
+        assert!(g.begin_remove("ui-tars:1.5-7b"));
+        g.feed_status("ui-tars:1.5-7b ready");
+        assert!(g.is_removing("ui-tars:1.5-7b"));
+        g.removed("ui-tars:1.5-7b");
+        assert!(!g.is_removing("ui-tars:1.5-7b"));
+        assert_eq!(g.state("ui-tars:1.5-7b"), GroundingModelState::Missing);
     }
 
     #[test]

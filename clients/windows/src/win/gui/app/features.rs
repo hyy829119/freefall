@@ -1736,20 +1736,28 @@ impl App {
 
     fn spawn_grounding_worker(&mut self, args: Vec<String>) {
         let Some((py, flags)) = self.brain_python() else {
-            self.grounding_install.cancel();
+            self.grounding_install
+                .fail_working("Freefall brain runtime not found.".into());
             return;
         };
         self.grounding_job_id = self.grounding_job_id.wrapping_add(1);
         let job_id = self.grounding_job_id;
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
-        let child = Command::new(&py)
-            .args(&flags)
+        let mut cmd = Command::new(&py);
+        cmd.args(&flags)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        for account in brain::key_accounts() {
+            cmd.env_remove(account);
+        }
+        cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
+            .env_remove(brain::LIVE_API_KEY_ACCOUNT)
+            .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
+            .env_remove("FREEFALL_APP_KEYS");
+        let child = cmd.spawn();
         match child {
             Ok(mut ch) => {
                 let stdout = ch.stdout.take();
@@ -1786,18 +1794,24 @@ impl App {
                 });
             }
             Err(_) => {
-                self.grounding_install.cancel();
+                self.grounding_install
+                    .fail_working("Could not start grounding model download.".into());
             }
         }
     }
 
-    pub(super) fn cancel_grounding_download(&mut self) {
+    /// Terminate any active grounding model download/import during app shutdown without spawning a refresh.
+    pub(super) fn stop_grounding_download(&mut self) {
         self.grounding_job_id = self.grounding_job_id.wrapping_add(1);
         if let Some(mut ch) = self.grounding_child.take() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
         self.grounding_install.cancel();
+    }
+
+    pub(super) fn cancel_grounding_download(&mut self) {
+        self.stop_grounding_download();
         self.refresh_grounding_models();
     }
 
@@ -1828,11 +1842,18 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let res = Command::new(&py)
-                .args(&flags)
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags)
                 .args(["-m", "freefall.cli", "grounding-model", "remove", &id])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .creation_flags(CREATE_NO_WINDOW);
+            for account in brain::key_accounts() {
+                cmd.env_remove(account);
+            }
+            cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
+                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
+                .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
+                .env_remove("FREEFALL_APP_KEYS");
+            let res = cmd.output();
             let error = match res {
                 Ok(o) if o.status.success() => None,
                 Ok(o) => {
@@ -2140,10 +2161,12 @@ impl App {
                     if job_id != self.grounding_job_id {
                         continue;
                     }
-                    if let Some(mut ch) = self.grounding_child.take() {
-                        let _ = ch.wait();
-                    }
-                    if let Some(ready_id) = self.grounding_install.ended() {
+                    let exit_ok = self
+                        .grounding_child
+                        .take()
+                        .and_then(|mut ch| ch.wait().ok())
+                        .is_some_and(|st| st.success());
+                    if let Some(ready_id) = self.grounding_install.ended(exit_ok) {
                         let was_same = self.settings.grounding_model.trim().eq_ignore_ascii_case(&ready_id);
                         self.settings.grounding_model = ready_id;
                         self.store.save_settings(&self.settings);

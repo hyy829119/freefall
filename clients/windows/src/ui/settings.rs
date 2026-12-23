@@ -1561,10 +1561,33 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
             section!("Visual grounding model (optional)", {
                 let active_grounding = settings.grounding_model.trim();
                 let active_label = grounding_model_label(active_grounding);
-                let active_note = if active_grounding.is_empty() {
-                    "Optional and off by default: your main model plans and clicks on its own with zero extra VRAM."
+                let active_missing_weights = !active_grounding.is_empty()
+                    && matches!(
+                        facts.grounding.state(active_grounding),
+                        GroundingModelState::Missing | GroundingModelState::Failed(_)
+                    );
+                let active_missing_runtime =
+                    !active_grounding.is_empty() && facts.grounding.runtime_ready == Some(false);
+                let (active_note, active_dot) = if active_grounding.is_empty() {
+                    (
+                        "Optional and off by default: your main model plans and clicks on its own with zero extra VRAM.",
+                        p.ink3,
+                    )
+                } else if active_missing_weights {
+                    (
+                        "Selected, but model files are missing — download or import below (using main model until ready).",
+                        p.hold,
+                    )
+                } else if active_missing_runtime {
+                    (
+                        "Selected, but llama.cpp runtime is not installed yet — click Auto setup below (using main model until ready).",
+                        p.hold,
+                    )
                 } else {
-                    "Local llama-server starts on demand to refine click/drag coordinates; falls back to the main model if unavailable."
+                    (
+                        "Local llama-server starts on demand to refine click/drag coordinates; falls back to the main model if unavailable.",
+                        p.landed,
+                    )
                 };
                 let active_trailing = if active_grounding.is_empty() {
                     Trailing::Text(active_label)
@@ -1572,7 +1595,7 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     Trailing::Controls(vec![
                         Ctl::Status {
                             text: active_label,
-                            dot: p.landed,
+                            dot: active_dot,
                         },
                         Ctl::Button {
                             text: "Turn off",
@@ -3096,12 +3119,13 @@ mod tests {
         assert!(!all_hits.contains(&Hit::DisableGroundingModel));
         assert!(all_texts.iter().any(|t| t.contains("Paused at 42% (resumable)")));
 
-        // When enabled, shows Turn off button and marks active model.
+        // When enabled while llama-server runtime is missing, shows Turn off button AND honest amber note.
         let active = Settings {
             grounding_model: "holo3.1:4b".into(),
             ..def
         };
         let mut active_hits = Vec::new();
+        let mut active_texts = Vec::new();
         let mut y2 = 0.0_f32;
         while y2 <= probe.content_height {
             let s = layout(
@@ -3117,9 +3141,15 @@ mod tests {
                 &Estimate,
             );
             active_hits.extend(s.hits.iter().map(|(_, h)| *h));
+            active_texts.extend(s.texts().into_iter().map(str::to_string));
             y2 += HEIGHT * 0.5;
         }
         assert!(active_hits.contains(&Hit::DisableGroundingModel));
         assert!(!active_hits.contains(&Hit::UseGroundingModel(0)));
+        assert!(
+            active_texts
+                .iter()
+                .any(|t| t.contains("llama.cpp runtime is not installed yet"))
+        );
     }
 }

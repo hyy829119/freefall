@@ -1120,8 +1120,17 @@ class Session:
 
         if pointer_requires_private(self.cfg.pointer) and not self.private_capture:
             return None
+        cache_key = (
+            self.cfg.pointer,
+            self.cfg.pointer_grounding_refine,
+            self.cfg.pointer_grounding_space,
+            self.cfg.pointer_guard_box,
+        )
+        cached = getattr(self, "_pointer_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         try:
-            return get_pointer(self.cfg.pointer, self.cfg)
+            ptr = get_pointer(self.cfg.pointer, self.cfg)
         except PointerError as exc:
             if self.cfg.pointer.strip().lower().startswith("grounding:local:"):
                 print(
@@ -1131,6 +1140,9 @@ class Session:
                 )
                 return None
             raise
+        if ptr is not None:
+            self._pointer_cache = (cache_key, ptr)
+        return ptr
 
     def brain(self, provider=None, decider=None, planning=False, model=None, mode=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).

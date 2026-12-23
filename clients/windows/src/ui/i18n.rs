@@ -2163,6 +2163,22 @@ const ZH: &[(&str, &str)] = &[
         "Could not launch PowerShell for llama-server setup.",
         "无法启动 PowerShell 执行 llama-server 配置脚本。",
     ),
+    (
+        "The download stopped unexpectedly. Partial progress was kept; try again.",
+        "下载意外中断，已保留断点进度，请重试。",
+    ),
+    (
+        "Could not start grounding model download.",
+        "无法启动视觉定位模型下载进程。",
+    ),
+    (
+        "Selected, but model files are missing \u{2014} download or import below (using main model until ready).",
+        "已选中但缺少模型权重文件 — 请在下方下载或导入（就绪前继续使用主模型）。",
+    ),
+    (
+        "Selected, but llama.cpp runtime is not installed yet \u{2014} click Auto setup below (using main model until ready).",
+        "已选中但尚未安装 llama.cpp 运行时 — 请先点击下方“一键配置”（就绪前继续使用主模型）。",
+    ),
 ];
 
 #[cfg(test)]

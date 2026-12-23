@@ -2280,7 +2280,7 @@ impl App {
         self.speaker.shutdown();
         self.voice_player.shutdown();
         self.cancel_speech_download();
-        self.cancel_grounding_download();
+        self.stop_grounding_download();
         self.draw_overlay = None;
         self.unregister_shortcuts();
         for i in 0..self.pages.len() {

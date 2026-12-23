@@ -348,4 +348,192 @@ def test_cli_grounding_model_status_remove_and_doctor_check(tmp_path: Path, monk
 
     rc = cli.cmd_grounding_model(SimpleNamespace(action="remove", model="holo3.1:4b", source=None))
     assert rc == 0
+    assert capsys.readouterr().out.strip() == "missing"
     assert not lg.installed("holo3.1:4b", tmp_path)
+
+    # Unknown model name returns exit code 1 with a clean `error ...` line (no traceback).
+    rc_bad = cli.cmd_grounding_model(SimpleNamespace(action="install", model="nonexistent:99b", source=None))
+    assert rc_bad == 1
+    assert capsys.readouterr().out.strip().startswith("error ")
+
+
+def test_round1_zero_progress_short_stream_fails_over_and_unsafe_filenames_rejected(tmp_path: Path):
+    # Path traversal entries in Hub API are ignored completely.
+    entry = lg.MODELS["holo3.1:4b"]
+    picked = lg._pick_from_siblings(
+        entry,
+        [
+            {"rfilename": "../evil.Q4_K_M.gguf"},
+            {"rfilename": "sub\\mmproj-Q8_0.gguf"},
+        ],
+    )
+    assert picked is None
+
+    # Short stream without forward progress on host 1 fails over immediately to host 2.
+    weight_data = _gguf_bytes(b"full-weight-content" * 16)
+    mmproj_data = _gguf_bytes(b"full-mmproj-content" * 8)
+    weight_sha = hashlib.sha256(weight_data).hexdigest()
+    mmproj_sha = hashlib.sha256(mmproj_data).hexdigest()
+    host1_hits = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal host1_hits
+        if req.url.path.startswith("/api/models/"):
+            return httpx.Response(
+                200,
+                json={
+                    "siblings": [
+                        {"rfilename": "Holo-3.1-4B.Q4_K_M.gguf", "lfs": {"oid": weight_sha, "size": len(weight_data)}},
+                        {
+                            "rfilename": "Holo-3.1-4B.mmproj-Q8_0.gguf",
+                            "lfs": {"oid": mmproj_sha, "size": len(mmproj_data)},
+                        },
+                    ]
+                },
+            )
+        if req.url.host == "huggingface.co":
+            host1_hits += 1
+            # Lies about Content-Length and sends only 12 bytes without supporting Range.
+            return httpx.Response(200, content=weight_data[:12], headers={"Content-Length": str(len(weight_data))})
+        if req.url.path.endswith("mmproj-Q8_0.gguf"):
+            return httpx.Response(200, content=mmproj_data, headers={"Content-Length": str(len(mmproj_data))})
+        return httpx.Response(200, content=weight_data, headers={"Content-Length": str(len(weight_data))})
+
+    w, m = lg.install("holo3.1:4b", base_dir=tmp_path, transport=httpx.MockTransport(handler))
+    assert w.read_bytes() == weight_data
+    assert m.read_bytes() == mmproj_data
+    # Host 1 tried at most twice per file (initial + zero-progress break), never 16x per file.
+    assert host1_hits <= 4
+
+
+def test_round1_disk_full_fails_fast_without_trying_second_mirror(tmp_path: Path, monkeypatch):
+    import errno as _errno
+
+    mmproj_data = _gguf_bytes(b"disk-full-test" * 8)
+    hosts_seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        hosts_seen.append(req.url.host)
+        if req.url.path.startswith("/api/models/"):
+            return httpx.Response(404)
+        return httpx.Response(200, content=mmproj_data, headers={"Content-Length": str(len(mmproj_data))})
+
+    real_open = Path.open
+
+    def raising_open(self, mode="r", *a, **kw):
+        if self.name.endswith(".resume") and ("w" in mode or "a" in mode):
+            raise OSError(_errno.ENOSPC, "No space left on device")
+        return real_open(self, mode, *a, **kw)
+
+    monkeypatch.setattr(Path, "open", raising_open)
+    with pytest.raises(lg.LocalGroundingError, match="not enough disk space"):
+        lg.install(
+            "holo3.1:4b",
+            base_dir=tmp_path,
+            transport=httpx.MockTransport(handler),
+            hosts=("https://huggingface.co", "https://hf-mirror.com"),
+        )
+    # Download did not needlessly fail over to hf-mirror.com after ENOSPC.
+    download_hosts = [h for h in hosts_seen[2:]]
+    assert "hf-mirror.com" not in download_hosts
+
+
+def test_round2_ngl_numeric_default_stop_during_boot_and_session_cache(tmp_path: Path, monkeypatch):
+    _seed_installed(tmp_path, "holo3.1:4b")
+    cmds: list[list[str]] = []
+    procs: list[_FakeProc] = []
+
+    def fake_spawn(cmd: list[str], **_kw):
+        cmds.append(cmd)
+        p = _FakeProc()
+        procs.append(p)
+        return p
+
+    # Numeric -ngl 99 default works across all llama.cpp builds.
+    url = lg.ensure_server_running(
+        "holo3.1:4b",
+        base_dir=tmp_path,
+        port=18090,
+        spawn=fake_spawn,
+        health_check=lambda _: True,
+    )
+    assert url == "http://127.0.0.1:18090/v1"
+    assert cmds[0][cmds[0].index("-ngl") + 1] == "99"
+    lg.stop_server()
+
+    # If stop_server() fires while llama-server is booting, startup aborts and terminates the process.
+    def aborting_health(_u: str) -> bool:
+        lg.stop_server()
+        return False
+
+    with pytest.raises(lg.LocalGroundingError, match="cancelled"):
+        lg.ensure_server_running(
+            "holo3.1:4b",
+            base_dir=tmp_path,
+            port=18091,
+            spawn=fake_spawn,
+            health_check=aborting_health,
+        )
+    assert procs[-1].terminated is True
+    assert not lg.server_alive("holo3.1:4b")
+
+    # Session.pointer() caches active pointer across turns, and recovers after runtime appears.
+    monkeypatch.setenv("FREEFALL_GROUNDING_MODELS_DIR", str(tmp_path))
+    monkeypatch.setattr(lg, "find_llama_server", lambda: None)
+    sess = Session(Config(pointer="grounding:local:holo3.1:4b"))
+    assert sess.pointer() is None  # Missing runtime -> graceful None, not cached.
+
+    fake_exe = tmp_path / "llama-server"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr(lg, "find_llama_server", lambda: fake_exe)
+    p1 = sess.pointer()
+    p2 = sess.pointer()
+    assert p1 is not None and p1 is p2
+
+
+def test_round2_provider_recovers_once_after_llama_server_crash(tmp_path: Path, monkeypatch):
+    import asyncio
+
+    from freefall.providers.base import Message, ProviderError
+
+    _seed_installed(tmp_path, "holo3.1:4b")
+    starts = 0
+
+    class _FlakyInner:
+        def __init__(self, fail: bool) -> None:
+            self.fail = fail
+            self.timing = None
+
+        async def stream(self, *_a, **_kw):
+            if self.fail:
+                raise ProviderError("connection refused")
+            yield "click 412 238"
+
+    def fake_ensure_inner(self):
+        nonlocal starts
+        starts += 1
+        return _FlakyInner(fail=(starts == 1))
+
+    monkeypatch.setattr(lg.LocalGroundingProvider, "_ensure_inner", fake_ensure_inner)
+    monkeypatch.setattr(lg, "server_alive", lambda _spec: False)
+
+    prov = lg.LocalGroundingProvider("holo3.1:4b", base_dir=tmp_path)
+
+    async def collect():
+        return [tok async for tok in prov.stream([Message("user", "click ok")])]
+
+    out = asyncio.run(collect())
+    assert out == ["click 412 238"]
+    assert starts == 2
+
+
+def test_round3_setup_llama_server_script_hardening_invariants():
+    script = Path("scripts/setup-llama-server.ps1").read_text(encoding="utf-8")
+    assert "Test-ValidZip" in script
+    assert "Expand-ZipSafely" in script
+    assert "Refusing unsafe ZIP entry" in script
+    assert "cudart-llama-bin-win-cuda-" in script
+    assert "Test-LlamaServerReady" in script
+    assert "Stop-InstalledLlamaServer" in script
+    assert "Resolve-ReleaseTagFallback" in script
+    assert "Falling back to universal Vulkan build" in script
