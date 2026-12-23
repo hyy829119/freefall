@@ -60,7 +60,14 @@ def test_a_start_menu_entry_runs_the_launcher():
 
 def test_the_installer_has_pages_and_says_where_freefall_went():
     pkg = wxs().find(f"{W}Package")
-    assert pkg.find(f"{UI}WixUI").get("Id") == "WixUI_Minimal"
+    wix_ui = pkg.find(f"{UI}WixUI")
+    assert wix_ui.get("Id") == "WixUI_InstallDir"
+    assert wix_ui.get("InstallDirectory") == "INSTALLFOLDER"
+    # Default install folder stays Program Files\Freefall; InstallDirDlg lets users change it (#2357).
+    pf = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramFiles64Folder"]
+    assert len(pf) == 1
+    (install_dir,) = pf[0].findall(f"{W}Directory")
+    assert install_dir.get("Id") == "INSTALLFOLDER" and install_dir.get("Name") == "Freefall"
     rtf = [v for v in pkg.findall(f"{W}WixVariable") if v.get("Id") == "WixUILicenseRtf"]
     assert rtf and rtf[0].get("Value") == "$(var.LicenseRtf)"
     (last,) = [p for p in pkg.findall(f"{W}SetProperty") if p.get("Id") == "WIXUI_EXITDIALOGOPTIONALTEXT"]
@@ -75,21 +82,21 @@ def test_apps_and_features_lists_it_with_links_and_no_modify():
     props = {p.get("Id"): p.get("Value") for p in pkg.findall(f"{W}Property")}
     assert props["ARPURLINFOABOUT"].startswith("https://github.com/")
     assert props["ARPHELPLINK"].startswith("https://github.com/")
-    # No Modify button: WixUI_Minimal sets ARPNOMODIFY=1 (and so must not be
+    # No Modify button: WixUI_InstallDir sets ARPNOMODIFY=1 (and so must not be
     # set here, see below); check-msi.ps1 sees the result on Windows.
-    assert pkg.find(f"{UI}WixUI").get("Id") == "WixUI_Minimal"
-    assert "ARPNOMODIFY" in WIXUI_MINIMAL_502["Property"]
+    assert pkg.find(f"{UI}WixUI").get("Id") == "WixUI_InstallDir"
+    assert "ARPNOMODIFY" in WIXUI_INSTALLDIR_502["Property"]
 
 
-# What <ui:WixUI Id="WixUI_Minimal"/> links in from the WiX 5.0.2 UI extension
-# (wixtoolset/wix tag v5.0.2, src/ext/UI/wixlib: WixUI_Minimal.wxs, Common.wxs,
-# Common_Platform.wxi for x64, and the dialogs they reference). A symbol defined
-# both there and in Freefall.wxs fails the link: public msi job on 3008523,
-# "WIX0091: Duplicate Property with identifier ARPNOMODIFY". Taken from the
-# sources by following UIRef, DialogRef, Publish and Show references; update it
-# when build-msi.ps1 moves to another WiX version.
-WIXUI_MINIMAL_VERSION = "5.0.2"
-WIXUI_MINIMAL_502 = {
+# What <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER"/> links
+# in from the WiX 5.0.2 UI extension (wixtoolset/wix tag v5.0.2,
+# src/ext/UI/wixlib: WixUI_InstallDir.wxs, Common.wxs, Common_Platform.wxi for
+# x64, UICompiler.cs emitting WIXUI_INSTALLDIR, and the dialogs they reference).
+# A symbol defined both there and in Freefall.wxs fails the link: public msi
+# job on 3008523, "WIX0091: Duplicate Property with identifier ARPNOMODIFY".
+# Update when build-msi.ps1 moves to another WiX version.
+WIXUI_VERSION = "5.0.2"
+WIXUI_INSTALLDIR_502 = {
     "Property": {
         "ARPNOMODIFY",
         "BURNMSIMODIFY",
@@ -97,14 +104,20 @@ WIXUI_MINIMAL_502 = {
         "BURNMSIUNINSTALL",
         "DefaultUIFont",
         "ErrorDialog",
+        "WIXUI_INSTALLDIR",
         "WixUIRMOption",
     },
     "Dialog": {
+        "BrowseDlg",
         "CancelDlg",
+        "DiskCostDlg",
         "ErrorDlg",
         "ExitDialog",
         "FatalError",
         "FilesInUse",
+        "InstallDirDlg",
+        "InvalidDirDlg",
+        "LicenseAgreementDlg",
         "MaintenanceTypeDlg",
         "MaintenanceWelcomeDlg",
         "MsiRMFilesInUse",
@@ -117,7 +130,6 @@ WIXUI_MINIMAL_502 = {
         "VerifyReadyDlg",
         "WaitForCostingDlg",
         "WelcomeDlg",
-        "WelcomeEulaDlg",
     },
     "TextStyle": {"WixUI_Font_Bigger", "WixUI_Font_Normal", "WixUI_Font_Title"},
     "Binary": {
@@ -129,20 +141,20 @@ WIXUI_MINIMAL_502 = {
         "WixUI_Ico_Info",
         "WixUiCa_X64",
     },
-    "CustomAction": {"WixUIPrintEula_X64"},
-    "UI": {"WixUI_Common", "WixUI_Minimal", "WixUI_Minimal_X64"},
+    "CustomAction": {"WixUIPrintEula_X64", "WixUIValidatePath_X64"},
+    "UI": {"WixUI_Common", "WixUI_InstallDir", "WixUI_InstallDir_X64"},
 }
 
 
-def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
-    assert f'[string] $WixVersion = "{WIXUI_MINIMAL_VERSION}"' in SCRIPT, "re-read the UI wixlib for the new WiX"
-    ours = {kind: set() for kind in WIXUI_MINIMAL_502}
+def test_freefall_wxs_defines_nothing_wixui_installdir_defines():
+    assert f'[string] $WixVersion = "{WIXUI_VERSION}"' in SCRIPT, "re-read the UI wixlib for the new WiX"
+    ours = {kind: set() for kind in WIXUI_INSTALLDIR_502}
     for el in wxs().iter():
         kind = el.tag.removeprefix(W)
         if kind in ours and el.get("Id"):
             ours[kind].add(el.get("Id").split()[-1])
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
-    clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
+    clashes = {kind: ours[kind] & WIXUI_INSTALLDIR_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
     assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
 
