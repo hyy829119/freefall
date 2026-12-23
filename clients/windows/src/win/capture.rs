@@ -420,8 +420,26 @@ impl Capture for WinCapture {
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
         self.streams.retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
+        let mut skipped_hwnds: Vec<isize> = Vec::new();
+        let mut last_invalid_arg: Option<String> = None;
         for (hwnd, rect, part) in wanted {
-            let img = self.window_image(hwnd)?.clone();
+            if skipped_hwnds.contains(&hwnd) {
+                continue;
+            }
+            let img = match self.window_image(hwnd) {
+                Ok(img) => img.clone(),
+                Err(e) if frame::is_invalid_arg_error(&e) => {
+                    // Windows 10 22H2 rejects CreateForWindow with 0x80070057 for
+                    // secondary tool windows, owned popups, and IME overlays (#2538).
+                    // Skip only those so the target's main window still captures;
+                    // if zero target windows succeed, private_capture_error fails closed.
+                    self.streams.remove(&hwnd);
+                    skipped_hwnds.push(hwnd);
+                    last_invalid_arg = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             // Checked again after the read: a Store frame can be handed to
             // another app between the check above and the capture. Its pixels
             // are dropped, never composited.
@@ -432,9 +450,7 @@ impl Capture for WinCapture {
             }
             images.push((img, rect, part));
         }
-        if images.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
+        frame::private_capture_error(images.len(), skipped_hwnds.len(), last_invalid_arg)?;
         let layers: Vec<Layer> = images
             .iter()
             .map(|(image, rect, part)| Layer {
