@@ -37,7 +37,7 @@ def problems(dist: Path) -> list[str]:
     if "SHA256SUMS" not in names:
         return out + ["SHA256SUMS is missing"]
     listed: dict[str, str] = {}
-    for line in (dist / "SHA256SUMS").read_text().splitlines():
+    for line in (dist / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
         digest, _, name = line.strip().partition(" ")
         listed[name.strip().lstrip("*")] = digest
     for name in sorted((names - {"SHA256SUMS"}) | set(listed)):

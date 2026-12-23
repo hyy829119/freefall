@@ -31,7 +31,7 @@ def main(argv: list[str]) -> int:
     if len(argv) != 4:
         raise SystemExit(__doc__)
     src, version, sha256, out = argv
-    Path(out).write_text(fill(Path(src).read_text(), version, sha256))
+    Path(out).write_text(fill(Path(src).read_text(encoding="utf-8"), version, sha256), encoding="utf-8")
     return 0
 
 

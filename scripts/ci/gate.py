@@ -43,7 +43,7 @@ def audit_batches(lines: list[str]) -> Iterator[list[str]]:
 
 def pins(out: Path | None, *, audit: bool = False) -> list[str]:
     """Every requirement in pyproject.toml (runtime, build and every extra) must be `name==version`."""
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     reqs = list(data["project"].get("dependencies", []))
     for extra in data["project"].get("optional-dependencies", {}).values():
         reqs += extra
@@ -60,7 +60,7 @@ def pins(out: Path | None, *, audit: bool = False) -> list[str]:
             lines.append(line)
     if out and not problems:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)))
+        out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)), encoding="utf-8")
     if audit and not problems:
         with tempfile.TemporaryDirectory() as tmp:
             req = Path(tmp) / "pins.txt"
@@ -190,7 +190,7 @@ READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
 
 def workflow_problems(path: Path) -> list[str]:
     rel = path.relative_to(ROOT)
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     problems = []
     top_perms: list[str] | None = None
     jobs: dict[str, list[str]] = {}

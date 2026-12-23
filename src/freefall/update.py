@@ -255,7 +255,7 @@ def load_keys(path: Path | None = None) -> list[bytes]:
     Format: {"schema": 1, "keys": [{"id": "2026-12", "ed25519": "<base64>"}]}"""
     path = path or KEYS_FILE
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
