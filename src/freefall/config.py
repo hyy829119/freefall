@@ -64,6 +64,8 @@ FREEFALL_ENVS = {
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
     "FREEFALL_DEXTER_ALLOW_CLEARTEXT": "dexter_allow_cleartext",
+    "FREEFALL_POINTER_SPACE": "pointer_grounding_space",
+    "FREEFALL_POINTER_REFINE": "pointer_grounding_refine",
 }
 
 # A config file is a page of settings, not a data file: cap what is read so a
@@ -99,6 +101,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "pointer",
         "dexter_url",
         "dexter_allow_cleartext",
+        "pointer_grounding_space",
+        "pointer_grounding_refine",
         "codex_bin",
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
@@ -250,6 +254,10 @@ class Config:
     pointer_guard_box: str = ""
     # ws:// to a host that is not this Mac is refused unless this is set.
     dexter_allow_cleartext: bool = False
+    # Coordinate space for `grounding:*` pointer models ("auto" | "norm1000" | "pixels" | "norm1").
+    pointer_grounding_space: str = "auto"
+    # Optional two-stage local crop refinement for small targets on high-res displays.
+    pointer_grounding_refine: bool = False
 
     # voice
     stt: str = "openai:gpt-4o-mini-transcribe"  # "whisper-local" keeps the audio on this Mac
@@ -612,6 +620,13 @@ def load_config(
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    gspace = str(cfg.pointer_grounding_space or "auto").strip().lower()
+    if gspace not in ("auto", "norm1000", "pixels", "norm1"):
+        raise ConfigError(
+            f"pointer_grounding_space must be auto, norm1000, pixels or norm1, not {cfg.pointer_grounding_space!r} "
+            "(check FREEFALL_POINTER_SPACE or the config file)"
+        )
+    cfg.pointer_grounding_space = gspace
     # public #1220: a planner on this computer keeps the safety check and
     # speech-to-text on it too, unless the user named a hosted one.
     from .safety.egress import keep_local

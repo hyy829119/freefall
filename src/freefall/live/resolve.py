@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..capture.ring import FrameRing
-from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
 from ..providers.base import Message
 from ..types import Frame
@@ -214,9 +213,11 @@ class ProviderGrounder:
         self.output_tokens = 0
 
     async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
-        from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
+        from ..commands import GRID, NORM1000
+        from ..point.grounding import parse_grounding_point, resolve_grounding_space
 
-        grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
+        space = resolve_grounding_space(self.provider, getattr(self, "spec", ""))
+        grid = space == NORM1000  # e.g. Gemini, UI-TARS, Holo3, Qwen3-VL point on a 0-1000 grid
         units = (
             f"on a 0-{GRID} grid (0 0 top-left, {GRID} {GRID} bottom-right)"
             if grid
@@ -237,15 +238,7 @@ class ProviderGrounder:
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
-        for line in text.splitlines():
-            if grid:
-                p = parse_line(line, width=GRID + 1, height=GRID + 1)
-                p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
-            else:
-                p = parse_line(line, width=frame.width, height=frame.height)
-            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+        return parse_grounding_point(text, frame.width, frame.height, space=space, instruction=target)
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
