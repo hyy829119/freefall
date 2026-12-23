@@ -25,5 +25,6 @@ pub mod settings;
 pub mod speech_models;
 pub mod store;
 pub mod theme;
+pub mod top_bar;
 pub mod vocab;
 pub mod worker;

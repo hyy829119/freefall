@@ -204,7 +204,7 @@ pub enum Hit {
     // The model offer in the popover
     UseOffer,
     OtherModels,
-    // Popover & Companion additions
+    /// Popover & Companion additions
     InsertAnswer,
     LiveToggle,
     DownloadUpdate,
@@ -212,6 +212,12 @@ pub enum Hit {
     ConfirmApprove,
     ConfirmCancel,
     ConfirmBody,
+    /// Top-center floating control bar
+    TopBarOpen,
+    TopBarMic,
+    TopBarSwitchDisplay,
+    TopBarCycleMode,
+    TopBarToggleCollapse,
     // Settings tabs & controls
     PickProvider,
     PickKeyAccount,
@@ -348,6 +354,7 @@ pub struct Input {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Setting {
     Companion,
+    TopBar,
     FollowPointer,
     SmoothPointer,
     OpenAtSignIn,

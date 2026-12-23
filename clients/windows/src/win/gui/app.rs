@@ -66,8 +66,9 @@ use crate::ui::model::{Model, SessionEvent, Status};
 use crate::ui::onboarding;
 use crate::ui::popover;
 use crate::ui::speech_models::SpeechInstall;
-use crate::ui::store::{CaptureMode, Settings, Store};
+use crate::ui::store::{CaptureDisplay, CaptureMode, Settings, Store};
 use crate::ui::theme::{BuddyState, Palette, Rgba, ThemeMode};
+use crate::ui::top_bar::{self, TopBarFacts};
 use crate::ui::vocab::{self, MicTestState};
 use crate::ui::worker::{self, WorkerCmd};
 use crate::ui::{history, settings};
@@ -90,12 +91,14 @@ const MENU_COMPANION: usize = 2;
 const MENU_QUIT: usize = 3;
 const POPOVER_CLASS: PCWSTR = w!("FreefallPopover");
 const OVERLAY_CLASS: PCWSTR = w!("FreefallCompanion");
+const TOPBAR_CLASS: PCWSTR = w!("FreefallTopBar");
 const PAGE_CLASS: PCWSTR = w!("FreefallWindow");
 const MENU_SETTINGS: usize = 4;
 const MENU_HISTORY: usize = 5;
 const MENU_UPDATE: usize = 6;
 const MENU_CLEAR_DRAWINGS: usize = 7;
 const MENU_ONBOARDING: usize = 8;
+const MENU_TOP_BAR: usize = 9;
 const EM_SETSEL: u32 = 0x00B1;
 
 thread_local! {
@@ -125,6 +128,20 @@ struct Companion {
     hover: Option<Hit>,
     scene: Scene,
     origin: (i32, i32),
+}
+
+struct TopBar {
+    hwnd: HWND,
+    surface: Option<Surface>,
+    scene: Scene,
+    hover: Option<Hit>,
+    origin: (i32, i32),
+    scale: f32,
+    work: RECT,
+    monitor_count: usize,
+    visible: bool,
+    dirty: bool,
+    last_sig: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +204,7 @@ struct App {
     brain: Option<Child>,
     brain_started: Option<Instant>,
     companion: Companion,
+    top_bar: TopBar,
     edit_brush: HBRUSH,
     edit_font: HFONT,
     edit_font_scale: f32,
@@ -351,6 +369,17 @@ unsafe fn setup() -> Result<(), String> {
         }
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(top_bar_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: TOPBAR_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&class) == 0 {
+            return Err("cannot register the top control bar window".into());
+        }
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(page_proc),
             hInstance: instance,
@@ -408,9 +437,25 @@ unsafe fn setup() -> Result<(), String> {
             None,
         )
         .map_err(e)?;
+        let top_bar_hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            TOPBAR_CLASS,
+            w!("Freefall control bar"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .map_err(e)?;
         // Freefall's own windows never go to the brain in a frame.
         let _ = SetWindowDisplayAffinity(popover, WDA_EXCLUDEFROMCAPTURE);
         let _ = SetWindowDisplayAffinity(companion, WDA_EXCLUDEFROMCAPTURE);
+        let _ = SetWindowDisplayAffinity(top_bar_hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = DwmSetWindowAttribute(
             popover,
             DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -499,6 +544,19 @@ unsafe fn setup() -> Result<(), String> {
                 hover: None,
                 scene: Scene::default(),
                 origin: (0, 0),
+            },
+            top_bar: TopBar {
+                hwnd: top_bar_hwnd,
+                surface: None,
+                scene: Scene::default(),
+                hover: None,
+                origin: (0, 0),
+                scale: 1.0,
+                work: RECT::default(),
+                monitor_count: 1,
+                visible: false,
+                dirty: true,
+                last_sig: 0,
             },
             edit_brush: HBRUSH::default(),
             edit_font: HFONT::default(),
@@ -685,6 +743,7 @@ impl App {
             self.edit_brush = CreateSolidBrush(COLORREF(p.surface_sunken.colorref()));
         }
         self.tray_state = None;
+        self.top_bar.dirty = true;
         self.refresh_tray();
         self.relayout_pages();
         for i in 0..self.pages.len() {
@@ -729,6 +788,7 @@ impl App {
 
     fn add_tray(&mut self, how: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE) {
         self.tray_state = None;
+        self.top_bar.dirty = true;
         self.refresh_tray();
         // SAFETY: the data points at our window and icon.
         unsafe {
@@ -810,6 +870,17 @@ impl App {
                 MENU_COMPANION,
                 PCWSTR(wide(&tr("Show the companion")).as_ptr()),
             );
+            let bar_check = if self.settings.show_top_bar {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | bar_check,
+                MENU_TOP_BAR,
+                PCWSTR(wide(&tr("Show top control bar")).as_ptr()),
+            );
             if !self.draw_board.is_empty() {
                 let _ = AppendMenuW(
                     menu,
@@ -851,6 +922,16 @@ impl App {
                     self.store.save_settings(&self.settings);
                     if !self.settings.show_companion {
                         let _ = ShowWindow(self.companion.hwnd, SW_HIDE);
+                    }
+                    self.relayout_pages();
+                }
+                MENU_TOP_BAR => {
+                    self.settings.show_top_bar = !self.settings.show_top_bar;
+                    self.store.save_settings(&self.settings);
+                    self.top_bar.dirty = true;
+                    if !self.settings.show_top_bar {
+                        self.top_bar.visible = false;
+                        let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
                     }
                     self.relayout_pages();
                 }
@@ -910,6 +991,51 @@ impl App {
             };
             let x = if icon.is_none() { work.right - w - gap } else { x };
             self.anchor_bottom = anchor;
+            let _ = SetWindowPos(self.popover, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
+            self.shown_at = Instant::now();
+            let _ = SetForegroundWindow(self.popover);
+            let _ = SetFocus(Some(self.edit));
+        }
+        self.relayout();
+    }
+
+    /// Open (or toggle closed) the command popover centered directly below the top-center bar.
+    fn show_popover_below_top_bar(&mut self) {
+        if self.visible() {
+            self.hide_popover();
+            return;
+        }
+        if self.model.status != Status::Connected && self.model.current.is_none() {
+            self.check_brain();
+        }
+        self.refresh_target_app();
+        // SAFETY: positioning and showing our own window.
+        unsafe {
+            let scale = if self.top_bar.scale > 0.0 {
+                self.top_bar.scale
+            } else {
+                self.scale
+            };
+            let work = if self.top_bar.work.right > self.top_bar.work.left {
+                self.top_bar.work
+            } else {
+                system::monitor_at(POINT {
+                    x: self.top_bar.origin.0,
+                    y: self.top_bar.origin.1,
+                })
+                .0
+            };
+            self.scale = scale;
+            self.relayout_scene();
+            let w = (popover::WIDTH * self.scale).ceil() as i32;
+            let h = (self.scene.height * self.scale).ceil() as i32;
+            let gap = (8.0 * self.scale).ceil() as i32;
+            let bar_w = (self.top_bar.scene.width * scale).ceil() as i32;
+            let bar_h = ((if self.settings.top_bar_collapsed { 26.0 } else { 46.0 }) * scale).ceil() as i32;
+            let bar_cx = self.top_bar.origin.0 + bar_w / 2;
+            let x = (bar_cx - w / 2).clamp(work.left + gap, (work.right - w - gap).max(work.left));
+            let y = (self.top_bar.origin.1 + bar_h + gap).clamp(work.top + gap, (work.bottom - h - gap).max(work.top));
+            self.anchor_bottom = None;
             let _ = SetWindowPos(self.popover, Some(HWND_TOPMOST), x, y, w, h, SWP_SHOWWINDOW);
             self.shown_at = Instant::now();
             let _ = SetForegroundWindow(self.popover);
@@ -1568,6 +1694,7 @@ impl App {
             self.relayout();
         }
         self.tick_companion(now, dt);
+        self.tick_top_bar(now);
         let mut cur = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut cur);
@@ -1715,6 +1842,168 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Resolve the monitor work area and DPI scale where the top-center bar anchors.
+    fn resolve_top_bar_monitor(&self) -> (RECT, f32, usize) {
+        let rects = crate::win::capture::display_rects();
+        let count = rects.len().max(1);
+        let idx = match (self.settings.capture_mode, self.settings.capture_display) {
+            (CaptureMode::Screen, CaptureDisplay::Display(n)) => (n.saturating_sub(1) as usize).min(count - 1),
+            _ => 0,
+        };
+        let pt = rects
+            .get(idx)
+            .or_else(|| rects.first())
+            .map(|r| POINT {
+                x: (r[0] + r[2]) / 2,
+                y: (r[1] + r[3]) / 2,
+            })
+            .unwrap_or(POINT { x: 0, y: 0 });
+        let (work, _) = system::monitor_at(pt);
+        let scale = system::scale_at(pt);
+        (work, scale, count)
+    }
+
+    fn tick_top_bar(&mut self, now: f64) {
+        if !self.settings.show_top_bar {
+            if self.top_bar.visible {
+                self.top_bar.visible = false;
+                self.top_bar.hover = None;
+                // SAFETY: hiding our own floating window.
+                unsafe {
+                    let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        if self.top_bar.dirty || !self.top_bar.visible || self.frames % 60 == 0 {
+            let (work, scale, count) = self.resolve_top_bar_monitor();
+            self.top_bar.work = work;
+            self.top_bar.scale = scale;
+            self.top_bar.monitor_count = count;
+        }
+        // Clear hover cleanly as soon as the pointer moves outside the bar.
+        if self.top_bar.hover.is_some() {
+            let mut cur = POINT::default();
+            // SAFETY: plain cursor query.
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            let s = self.top_bar.scale.max(1.0);
+            let lx = (cur.x - self.top_bar.origin.0) as f32 / s;
+            let ly = (cur.y - self.top_bar.origin.1) as f32 / s;
+            let cur_hit = self.top_bar.scene.hit(lx, ly);
+            if cur_hit != self.top_bar.hover {
+                self.top_bar.hover = cur_hit;
+                self.top_bar.dirty = true;
+            }
+        }
+
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.model.buddy as u8).hash(&mut h);
+        (self.model.status as u8).hash(&mut h);
+        (self.model.mode as u8).hash(&mut h);
+        self.model.listening.hash(&mut h);
+        self.model.transcribing.hash(&mut h);
+        self.model.live.hash(&mut h);
+        self.model.local_live.hash(&mut h);
+        self.model.busy().hash(&mut h);
+        self.model.confirm.is_some().hash(&mut h);
+        (self.settings.capture_mode as u8).hash(&mut h);
+        format!("{:?}", self.settings.capture_display).hash(&mut h);
+        self.settings.private_app.hash(&mut h);
+        self.settings.top_bar_collapsed.hash(&mut h);
+        (self.settings.language as u8).hash(&mut h);
+        (self.palette.appearance as u8).hash(&mut h);
+        format!("{:?}", self.top_bar.hover).hash(&mut h);
+        self.top_bar.scale.to_bits().hash(&mut h);
+        self.top_bar.work.left.hash(&mut h);
+        self.top_bar.work.top.hash(&mut h);
+        self.top_bar.work.right.hash(&mut h);
+        self.top_bar.monitor_count.hash(&mut h);
+        let sig = h.finish();
+
+        let animate =
+            !self.settings.top_bar_collapsed && matches!(self.model.buddy, BuddyState::Thinking | BuddyState::Working);
+        if !self.top_bar.dirty && self.top_bar.visible && sig == self.top_bar.last_sig && !animate {
+            return;
+        }
+        self.top_bar.dirty = false;
+        self.top_bar.last_sig = sig;
+
+        let facts = TopBarFacts {
+            capture_mode: self.settings.capture_mode,
+            capture_display: self.settings.capture_display,
+            private_app: &self.settings.private_app,
+            monitor_count: self.top_bar.monitor_count,
+            collapsed: self.settings.top_bar_collapsed,
+            hover: self.top_bar.hover,
+        };
+        let scene = top_bar::layout(&self.model, &facts, &self.palette, &self.renderer, now);
+        let s = self.top_bar.scale.max(1.0);
+        let need_w = (scene.width * s).ceil().max(1.0) as i32;
+        let need_h = (scene.height * s).ceil().max(1.0) as i32;
+        if self
+            .top_bar
+            .surface
+            .as_ref()
+            .is_none_or(|sf| sf.scale != s || sf.width != need_w || sf.height != need_h)
+        {
+            self.top_bar.surface = Surface::new(&self.renderer, scene.width, scene.height, s).ok();
+        }
+        let (ox, oy) = top_bar::origin_for_work_area(
+            self.top_bar.work.left,
+            self.top_bar.work.right,
+            self.top_bar.work.top,
+            scene.width,
+            s,
+            self.settings.top_bar_collapsed,
+        );
+        self.top_bar.origin = (ox, oy);
+        self.top_bar.scene = scene;
+        if let Some(surface) = &self.top_bar.surface
+            && surface
+                .paint(&self.renderer, &self.top_bar.scene, &self.palette)
+                .is_ok()
+        {
+            let _ = surface.present(self.top_bar.hwnd, ox, oy);
+            // SAFETY: always excluded from capture, shown without stealing focus.
+            unsafe {
+                let _ = SetWindowDisplayAffinity(self.top_bar.hwnd, WDA_EXCLUDEFROMCAPTURE);
+                if !self.top_bar.visible || !IsWindowVisible(self.top_bar.hwnd).as_bool() {
+                    let _ = ShowWindow(self.top_bar.hwnd, SW_SHOWNOACTIVATE);
+                    self.top_bar.visible = true;
+                }
+            }
+        }
+    }
+
+    fn top_bar_click(&mut self, hit: Hit) {
+        match hit {
+            Hit::TopBarOpen => self.show_popover_below_top_bar(),
+            Hit::TopBarMic => {
+                if self.model.listening {
+                    self.stop_listening();
+                } else {
+                    self.start_listening(false);
+                }
+            }
+            Hit::LiveToggle => self.set_live(!self.model.live),
+            Hit::Stop => self.stop_everything(),
+            Hit::TopBarSwitchDisplay => self.top_bar_display_menu(),
+            Hit::TopBarCycleMode => self.top_bar_mode_menu(),
+            Hit::Settings => self.open_page(PageKind::Settings),
+            Hit::TopBarToggleCollapse => {
+                self.settings.top_bar_collapsed = !self.settings.top_bar_collapsed;
+                self.store.save_settings(&self.settings);
+                self.top_bar.hover = None;
+                self.top_bar.dirty = true;
+            }
+            _ => {}
+        }
+        self.top_bar.dirty = true;
     }
 
     // ---- History and Settings windows ----
@@ -2032,6 +2321,7 @@ impl App {
             }
         }
         self.relayout_pages();
+        self.top_bar.dirty = true;
         self.relayout();
     }
 
@@ -2082,6 +2372,7 @@ impl App {
             }
         }
         self.relayout_pages();
+        self.top_bar.dirty = true;
         self.relayout();
         // Sync brain when UI language changes effective Qwen3-ASR default language (fingerprint-gated).
         self.brain_settings_changed();
@@ -2308,6 +2599,7 @@ impl App {
             if !self.edit_font.is_invalid() {
                 let _ = DeleteObject(self.edit_font.into());
             }
+            let _ = DestroyWindow(self.top_bar.hwnd);
         }
         self.stop_brain();
         self.free_brushes();
@@ -2751,6 +3043,49 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
     }
     if msg == WM_MOUSEACTIVATE {
         return LRESULT(MA_NOACTIVATE as isize);
+    }
+    // SAFETY: default handling.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe extern "system" fn top_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => return LRESULT(1),
+        WM_MOUSEMOVE => {
+            if let Some(r) = with_app(|a| {
+                let s = a.top_bar.scale.max(1.0);
+                let (x, y) = dip(lparam, s);
+                let hit = a.top_bar.scene.hit(x, y);
+                if hit != a.top_bar.hover {
+                    a.top_bar.hover = hit;
+                    a.top_bar.dirty = true;
+                }
+                // SAFETY: cursor shape for the interactive pill.
+                unsafe {
+                    let id = if hit.is_some() { IDC_HAND } else { IDC_ARROW };
+                    if let Ok(c) = LoadCursorW(None, id) {
+                        SetCursor(Some(c));
+                    }
+                }
+                LRESULT(0)
+            }) {
+                return r;
+            }
+        }
+        WM_LBUTTONUP => {
+            if let Some(r) = with_app(|a| {
+                let s = a.top_bar.scale.max(1.0);
+                let (x, y) = dip(lparam, s);
+                if let Some(hit) = a.top_bar.scene.hit(x, y) {
+                    a.top_bar_click(hit);
+                }
+                LRESULT(0)
+            }) {
+                return r;
+            }
+        }
+        _ => {}
     }
     // SAFETY: default handling.
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }

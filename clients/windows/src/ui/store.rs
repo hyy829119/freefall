@@ -474,6 +474,12 @@ pub struct Settings {
     pub speed: f32,
     /// Show the Drop beside the pointer.
     pub show_companion: bool,
+    /// Show the top-center floating control bar (quick GUI + screen switcher).
+    #[serde(default = "default_true")]
+    pub show_top_bar: bool,
+    /// Collapse the top-center control bar into a compact mini notch.
+    #[serde(default)]
+    pub top_bar_collapsed: bool,
     /// The Drop follows the pointer when idle (else it stays where it is).
     pub follow_pointer: bool,
     /// Smoothly glide the real OS pointer between targets in Drive mode.
@@ -605,6 +611,8 @@ impl Default for Settings {
             pointer_tolerance: PointerTolerance::Standard,
             speed: 0.5,
             show_companion: true,
+            show_top_bar: true,
+            top_bar_collapsed: false,
             follow_pointer: true,
             smooth_pointer: true,
             drawing_on: true,

@@ -2296,6 +2296,17 @@ impl App {
                     }
                 }
             }
+            Setting::TopBar => {
+                self.settings.show_top_bar = !self.settings.show_top_bar;
+                self.top_bar.dirty = true;
+                if !self.settings.show_top_bar {
+                    self.top_bar.visible = false;
+                    // SAFETY: hide our own floating control bar.
+                    unsafe {
+                        let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
+                    }
+                }
+            }
             Setting::FollowPointer => self.settings.follow_pointer = !self.settings.follow_pointer,
             Setting::SmoothPointer => {
                 self.settings.smooth_pointer = !self.settings.smooth_pointer;

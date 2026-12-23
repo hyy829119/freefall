@@ -464,6 +464,7 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("Results for {q}: {q}", "“{0}”的搜索结果：{1}"),
     // Tier 1 + Tier 2 diagnostics, displays, local actions, brain self-heal
     ("Display {n}", "显示器 {0}"),
+    ("App: {q}", "应用：{0}"),
     ("All {n} checks passed.", "全部 {0} 项检测均通过。"),
     ("{n} passed, {n} warning(s).", "{0} 项通过，{1} 项警告。"),
     (
@@ -2178,6 +2179,23 @@ const ZH: &[(&str, &str)] = &[
     (
         "Selected, but llama.cpp runtime is not installed yet \u{2014} click Auto setup below (using main model until ready).",
         "已选中但尚未安装 llama.cpp 运行时 — 请先点击下方“一键配置”（就绪前继续使用主模型）。",
+    ),
+    // Top-center floating control bar
+    ("Show top-center control bar", "显示顶部居中悬浮控制条"),
+    ("Show top control bar", "显示顶部悬浮控制条"),
+    (
+        "Floating pill at the top center of the screen for quick voice, mode, and display switching (never captured in screenshots).",
+        "屏幕顶部居中的悬浮胶囊控制条，支持一键语音、切屏与模式切换（永不进入截屏）。",
+    ),
+    ("Confirm", "待确认"),
+    ("Waiting", "等待中"),
+    (
+        "Choose app in Settings > Privacy\u{2026}",
+        "在“设置 > 隐私”中选择应用\u{2026}",
+    ),
+    (
+        "Drive mode (enable in Settings > Safety)",
+        "接管模式（需先在“设置 > 安全”开启）",
     ),
 ];
 

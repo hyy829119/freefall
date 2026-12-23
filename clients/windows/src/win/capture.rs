@@ -743,6 +743,11 @@ pub(crate) fn display_labels() -> Vec<String> {
     display::labels(&monitors())
 }
 
+/// Physical bounding rectangles `[left, top, right, bottom]` of connected displays (primary first).
+pub(crate) fn display_rects() -> Vec<[i32; 4]> {
+    monitors().into_iter().map(|m| m.rect).collect()
+}
+
 /// Select the monitor currently containing the OS mouse pointer (falling back to primary).
 pub(crate) fn select_display_at_cursor() -> Option<DisplayHandle> {
     let layout = monitors();

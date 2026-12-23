@@ -556,6 +556,11 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     Trailing::Switch(settings.show_companion, Some(Setting::Companion)),
                 );
                 f.row(
+                    "Show top-center control bar",
+                    Some("Floating pill at the top center of the screen for quick voice, mode, and display switching (never captured in screenshots)."),
+                    Trailing::Switch(settings.show_top_bar, Some(Setting::TopBar)),
+                );
+                f.row(
                     "Follow my pointer when idle",
                     None,
                     Trailing::Switch(settings.follow_pointer, Some(Setting::FollowPointer)),
@@ -2778,7 +2783,7 @@ mod tests {
         // Tab 0 (General): Local tools (File search tool + Screen text assist OCR).
         let mut found_file_search = false;
         let mut found_ocr = false;
-        for scroll in [200.0_f32, 350.0, 500.0] {
+        for scroll in [200.0_f32, 350.0, 500.0, 650.0, 800.0] {
             let s = layout(
                 &st,
                 &m,
@@ -3015,6 +3020,7 @@ mod tests {
             );
             general_hits.extend(s.hits.into_iter().map(|(_, h)| h));
         }
+        assert!(general_hits.contains(&Hit::Toggle(Setting::TopBar)));
         assert!(general_hits.contains(&Hit::Toggle(Setting::ActionFeedback)));
         assert!(general_hits.contains(&Hit::PickCaptureDisplay));
         assert!(general_hits.contains(&Hit::AddStarterActions));

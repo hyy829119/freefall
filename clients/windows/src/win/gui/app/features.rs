@@ -20,9 +20,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostMessageW,
-    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, IDYES, MB_ICONQUESTION, MB_YESNO,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW, SetForegroundWindow,
+    SetWindowDisplayAffinity, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE,
 };
+use windows::core::PCWSTR;
 
 use super::{
     App, EventSource, HOTKEY_OPEN_ID, HOTKEY_STOP_ID, HOTKEY_TALK_ID, LAST_FOREGROUND, PageKind, WM_APP_EVENT, unix_now,
@@ -2624,10 +2627,29 @@ impl App {
             }
             Hit::CheckUpdates => self.check_updates(true),
             Hit::PickCaptureDisplay => {
-                let count = crate::win::capture::display_labels().len().max(1);
-                self.settings.capture_display = self.settings.capture_display.next(count);
-                self.store.save_settings(&self.settings);
-                self.reset_idle_worker();
+                let labels = crate::win::capture::display_labels();
+                let mut items: Vec<String> = vec!["Follow cursor".to_string()];
+                if labels.is_empty() {
+                    items.push("Primary display".to_string());
+                } else {
+                    items.extend(labels);
+                }
+                let refs: Vec<&str> = items.iter().map(String::as_str).collect();
+                let cur = match self.settings.capture_display {
+                    crate::ui::store::CaptureDisplay::AutoFollowCursor => Some(0),
+                    crate::ui::store::CaptureDisplay::Primary => Some(1),
+                    crate::ui::store::CaptureDisplay::Display(n) => Some((n as usize).min(refs.len() - 1)),
+                };
+                if let Some(sel) = self.popup(i, hit, &refs, cur) {
+                    self.settings.capture_display = match sel {
+                        0 => crate::ui::store::CaptureDisplay::AutoFollowCursor,
+                        1 => crate::ui::store::CaptureDisplay::Primary,
+                        n => crate::ui::store::CaptureDisplay::Display(n as u32),
+                    };
+                    self.store.save_settings(&self.settings);
+                    self.top_bar.dirty = true;
+                    self.reset_idle_worker();
+                }
             }
             Hit::AddStarterActions => {
                 let path = crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir());
@@ -2714,6 +2736,7 @@ impl App {
     /// Handle Windows `WM_POWERBROADCAST` resume from sleep/hibernate: refresh monitors
     /// and schedule prompt local brain reconnection without losing history.
     pub(super) fn on_power_resume(&mut self) {
+        self.top_bar.dirty = true;
         if let Some(ov) = self.draw_overlay.as_mut() {
             ov.sync_monitors();
         }
@@ -2723,6 +2746,208 @@ impl App {
             self.brain_why = None;
             if self.model.status != crate::ui::model::Status::Connected {
                 self.check_brain();
+            }
+        }
+    }
+
+    pub(super) fn top_bar_display_menu(&mut self) {
+        use crate::ui::i18n::tr;
+        use crate::ui::store::CaptureDisplay;
+        use crate::win::gui::render::wide;
+
+        let labels = crate::win::capture::display_labels();
+        let display_count = labels.len().max(1);
+        let anchor = self.top_bar_anchor_for(Hit::TopBarSwitchDisplay);
+        // SAFETY: popup menu built, shown, and destroyed within this call.
+        let picked = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            let auto_sel = self.settings.capture_mode == CaptureMode::Screen
+                && self.settings.capture_display == CaptureDisplay::AutoFollowCursor;
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if auto_sel { MF_CHECKED } else { MF_UNCHECKED },
+                1,
+                PCWSTR(wide(&tr("Follow cursor")).as_ptr()),
+            );
+            for idx in 0..display_count {
+                let n = (idx + 1) as u32;
+                let text = labels
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| tr(&format!("Display {n}")).into_owned());
+                let sel = self.settings.capture_mode == CaptureMode::Screen
+                    && ((n == 1 && self.settings.capture_display == CaptureDisplay::Primary)
+                        || self.settings.capture_display == CaptureDisplay::Display(n));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if sel { MF_CHECKED } else { MF_UNCHECKED },
+                    10 + idx,
+                    PCWSTR(wide(&text).as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let priv_sel = self.settings.capture_mode == CaptureMode::App;
+            let priv_label = if self.settings.private_app.trim().is_empty() {
+                tr("Private mode: one app").into_owned()
+            } else {
+                format!("{} ({})", tr("Private mode"), self.settings.private_app.trim())
+            };
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | if priv_sel { MF_CHECKED } else { MF_UNCHECKED },
+                900,
+                PCWSTR(wide(&priv_label).as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                901,
+                PCWSTR(wide(&tr("Choose app in Settings > Privacy\u{2026}")).as_ptr()),
+            );
+            let _ = SetForegroundWindow(self.popover);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                anchor.x,
+                anchor.y,
+                None,
+                self.popover,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            cmd.0 as usize
+        };
+        match picked {
+            1 => {
+                self.settings.capture_mode = CaptureMode::Screen;
+                self.settings.capture_display = CaptureDisplay::AutoFollowCursor;
+                self.store.save_settings(&self.settings);
+                self.sync_capture_model();
+                self.sync_draw_overlay_capture();
+                self.sync_capture_affinity();
+                self.reset_session();
+                self.top_bar.dirty = true;
+                self.relayout_pages();
+                self.relayout();
+            }
+            id if (10..10 + display_count).contains(&id) => {
+                let n = (id - 10 + 1) as u32;
+                self.settings.capture_mode = CaptureMode::Screen;
+                self.settings.capture_display = if n == 1 {
+                    CaptureDisplay::Primary
+                } else {
+                    CaptureDisplay::Display(n)
+                };
+                self.store.save_settings(&self.settings);
+                self.sync_capture_model();
+                self.sync_draw_overlay_capture();
+                self.sync_capture_affinity();
+                self.reset_session();
+                self.top_bar.dirty = true;
+                self.relayout_pages();
+                self.relayout();
+            }
+            900 => {
+                if self.settings.private_app.trim().is_empty() {
+                    self.open_page(PageKind::Settings);
+                    if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
+                        self.pages[pi].settings.tab = 5;
+                        self.pages[pi].settings.scroll = 0.0;
+                        self.layout_page(pi);
+                    }
+                } else {
+                    self.settings.capture_mode = CaptureMode::App;
+                    self.store.save_settings(&self.settings);
+                    self.sync_capture_model();
+                    self.sync_draw_overlay_capture();
+                    self.sync_capture_affinity();
+                    self.reset_session();
+                    self.top_bar.dirty = true;
+                    self.relayout_pages();
+                    self.relayout();
+                }
+            }
+            901 => {
+                self.open_page(PageKind::Settings);
+                if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
+                    self.pages[pi].settings.tab = 5;
+                    self.pages[pi].settings.scroll = 0.0;
+                    self.layout_page(pi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn top_bar_mode_menu(&mut self) {
+        use crate::ui::i18n::tr;
+        use crate::ui::model;
+        use crate::win::gui::render::wide;
+
+        let anchor = self.top_bar_anchor_for(Hit::TopBarCycleMode);
+        // SAFETY: popup menu built, shown, and destroyed within this call.
+        let picked = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            for (idx, &md) in model::MODES.iter().enumerate() {
+                let label = if md == Mode::Drive && !self.settings.drive_consent {
+                    tr("Drive mode (enable in Settings > Safety)").into_owned()
+                } else {
+                    tr(model::mode_title(md)).into_owned()
+                };
+                let sel = self.model.mode == md;
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | if sel { MF_CHECKED } else { MF_UNCHECKED },
+                    idx + 1,
+                    PCWSTR(wide(&label).as_ptr()),
+                );
+            }
+            let _ = SetForegroundWindow(self.popover);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                anchor.x,
+                anchor.y,
+                None,
+                self.popover,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            cmd.0 as usize
+        };
+        if let Some(&md) = picked.checked_sub(1).and_then(|k| model::MODES.get(k)) {
+            if md == Mode::Drive && !self.settings.drive_consent {
+                self.open_page(PageKind::Settings);
+                if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
+                    self.pages[pi].settings.tab = 3;
+                    self.pages[pi].settings.scroll = 0.0;
+                    self.layout_page(pi);
+                }
+                return;
+            }
+            self.model.mode = md;
+            self.settings.mode = md;
+            self.store.save_settings(&self.settings);
+            self.reset_session();
+            self.top_bar.dirty = true;
+            self.relayout_pages();
+            self.relayout();
+        }
+    }
+
+    fn top_bar_anchor_for(&self, hit: Hit) -> POINT {
+        let s = self.top_bar.scale.max(1.0);
+        if let Some((r, _)) = self.top_bar.scene.hits.iter().find(|(_, h)| *h == hit) {
+            POINT {
+                x: self.top_bar.origin.0 + (r.x * s).round() as i32,
+                y: self.top_bar.origin.1 + ((r.bottom() + 6.0) * s).round() as i32,
+            }
+        } else {
+            POINT {
+                x: self.top_bar.origin.0,
+                y: self.top_bar.origin.1 + (44.0 * s).round() as i32,
             }
         }
     }
