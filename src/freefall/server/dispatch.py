@@ -673,6 +673,10 @@ class SessionBrain(Brain):
             return
         self.killswitch.trigger("no fresh element list")
 
+    async def _emit_system2_say(self, text: str) -> None:
+        await super()._emit_system2_say(text)
+        await self.executor.s.emit("say", text=text)
+
     async def report(self, timing):
         c = timing.clocks()
         await self.executor.s.emit(

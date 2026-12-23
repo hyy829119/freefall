@@ -77,7 +77,7 @@ from ..types import Frame
 from ..platforms import resolve_platform
 from .memory import InMemoryRecallStore, RollingMemory, parse_recall_directive, sample_motion_frames
 from .prompt import build_context, plain_note, system_prompt
-from .reflector import PostActionReflector, ReflectionDecision, _collect_stream
+from .reflector import PostActionReflector, ReflectionDecision, ReflectionInterrupted, _collect_stream
 from .state_diff import TurnStateSnapshot, format_state_diff, snapshot_turn_state
 from .stream_guard import StreamGuard
 
@@ -906,6 +906,7 @@ class Brain:
         self._prev_turn_mutated = False
         self._prev_state: TurnStateSnapshot | None = None
         self._turn_emitted: list[str] = []
+        self._turn_emitted_redacted: list[str] = []
         self._turn_ran: list[str] = []
         self._turn_click_pts: list[tuple[int, int]] = []
         # Append-only KV-cache rolling memory, privacy-safe in-memory recall, and System 2 reflector.
@@ -925,6 +926,8 @@ class Brain:
         self._burst_actions: list[str] = []
         self._post_frame_fresh: bool = True
         self._post_think_frames: list[Frame] = []
+        self._stuck_reflect_count: int = 0
+        self._consecutive_escalates: int = 0
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -2361,18 +2364,22 @@ class Brain:
         prev_click_pts = list(self._prev_turn_click_pts)
         post_think_note = ""
         if self._post_think_frames:
-            sampled = sample_motion_frames(self._post_think_frames, max_frames=3, intermediate_max_edge=640)
-            if sampled:
-                if sampled[-1].seq != frame.seq:
-                    sampled = sample_motion_frames([*self._post_think_frames, frame], max_frames=3)
-                frames = sampled
-                frame = frames[-1]
-                seq_span = f"seq={frames[0].seq}..{frames[-1].seq}" if len(frames) > 1 else f"seq={frames[-1].seq}"
-                post_think_note = (
-                    f"Live screen updated while planning ({len(frames)} frame(s): {seq_span}; the last image is "
-                    "the current live screen). Verify the latest screenshot before acting and re-ground coordinates "
-                    "if anything moved."
+            raw_post = [f for f in self._post_think_frames if (f.width, f.height) == (frame.width, frame.height)]
+            if raw_post:
+                if raw_post[-1].seq != frame.seq:
+                    raw_post.append(frame)
+                sampled = await asyncio.to_thread(
+                    sample_motion_frames, raw_post, max_frames=3, intermediate_max_edge=640
                 )
+                if sampled:
+                    frames = sampled
+                    frame = frames[-1]
+                    seq_span = f"seq={frames[0].seq}..{frames[-1].seq}" if len(frames) > 1 else f"seq={frames[-1].seq}"
+                    post_think_note = (
+                        f"Live screen updated while planning ({len(frames)} frame(s): {seq_span}; the last image is "
+                        "the current live screen). Verify the latest screenshot before acting and re-ground coordinates "
+                        "if anything moved."
+                    )
             self._post_think_frames = []
         can_visual_diff = (
             not post_think_note
@@ -2494,11 +2501,23 @@ class Brain:
                 pt_note = f"{disp_x}, {disp_y} (0-1000 grid)"
             else:
                 pt_note = f"{last_x}, {last_y} px"
-            diff_hint = (
-                f"Post-action calibration: the red crosshair on the screenshot marks the exact landing point "
-                f"{pt_note} of your previous click. Check whether the UI already changed as intended; "
-                "if the click missed its target, adjust coordinates immediately (or use inspect X Y W H to zoom in)."
-            )
+            screen_unchanged = prev_frame is not None and prev_frame.jpeg == frame.jpeg
+            if screen_unchanged:
+                diff_hint = (
+                    f"Post-action calibration: the red crosshair on the screenshot marks the exact landing point "
+                    f"{pt_note} of your previous click (with NO visible screen change — the click likely missed or "
+                    "hit an inactive area). Adjust coordinates immediately or use inspect X Y W H to zoom in."
+                )
+            else:
+                ran = "; ".join(prev_cmds[-4:]) if prev_cmds else "previous click"
+                if len(ran) > MAX_DIFF_CMDS_CHARS:
+                    ran = ran[: MAX_DIFF_CMDS_CHARS - 1].rstrip() + "…"
+                diff_hint = (
+                    f"Post-action calibration after ({ran}): the red crosshair on the screenshot marks the exact "
+                    f"landing point {pt_note} of your previous click. If the screen change shows your request is "
+                    'already complete, write done "summary" immediately; if the click missed its target, adjust '
+                    "coordinates (or use inspect X Y W H to zoom in)."
+                )
         elif compare_prev:
             ran = "; ".join(prev_cmds[-6:]) if prev_cmds else "previous turn"
             if len(ran) > MAX_DIFF_CMDS_CHARS:
@@ -2715,6 +2734,7 @@ class Brain:
                 n_cmds += 1
                 self._turn_commands = n_cmds  # a line went to the dispatcher: this turn is never planned again
                 self._turn_emitted.append(p.as_written)
+                self._turn_emitted_redacted.append(_redacted_action(p))
                 t = ActionTiming(
                     turn=turn,
                     index=n_cmds,
@@ -2792,18 +2812,26 @@ class Brain:
                     r_tail = str(getattr(pt, "reasoning_tail", "") or "").strip()
                     rescued_text = ""
                     if self.cfg.reasoning_rescue and r_tail:
+                        # Keep strict user -> assistant -> user role alternation across all providers.
                         rescue_msgs = list(messages) + [
+                            Message("assistant", f"[Completed reasoning excerpt]\n{r_tail[-2000:]}"),
                             Message(
                                 "user",
-                                f"[Completed reasoning excerpt]\n{r_tail[-2000:]}\n\n"
                                 "Output ONLY the executable Freefall command line(s) now (one per line, no prose).",
-                            )
+                            ),
                         ]
                         try:
-                            rescued_text, _ = await _collect_stream(self.provider, rescue_msgs, (), 512, "none")
+                            rescued_text, _ = await _collect_stream(
+                                self.provider, rescue_msgs, (), 512, "none", should_stop=self._stopping
+                            )
+                        except ReflectionInterrupted:
+                            stopped = True
+                            rescued_text = ""
                         except Exception:
                             rescued_text = ""
-                    if rescued_text:
+                    if stopped or self._stopping():
+                        pass
+                    elif rescued_text:
                         now_r = self.clock.now()
                         text_parts.append(rescued_text)
                         handle(parser.feed(rescued_text + "\n"), now_r, now_r)
@@ -2926,7 +2954,7 @@ class Brain:
             f"frame #{frame.seq}). Task: {clean_task}"
         )
         if stopped or self.interrupted.is_set() or self.killswitch.stopped:
-            if self.cfg.rolling_memory and (self._turn_ran or self._turn_emitted):
+            if (self.cfg.rolling_memory or self._reflect_enabled()) and (self._turn_ran or self._turn_emitted_redacted):
                 self._memory.commit_interrupted(self._turn_ran, user_summary=hist_user)
         if n_cmds > 0 and self._turn_emitted:
             self._prev_turn_frame = frame
@@ -2934,22 +2962,24 @@ class Brain:
             self._prev_turn_click_pts = list(self._turn_click_pts)
             self._prev_turn_mutated = self._turn_mutated
             self._prev_state = curr_state
-            self._recall_store.record(
-                turn=turn,
-                frame=frame,
-                actions=self._turn_ran or self._turn_emitted,
-                feedback=turn_feedback_snapshot,
-                frontmost_app=clean_front,
-            )
+            safe_actions = self._turn_ran or self._turn_emitted_redacted
+            if not self._frames_held_now():
+                self._recall_store.record(
+                    turn=turn,
+                    frame=frame,
+                    actions=safe_actions,
+                    feedback=turn_feedback_snapshot,
+                    frontmost_app=clean_front,
+                )
             if self._turn_ran:
                 self._burst_actions.extend(self._turn_ran)
-            if self.cfg.rolling_memory:
+            if self.cfg.rolling_memory or self._reflect_enabled():
                 if not (stopped or self.interrupted.is_set() or self.killswitch.stopped):
-                    hist_assistant = _compact_history_lines(self._turn_ran or self._turn_emitted)
+                    hist_assistant = _compact_history_lines(safe_actions)
                     if hist_assistant:
                         self._memory.append_pair(hist_user, hist_assistant, tag=f"fast_turn_{turn}")
-            elif history_cap > 0:
-                hist_assistant = _compact_history_lines(self._turn_emitted)
+            if not self.cfg.rolling_memory and history_cap > 0:
+                hist_assistant = _compact_history_lines(self._turn_emitted_redacted)
                 if hist_assistant:
                     self._turn_history.append((hist_user, hist_assistant))
                     del self._turn_history[:-history_cap]
@@ -3004,8 +3034,8 @@ class Brain:
             expected = self._osc_anchors[self._osc_streak % 2]
             if len(cur_keys) <= len(expected) and _osc_keys_match(cur_keys, expected[: i + 1]):
                 return True
-        if self._cycle3_streak >= 2 and self._cycle3_anchors is not None:
-            expected3 = self._cycle3_anchors[self._cycle3_streak % 3]
+        if self._cycle3_streak >= 1 and self._cycle3_anchors is not None:
+            expected3 = self._cycle3_anchors[(self._cycle3_streak - 1) % 3]
             if len(cur_keys) <= len(expected3) and _osc_keys_match(cur_keys, expected3[: i + 1]):
                 return True
         return False
@@ -3057,7 +3087,7 @@ class Brain:
         if (
             self._cycle3_streak >= 1
             and self._cycle3_anchors is not None
-            and _osc_keys_match(keys, self._cycle3_anchors[self._cycle3_streak % 3])
+            and _osc_keys_match(keys, self._cycle3_anchors[(self._cycle3_streak - 1) % 3])
         ):
             self._cycle3_streak += 1
         elif (
@@ -3087,7 +3117,7 @@ class Brain:
         self._prev_keys = list(keys)
         if len(self._repeat_blocked) == len(acts):
             result.status = "stuck"
-            if self._cycle3_streak >= 2:
+            if self._cycle3_streak >= 1:
                 prefix = "skipped a repeated 3-step loop: "
             elif self._osc_streak >= 2:
                 prefix = "skipped a repeated alternating loop: "
@@ -3543,6 +3573,15 @@ class Brain:
             self._action_labels = []
             self._osc_anchors = None
             self._osc_streak = 0
+            self._cycle3_anchors = None
+            self._cycle3_streak = 0
+            self._active_plan = ""
+            self._escalate_reason = None
+            self._post_think_frames = []
+            self._burst_turns = 0
+            self._burst_actions = []
+            self._stuck_reflect_count = 0
+            self._consecutive_escalates = 0
             self.feedback.append("The user interrupted; re-check the screen before acting.")
         return None
 
@@ -3583,9 +3622,15 @@ class Brain:
 
         Returns:
           - "done": System 2 confirmed completion (`result` populated).
-          - "stop": System 2 reported a blocker (`should_continue=False`, `result` populated).
+          - "stop": System 2 reported a blocker or was interrupted by Esc x2 (`result` populated).
           - "continue": System 2 produced an ordered milestone plan (`self._active_plan` updated).
+          - "error": reflection failed unexpectedly (caller may fall back to legacy checks).
         """
+        if self._stopping():
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+            return "stop"
         newest = self.ring.newest()
         pre_seq = newest.seq if newest is not None else 0
         stale_warning = (
@@ -3610,15 +3655,18 @@ class Brain:
                 loop_note=loop_note,
                 stale_warning=stale_warning,
                 recall_bounds=self._recall_store.bounds_hint(),
+                should_stop=self._stopping,
             )
             decision: ReflectionDecision = report.decision
             recall_rounds = 0
             while decision.should_continue and recall_rounds < 2:
+                if self._stopping():
+                    raise ReflectionInterrupted("stopped before recall round")
                 req = parse_recall_directive(decision.next_action_plan)
                 if req is None:
                     break
                 recall_rounds += 1
-                recalled = self._recall_store.recall(req, max_frames=3)
+                recalled = await asyncio.to_thread(self._recall_store.recall, req, max_frames=3)
                 self._log(
                     "history_recalled",
                     turn=turn,
@@ -3632,11 +3680,22 @@ class Brain:
                     memory=self._memory,
                     recalled=recalled,
                     recall_index=recall_rounds,
+                    should_stop=self._stopping,
                 )
                 decision = report.decision
-        except Exception as exc:
-            self._log("reflection_error", turn=turn, error=error_text(exc, limit=300))
+        except ReflectionInterrupted:
+            self._escalate_reason = None
+            if self.killswitch.stopped:
+                result.status = "stopped"
+                result.summary = self.killswitch.reason or "stopped"
+                return "stop"
+            # User takeover (not killswitch): let the top of `_run` handle `_after_interrupt`.
+            self._done_summary = None
             return "continue"
+        except Exception as exc:
+            self._escalate_reason = None
+            self._log("reflection_error", turn=turn, error=error_text(exc, limit=300))
+            return "error"
 
         self._log(
             "reflection",
@@ -3656,6 +3715,7 @@ class Brain:
             during = []
         if during:
             self._post_think_frames = during
+            self._post_frame_fresh = True
 
         self._burst_turns = 0
         self._burst_actions.clear()
@@ -3666,8 +3726,7 @@ class Brain:
             if plan_txt:
                 first_cmd = parse_line(plan_txt.splitlines()[0], platform=self.cfg.platform)
                 if isinstance(first_cmd, Command) and first_cmd.verb == "say" and first_cmd.args.get("text"):
-                    self.print(f'say: "{first_cmd.args["text"]}"')
-                    self.said.append(first_cmd.args["text"])
+                    await self._emit_system2_say(first_cmd.args["text"])
             result.status = "done"
             result.summary = self._done_summary or plan_txt or "verified complete by System 2"
             return "done"
@@ -3684,6 +3743,11 @@ class Brain:
         self._cycle3_anchors = None
         self._done_summary = None
         return "continue"
+
+    async def _emit_system2_say(self, text: str) -> None:
+        """Deliver a final System 2 `say` reply cleanly (subclasses like SessionBrain can also emit to UI)."""
+        self.print(f'say: "{text}"')
+        self.said.append(text)
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
@@ -3731,11 +3795,13 @@ class Brain:
         self._burst_actions = []
         self._post_frame_fresh = True
         self._post_think_frames = []
+        self._stuck_reflect_count = 0
+        self._consecutive_escalates = 0
         if (
             self.cfg.rolling_memory
             and not self._server_len_checked
-            and hasattr(self.provider, "detect_max_model_len")
-            and getattr(self.provider, "vendor", "") in ("vllm", "lmstudio", "ollama", "openai-compatible")
+            and hasattr(self.provider, "should_auto_detect_max_model_len")
+            and self.provider.should_auto_detect_max_model_len()
             and not self.cfg.dry_run
         ):
             self._server_len_checked = True
@@ -3780,6 +3846,7 @@ class Brain:
                 and not self._refused_turn  # let the planner act on the refusal before judging completion
                 and not self._stroke_capped  # a drawing cut at the stroke limit is not finished
                 and not self._early_done_failed  # do not keep stalling turns on a dead/unreachable remote decider
+                and not self._active_plan  # let System 1 finish System 2's active milestone plan before early_done
                 and self.cfg.early_done_threshold is not None
                 and self.decider is not None
                 and not self.cfg.dry_run
@@ -3809,6 +3876,7 @@ class Brain:
             )
             self._turn_acted = 0
             self._turn_emitted = []
+            self._turn_emitted_redacted = []
             self._turn_ran = []
             self._turn_click_pts = []
             self._turn_opened = set()
@@ -3945,8 +4013,14 @@ class Brain:
                     )
                     if outcome in ("done", "stop"):
                         break
-                    if turn < self.cfg.max_turns:
-                        continue
+                    if outcome == "continue":
+                        if turn < self.cfg.max_turns:
+                            continue
+                        plan_note = f" ({self._active_plan[:160]})" if self._active_plan else ""
+                        result.status, result.summary = "unverified", summary
+                        result.error = f"model said done but System 2 rejected completion{plan_note} (no turns left)"
+                        break
+                    # outcome == "error": fall back cleanly to step_done verification below.
                 p = await self._verify_done(summary) if self.cfg.verify_done else None
                 result.verified_p = p
                 if self.cfg.verify_done and not self.cfg.dry_run and p is None:
@@ -3986,15 +4060,28 @@ class Brain:
             stuck = self._after_repeat(changes0, result)
             if self._turn_mutated:
                 self._burst_turns += 1
-            if stuck and not (self._reflect_enabled() and turn < self.cfg.max_turns):
+                self._consecutive_escalates = 0
+                if not stuck and self._repeat_streak == 0 and self._osc_streak == 0 and self._cycle3_streak == 0:
+                    self._stuck_reflect_count = 0
+            can_reflect_stuck = self._reflect_enabled() and turn < self.cfg.max_turns and self._stuck_reflect_count < 2
+            if stuck and not can_reflect_stuck:
                 break
             if self._reflect_enabled() and turn < self.cfg.max_turns:
                 reflect_trigger = ""
                 reflect_loop = ""
                 if self._escalate_reason:
+                    self._consecutive_escalates += 1
+                    if self._consecutive_escalates > 2:
+                        reason = self._escalate_reason
+                        self._escalate_reason = None
+                        result.status = "asked"
+                        result.summary = f"repeatedly escalated without progress: {reason}"
+                        break
                     reflect_trigger = "escalate"
                     reflect_loop = f"Fast planner escalated explicitly: {self._escalate_reason}"
                 elif stuck or self._repeat_streak >= 1 or self._osc_streak >= 2 or self._cycle3_streak >= 1:
+                    if stuck:
+                        self._stuck_reflect_count += 1
                     reflect_trigger = "cycle_or_stuck"
                     reflect_loop = (
                         "Fast planner repeated or cycled actions without finishing the task. "
@@ -4018,6 +4105,10 @@ class Brain:
                         result=result,
                     )
                     if outcome in ("done", "stop"):
+                        break
+                    if outcome == "error" and stuck:
+                        result.status = "stuck"
+                        result.error = "repeated action loop (System 2 reflection unavailable)"
                         break
             elif stuck:
                 break

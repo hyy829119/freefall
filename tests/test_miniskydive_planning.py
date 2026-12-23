@@ -405,7 +405,9 @@ def test_reasoning_exhausted_no_thinking_rescue_in_system1_and_system2(monkeypat
     assert res.status == "done" and res.summary == "rescued cleanly"
     assert len(p_s1.calls) == 2
     assert p_s1.calls[1]["reasoning_effort"] == "none"
-    assert "[Completed reasoning excerpt]" in p_s1.calls[1]["messages"][-1].content
+    assert p_s1.calls[1]["messages"][-2].role == "assistant"
+    assert "[Completed reasoning excerpt]" in p_s1.calls[1]["messages"][-2].content
+    assert p_s1.calls[1]["messages"][-1].role == "user"
 
     # 2. System 2 reflector rescue: empty content + reasoning_tail -> rescues JSON cleanly!
     t_ref_empty = StreamTiming(reasoning_tokens=220, truncated=True)
@@ -423,6 +425,7 @@ def test_reasoning_exhausted_no_thinking_rescue_in_system1_and_system2(monkeypat
     )
     assert rep.rescued is True and rep.decision.task_completed is True and rep.decision.should_continue is False
     assert p_s2.calls[1]["reasoning_effort"] == "none"
+    assert [m.role for m in p_s2.calls[1]["messages"][-3:]] == ["user", "assistant", "user"]
 
 
 def test_single_frame_post_action_crosshair_and_motion_frame_tiering(monkeypatch, tmp_path):
@@ -567,3 +570,137 @@ def test_new_planning_config_keys_are_untrusted_in_cwd_and_env_overridable(monke
     assert cfg.reasoning_rescue is False
     # FakeProvider default in "auto" mode stays skipped unless explicitly opted in.
     assert FakeProvider().name.startswith("fake:")
+
+
+def test_review_round1_to_round5_edge_cases_and_invariants(monkeypatch, tmp_path):
+    # R1-1: System 2 rejecting done on the LAST turn returns `unverified`, never false `done`.
+    p_last = _ScriptedEffortProvider(
+        [
+            'click 100 50 left\ndone "premature"\n',
+            json.dumps({"task_completed": False, "should_continue": True, "next_action_plan": "still need save"}),
+        ]
+    )
+    b_last, r_last = _make_brain(
+        monkeypatch, tmp_path, p_last, max_turns=1, post_reflect="smart", verify_done=False, compare_prev_frame=False
+    )
+    r_last.push(_frame(1))
+    orig_exec_l = b_last.executor.execute
+
+    async def exec_push_l(cmd, frame):
+        res = await orig_exec_l(cmd, frame)
+        r_last.push(_frame(2, color=(120, 130, 140)))
+        return res
+
+    b_last.executor.execute = exec_push_l
+    res_l = asyncio.run(b_last.run("Open and save"))
+    assert res_l.status == "unverified" and "System 2 rejected" in (res_l.error or "")
+
+    # R1-3: Esc x2 (killswitch) during System 2 streaming aborts reflection immediately.
+    class _SlowReflectProvider(_ScriptedEffortProvider):
+        async def stream(self, messages, *, images=(), tools=(), max_tokens=800, reasoning_effort=None):
+            call_idx = len(self.calls)
+            self.calls.append({"messages": list(messages), "reasoning_effort": reasoning_effort})
+            if call_idx == 0:
+                yield 'escalate "need plan"\n'
+                return
+            yield '{"task_completed": '
+            b_kill.killswitch.trigger("Esc x2")
+            yield 'true, "should_continue": false, "next_action_plan": ""}'
+
+    p_kill = _SlowReflectProvider([])
+    b_kill, r_kill = _make_brain(
+        monkeypatch, tmp_path, p_kill, post_reflect="smart", rolling_memory=True, compare_prev_frame=False
+    )
+    r_kill.push(_frame(1))
+    res_kill = asyncio.run(b_kill.run("Cancel during reflect"))
+    assert res_kill.status == "stopped" and "Esc x2" in res_kill.summary
+
+    # R2-1 & R2-4: Denied `type` secrets NEVER leak into RollingMemory or InMemoryRecallStore; RAM cap holds.
+    p_sec = _ScriptedEffortProvider(['type "SuperSecretPwd999"\n', 'done "done"\n'])
+    b_sec, r_sec = _make_brain(
+        monkeypatch,
+        tmp_path,
+        p_sec,
+        post_reflect="off",
+        rolling_memory=True,
+        verify_done=False,
+        compare_prev_frame=False,
+    )
+    # Deny typing to simulate user declining confirmation on a password field.
+    b_sec.gate = SafetyGate(
+        FakeDecider({"risk": 1.0, "step_done": 0.9}), live=True, confirmations=True, confirm=None, platform="windows"
+    )
+    r_sec.push(_frame(1))
+    asyncio.run(b_sec.run("Enter password"))
+    mem_dump = " ".join(m.content for m in b_sec._memory.messages())
+    assert "SuperSecretPwd999" not in mem_dump
+    store_cap = InMemoryRecallStore(max_records=10, max_bytes=300 * 1024)
+    big_blob = Frame(b"x" * (200 * 1024), 320, 180, 1.0, seq=1)
+    for i in range(1, 5):
+        store_cap.record(turn=i, frame=Frame(big_blob.jpeg, 320, 180, float(i), seq=i), actions=["click 1 1 left"])
+    assert len(store_cap) == 1  # 4MB/300KB RAM cap evicted older frames cleanly
+
+    # R2-3: RollingMemory preserves existing compaction summary when no further middle pairs can be evicted.
+    mem_edge = RollingMemory("SYS", max_tokens=4096, reserve_output_tokens=2048)
+    for i in range(25):
+        mem_edge.append_pair(f"U{i} " + ("a" * 350), f"A{i} " + ("b" * 100))
+    assert mem_edge.stats()["has_compaction_summary"] is True
+    # Shrink budget with a huge trailing user message when only summary + 1 pair remain -> summary preserved!
+    mem_edge.append_user("Huge trailing turn " + ("z" * 8000))
+    assert mem_edge.stats()["has_compaction_summary"] is True
+
+    # R3-1 & R3-2 & R3-3: Strict role alternation on rescue, loopback-only /models auto-detect, vLLM effort drop.
+    t_empty = StreamTiming(reasoning_tokens=100, truncated=True)
+    t_empty.record_reasoning("Thinking about next click.")
+    p_alt = _ScriptedEffortProvider([("", t_empty), 'done "ok"\n'])
+    b_alt, r_alt = _make_brain(
+        monkeypatch, tmp_path, p_alt, post_reflect="off", verify_done=False, reasoning_rescue=True
+    )
+    r_alt.push(_frame(1))
+    assert asyncio.run(b_alt.run("Check alternation")).status == "done"
+    rescue_roles = [m.role for m in p_alt.calls[1]["messages"]]
+    assert rescue_roles == ["system", "user", "assistant", "user"]
+
+    cloud_p = OpenAICompatibleProvider(
+        "qwen3.8-max", "k", "https://dashscope.aliyuncs.com/compatible-mode/v1", vendor="openai-compatible"
+    )
+    local_p = OpenAICompatibleProvider("qwen3-vl", None, "http://127.0.0.1:8000/v1", vendor="vllm")
+    assert cloud_p.should_auto_detect_max_model_len() is False
+    assert local_p.should_auto_detect_max_model_len() is True
+
+    # R4-1: Period-3 cycle (`A -> B -> C -> A -> B -> C`) blocks Turn 7=`A` cleanly when post_reflect="off"!
+    p_c3 = _ScriptedEffortProvider(
+        [
+            "click 10 10 left\n",
+            "click 20 20 left\n",
+            "click 30 30 left\n",
+            "click 10 10 left\n",
+            "click 20 20 left\n",
+            "click 30 30 left\n",
+            "click 10 10 left\n",  # Turn 7: 3rd repetition of A -> MUST be blocked immediately!
+        ]
+    )
+    b_c3, r_c3 = _make_brain(monkeypatch, tmp_path, p_c3, max_turns=9, post_reflect="off", compare_prev_frame=False)
+    r_c3.push(_frame(1))
+    orig_exec_3 = b_c3.executor.execute
+    seq3 = {"n": 1}
+
+    async def exec_push_3(cmd, frame):
+        res = await orig_exec_3(cmd, frame)
+        seq3["n"] += 1
+        r_c3.push(_frame(seq3["n"], color=(150, 100 + seq3["n"] * 10, 200)))
+        return res
+
+    b_c3.executor.execute = exec_push_3
+    res_c3 = asyncio.run(b_c3.run("Break 3-step loop"))
+    assert res_c3.status == "stuck" and "3-step loop" in (res_c3.error or "") and len(p_c3.calls) == 7
+
+    # R5-1: Inline <think>...</think> + trailing prose with extra braces parsed cleanly by raw_decode.
+    d_think = parse_reflection_json(
+        "<think>Checking {state} on screen.</think>\n"
+        '{"task_completed": true, "should_continue": false, "next_action_plan": "say \\"Done\\""}\n'
+        "Note: {extra trailing text}"
+    )
+    assert (
+        d_think.task_completed is True and d_think.should_continue is False and 'say "Done"' in d_think.next_action_plan
+    )

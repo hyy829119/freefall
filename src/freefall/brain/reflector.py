@@ -20,13 +20,17 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ..providers.base import Message, Provider
 from ..types import Frame
 from .memory import RecallResult, RollingMemory
 
-_JSON_OBJ_RE = re.compile(r"\{.*\}", re.S)
+_THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.S | re.IGNORECASE)
+
+
+class ReflectionInterrupted(Exception):
+    """Raised when Esc x2 or user takeover interrupts an in-flight System 2 stream."""
 
 
 def _as_bool(val: Any, default: bool = False) -> bool:
@@ -71,19 +75,27 @@ class ReflectionReport:
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
-    text = (raw or "").strip()
+    text = _THINK_TAG_RE.sub("", raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE).strip()
     try:
         obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
     except json.JSONDecodeError:
-        m = _JSON_OBJ_RE.search(text)
-        if not m:
-            raise ValueError(f"reflection did not return JSON: {raw[:200]!r}") from None
-        obj = json.loads(m.group(0))
-    if not isinstance(obj, dict):
-        raise ValueError("reflection JSON must be an object")
-    return obj
+        pass
+    decoder = json.JSONDecoder()
+    pos = 0
+    while (start := text.find("{", pos)) != -1:
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            return obj
+        pos = start + 1
+    raise ValueError(f"reflection did not return JSON: {raw[:200]!r}")
 
 
 def parse_reflection_json(raw: str) -> ReflectionDecision:
@@ -168,8 +180,12 @@ async def _collect_stream(
     images: Sequence[Frame],
     max_tokens: int,
     effort: str,
+    *,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[str, str]:
-    """Stream one call on `provider` with optional per-call `reasoning_effort`."""
+    """Stream one call on `provider` with optional per-call `reasoning_effort` and stop hook."""
+    if should_stop is not None and should_stop():
+        raise ReflectionInterrupted("stopped before reflection request")
     try:
         params = inspect.signature(provider.stream).parameters
     except (TypeError, ValueError):
@@ -179,9 +195,24 @@ async def _collect_stream(
     else:
         stream = provider.stream(messages, images=images, max_tokens=max_tokens)
     chunks: list[str] = []
-    async for chunk in stream:
-        if chunk:
-            chunks.append(chunk)
+    aborted = False
+    try:
+        async for chunk in stream:
+            if should_stop is not None and should_stop():
+                aborted = True
+                break
+            if chunk:
+                chunks.append(chunk)
+    finally:
+        if aborted:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    pass
+    if aborted or (should_stop is not None and should_stop()):
+        raise ReflectionInterrupted("interrupted during reflection stream")
     pt = getattr(provider, "timing", None)
     reasoning_tail = str(getattr(pt, "reasoning_tail", "") or "")
     return "".join(chunks).strip(), reasoning_tail
@@ -216,6 +247,7 @@ class PostActionReflector:
         loop_note: str = "",
         stale_warning: str = "",
         recall_bounds: str = "",
+        should_stop: Callable[[], bool] | None = None,
     ) -> ReflectionReport:
         prompt = build_reflect_prompt(
             goal=goal,
@@ -229,7 +261,9 @@ class PostActionReflector:
             recall_bounds=recall_bounds,
         )
         images = [frame] if frame is not None else []
-        return await self._run_turn(prompt=prompt, memory=memory, images=images, tag=f"reflect_turn_{turn}")
+        return await self._run_turn(
+            prompt=prompt, memory=memory, images=images, tag=f"reflect_turn_{turn}", should_stop=should_stop
+        )
 
     async def evaluate_with_recall(
         self,
@@ -239,6 +273,7 @@ class PostActionReflector:
         memory: RollingMemory,
         recalled: RecallResult,
         recall_index: int = 1,
+        should_stop: Callable[[], bool] | None = None,
     ) -> ReflectionReport:
         prompt = build_recall_prompt(goal=goal, recalled=recalled)
         return await self._run_turn(
@@ -246,6 +281,7 @@ class PostActionReflector:
             memory=memory,
             images=recalled.frames,
             tag=f"reflect_recall_{recall_index}_turn_{turn}",
+            should_stop=should_stop,
         )
 
     async def _run_turn(
@@ -255,6 +291,7 @@ class PostActionReflector:
         memory: RollingMemory,
         images: Sequence[Frame],
         tag: str,
+        should_stop: Callable[[], bool] | None = None,
     ) -> ReflectionReport:
         t0 = time.perf_counter()
         evicted = memory.append_user(prompt, tag=f"{tag}_prompt")
@@ -267,19 +304,23 @@ class PostActionReflector:
                 images,
                 self.max_tokens,
                 self.effort,
+                should_stop=should_stop,
             )
             if not content and reasoning_tail and self.rescue_on_empty:
                 # Reasoning exhausted max_tokens inside <think>: rescue strict JSON immediately
                 # with thinking disabled (`reasoning_effort="none"`, max_tokens=512).
+                # Keep strict user -> assistant -> user role alternation for all providers.
                 rescue_msgs = list(messages) + [
+                    Message("assistant", f"[Completed reasoning excerpt]\n{reasoning_tail[-2000:]}"),
                     Message(
                         "user",
-                        f"[Completed reasoning excerpt]\n{reasoning_tail[-2000:]}\n\n"
                         "Output ONLY the final valid JSON object with exact keys: "
                         "task_completed, should_continue, next_action_plan.",
-                    )
+                    ),
                 ]
-                rescue_text, _ = await _collect_stream(self.provider, rescue_msgs, (), 512, "none")
+                rescue_text, _ = await _collect_stream(
+                    self.provider, rescue_msgs, (), 512, "none", should_stop=should_stop
+                )
                 if rescue_text:
                     content = rescue_text
                     rescued = True

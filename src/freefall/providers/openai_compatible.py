@@ -162,6 +162,15 @@ class OpenAICompatibleProvider:
             )
         )
 
+    def should_auto_detect_max_model_len(self) -> bool:
+        """True only for local loopback OpenAI-compatible servers (zero extra WAN RTT on cloud APIs)."""
+        if not self.base_url or self.vendor not in ("vllm", "lmstudio", "ollama", "openai-compatible"):
+            return False
+        try:
+            return _is_loopback(urlsplit(self.base_url).hostname)
+        except ValueError:
+            return False
+
     async def detect_max_model_len(self, *, transport=None) -> int | None:
         """Best-effort query of `/models` for server-reported `max_model_len` (vLLM/SGLang)."""
         if not self.base_url:
@@ -262,11 +271,17 @@ class OpenAICompatibleProvider:
                     has_effort = "reasoning_effort" in body
                     has_enable = "enable_thinking" in body
                     has_ctk = "chat_template_kwargs" in body
-                    if has_ctk and "chat_template_kwargs" in low:
+                    if has_ctk and ("chat_template_kwargs" in low or (not has_enable and "enable_thinking" in low)):
                         self._drop_chat_template_kwargs = True
                     elif has_effort and has_enable and "enable_thinking" in low and "reasoning" not in low:
                         self._drop_enable_thinking = True
-                    elif has_effort and has_enable and "reasoning" in low and "enable_thinking" not in low:
+                    elif (
+                        has_effort
+                        and (has_enable or has_ctk)
+                        and "reasoning" in low
+                        and "enable_thinking" not in low
+                        and "chat_template_kwargs" not in low
+                    ):
                         self._drop_reasoning_effort = True
                     else:
                         self._drop_reasoning = True

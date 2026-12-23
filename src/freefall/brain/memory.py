@@ -183,7 +183,11 @@ class RollingMemory:
     def set_server_max_model_len(self, server_max_len: int | None) -> int:
         """Auto-clamp context budget when the server advertises a smaller `max_model_len`."""
         if isinstance(server_max_len, int) and server_max_len >= 4_096:
-            self._effective_max_tokens = min(self._configured_max_tokens, server_max_len)
+            new_limit = min(self._configured_max_tokens, server_max_len)
+            if new_limit != self._effective_max_tokens:
+                self._effective_max_tokens = new_limit
+                if self._turns:
+                    self._maybe_block_compact()
         return self._effective_max_tokens
 
     def set_system_prompt(self, prompt: str) -> bool:
@@ -196,11 +200,13 @@ class RollingMemory:
         return True
 
     def clear(self) -> None:
+        had_state = bool(self._turns or self._archived_lines)
         self._turns.clear()
         self._archived_lines.clear()
         self._evicted_turns = 0
         self._eviction_events = 0
-        self._prefix_epoch += 1
+        if had_state:
+            self._prefix_epoch += 1
 
     def _pinned_end(self) -> int:
         idx = 0
@@ -283,14 +289,14 @@ class RollingMemory:
             return False
 
         pin_end = self._pinned_end()
+        old_summary: list[MemoryTurn] = []
         if (
             pin_end + 1 < len(self._turns)
             and self._turns[pin_end].tag == "compaction_summary_user"
             and self._turns[pin_end + 1].tag == "compaction_summary_assistant"
         ):
-            total -= estimate_text_tokens(self._turns[pin_end].text) + estimate_text_tokens(
-                self._turns[pin_end + 1].text
-            )
+            old_summary = self._turns[pin_end : pin_end + 2]
+            total -= estimate_text_tokens(old_summary[0].text) + estimate_text_tokens(old_summary[1].text)
             del self._turns[pin_end : pin_end + 2]
 
         evicted: list[MemoryTurn] = []
@@ -307,6 +313,9 @@ class RollingMemory:
                 break
 
         if not evicted:
+            if old_summary:
+                # Preserve existing compaction summary if no additional middle pairs could be evicted.
+                self._turns[pin_end:pin_end] = old_summary
             return False
 
         for turn in evicted:
@@ -449,12 +458,15 @@ class InMemoryRecallStore:
     Never writes screenshots to disk; bounded in RAM and cleared when the task finishes.
     """
 
-    def __init__(self, *, max_records: int = 32):
+    def __init__(self, *, max_records: int = 20, max_bytes: int = 4 * 1024 * 1024):
         self._max_records = max(4, int(max_records))
+        self._max_bytes = max(256 * 1024, int(max_bytes))
         self._records: list[RecallRecord] = []
+        self._total_bytes: int = 0
 
     def clear(self) -> None:
         self._records.clear()
+        self._total_bytes = 0
 
     def __len__(self) -> int:
         return len(self._records)
@@ -468,17 +480,20 @@ class InMemoryRecallStore:
         feedback: Sequence[str] = (),
         frontmost_app: str = "",
     ) -> None:
-        self._records.append(
-            RecallRecord(
-                turn=turn,
-                frame=frame,
-                actions=[str(a) for a in actions if str(a).strip()],
-                feedback=[str(fb)[:200] for fb in feedback if str(fb).strip()],
-                frontmost_app=frontmost_app[:60] if frontmost_app else "",
-            )
+        rec = RecallRecord(
+            turn=turn,
+            frame=frame,
+            actions=[str(a) for a in actions if str(a).strip()],
+            feedback=[str(fb)[:200] for fb in feedback if str(fb).strip()],
+            frontmost_app=frontmost_app[:60] if frontmost_app else "",
         )
-        if len(self._records) > self._max_records:
-            del self._records[: -self._max_records]
+        self._records.append(rec)
+        self._total_bytes += len(frame.jpeg)
+        while len(self._records) > self._max_records or (
+            len(self._records) > 1 and self._total_bytes > self._max_bytes
+        ):
+            dropped = self._records.pop(0)
+            self._total_bytes = max(0, self._total_bytes - len(dropped.frame.jpeg))
 
     def bounds_hint(self) -> str:
         if not self._records:
