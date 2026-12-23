@@ -535,7 +535,12 @@ def test_round3_setup_llama_server_script_hardening_invariants():
     assert "cudart-llama-bin-win-cuda-" in script
     assert "Test-LlamaServerReady" in script
     assert "Stop-InstalledLlamaServer" in script
+    assert "Clear-InstalledBinaries" in script
+    assert "Test-HasVulkanRuntime" in script
+    assert "Test-HasVcRuntime" in script
+    assert "551.61" in script
     assert "releases?per_page=15" in script
     assert "Resolve-ReleaseTagFallback" in script
     assert "FALLBACK_LLAMA_TAG" in script
-    assert "Falling back to universal Vulkan build" in script
+    assert "--list-devices" in script
+    assert '"cuda", "vulkan", "cpu"' in script
