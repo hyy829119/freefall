@@ -420,6 +420,12 @@ impl App {
         if !self.settings.ocr_assist {
             keys.push(("__ocr_assist".into(), "0".into()));
         }
+        if self.settings.wake_word_enabled {
+            keys.push(("__wake_word".into(), "1".into()));
+            if !self.settings.wake_phrase.trim().is_empty() {
+                keys.push(("__wake_phrase".into(), self.settings.wake_phrase.trim().into()));
+            }
+        }
         brain::fingerprint(&brain::spec(&self.settings.provider, &self.settings.model), &keys)
     }
 
@@ -561,6 +567,18 @@ impl App {
             if self.settings.adaptive_reasoning { "1" } else { "0" },
         );
         cmd.env("FREEFALL_OCR_ASSIST", if self.settings.ocr_assist { "1" } else { "0" });
+        if self.settings.wake_word_enabled {
+            cmd.env("FREEFALL_WAKE_WORD", "1");
+            let phrase = self.settings.wake_phrase.trim();
+            if phrase.is_empty() {
+                cmd.env_remove("FREEFALL_WAKE_PHRASE");
+            } else {
+                cmd.env("FREEFALL_WAKE_PHRASE", phrase);
+            }
+        } else {
+            cmd.env_remove("FREEFALL_WAKE_WORD");
+            cmd.env_remove("FREEFALL_WAKE_PHRASE");
+        }
         if let Some(dir) = python.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             // A checkout's root, so a relative config path works as from a terminal.
             if !bundled {
@@ -669,6 +687,14 @@ impl App {
         self.model.status = Status::Unreachable;
         if self.demo == Demo::Running {
             self.demo = Demo::Failed(self.model.brain_note.clone().unwrap_or_default());
+        } else if self.settings.auto_reconnect_brain
+            && self.settings.start_brain
+            && let Some(delay) = self.watchdog.note_failure(self.now())
+        {
+            self.model.brain_note = Some(format!(
+                "Local brain stopped unexpectedly; auto-restarting in {:.0} s\u{2026}",
+                delay.ceil()
+            ));
         }
         self.relayout_pages();
         self.relayout();
@@ -2288,6 +2314,24 @@ impl App {
                 self.settings.drawings_visible = !self.settings.drawings_visible;
                 self.sync_draw_overlay_capture();
                 self.reset_session();
+            }
+            Setting::ActionFeedback => {
+                self.settings.action_feedback = !self.settings.action_feedback;
+            }
+            Setting::ShareSystemAudio => {
+                self.settings.share_system_audio = !self.settings.share_system_audio;
+                self.store.save_settings(&self.settings);
+                self.restart_active_mic_if_needed();
+                return;
+            }
+            Setting::WakeWordEnabled => {
+                self.settings.wake_word_enabled = !self.settings.wake_word_enabled;
+                self.store.save_settings(&self.settings);
+                self.brain_settings_changed();
+                return;
+            }
+            Setting::AutoReconnectBrain => {
+                self.settings.auto_reconnect_brain = !self.settings.auto_reconnect_brain;
             }
             Setting::LetModelSeeFreefall => {
                 self.settings.let_model_see_freefall = !self.settings.let_model_see_freefall;

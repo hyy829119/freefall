@@ -22,6 +22,21 @@ pub fn select<H: Copy>(monitors: &[Monitor<H>], number: u32) -> Result<H, String
         .ok_or_else(|| format!("display {number} is unavailable. Run --list-displays to see the current layout."))
 }
 
+/// Choose the monitor containing physical screen coordinate `(x, y)`, falling
+/// back to the primary monitor (index 0) when outside all bounds.
+pub fn select_at_point<H: Copy>(monitors: &[Monitor<H>], x: i32, y: i32) -> Option<H> {
+    monitors
+        .iter()
+        .find(|m| x >= m.rect[0] && x < m.rect[2] && y >= m.rect[1] && y < m.rect[3])
+        .or_else(|| monitors.first())
+        .map(|m| m.handle)
+}
+
+/// Human-friendly display labels for Settings & diagnostics (1-based, primary first).
+pub fn labels<H>(monitors: &[Monitor<H>]) -> Vec<String> {
+    monitors.iter().enumerate().map(|(i, m)| describe(i, m.rect)).collect()
+}
+
 /// Keep live coordinates. The one selected screen becomes the only display
 /// in the session, so a replacement cannot inherit the previous selection.
 pub fn restrict<H: Eq>(monitors: &mut Vec<Monitor<H>>, selected: Option<H>) {
@@ -88,5 +103,16 @@ mod tests {
         let mut layout = vec![PRIMARY, LEFT];
         restrict(&mut layout, None);
         assert_eq!(layout, [PRIMARY, LEFT]);
+    }
+
+    #[test]
+    fn select_at_point_picks_monitor_containing_cursor_with_primary_fallback() {
+        let layout = [PRIMARY, LEFT];
+        assert_eq!(select_at_point(&layout, 500, 400), Some(10));
+        assert_eq!(select_at_point(&layout, -400, 100), Some(20));
+        // Out-of-bounds falls back to primary.
+        assert_eq!(select_at_point(&layout, 9999, 9999), Some(10));
+        assert_eq!(select_at_point::<u32>(&[], 0, 0), None);
+        assert_eq!(labels(&layout).len(), 2);
     }
 }

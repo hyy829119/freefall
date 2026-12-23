@@ -1,0 +1,20 @@
+PackageIdentifier: Freefall.Freefall
+PackageVersion: 0.4.0
+PackageLocale: en-US
+Publisher: Freefall Contributors
+PackageName: Freefall
+License: MIT
+ShortDescription: Open-source desktop voice and computer-use assistant for Windows.
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: freefall-app.exe
+    PortableCommandAlias: freefall-app
+  - RelativeFilePath: freefall-windows.exe
+    PortableCommandAlias: freefall-windows
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/walidboulanouar/freefall/releases/download/v0.4.0/freefall-windows-x86_64.zip
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_VERIFY_RELEASE_PY
+ManifestType: singleton
+ManifestVersion: 1.6.0

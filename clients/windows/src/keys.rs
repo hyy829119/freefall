@@ -542,6 +542,71 @@ pub fn require_on_target(
     Ok(())
 }
 
+/// UIPI elevation guard for Windows Drive mode: a standard (non-elevated)
+/// Freefall process cannot inject mouse presses, scrolls, drags, or keystrokes
+/// into an administrator-elevated window — Windows silently drops the input.
+/// Checking before `SendInput` prevents wasted blind retries and gives the user
+/// an immediate, actionable reason.
+///
+/// Releasing (`KeyUp`, `MouseUp`) is NEVER blocked so the kill switch and
+/// `release_all` always leave every held key/button up.
+pub fn require_not_elevated(
+    events: &[PlannedEvent],
+    cursor: (f64, f64),
+    client_elevated: Option<bool>,
+    elevated_at: &dyn Fn(f64, f64) -> Option<String>,
+    elevated_foreground: &dyn Fn() -> Option<String>,
+) -> Result<(), String> {
+    if client_elevated == Some(true) {
+        return Ok(());
+    }
+    let fmt_err = |app: String| {
+        let label = app.trim();
+        let who = if label.is_empty() {
+            "an administrator window"
+        } else {
+            label
+        };
+        format!(
+            "uipi: {who} runs as administrator and blocks input from standard Freefall; \
+             act on it yourself or restart Freefall as administrator"
+        )
+    };
+    let mut at = cursor;
+    let mut dragging = false;
+    for e in events {
+        match e {
+            PlannedEvent::MouseMove { x, y } => {
+                at = (*x, *y);
+                if dragging && let Some(app) = elevated_at(at.0, at.1) {
+                    return Err(fmt_err(app));
+                }
+            }
+            PlannedEvent::MouseDown { .. } => {
+                dragging = true;
+                if let Some(app) = elevated_at(at.0, at.1) {
+                    return Err(fmt_err(app));
+                }
+            }
+            PlannedEvent::MouseUp { .. } => {
+                dragging = false;
+            }
+            PlannedEvent::Scroll { .. } => {
+                if let Some(app) = elevated_at(at.0, at.1) {
+                    return Err(fmt_err(app));
+                }
+            }
+            PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } => {
+                if let Some(app) = elevated_foreground() {
+                    return Err(fmt_err(app));
+                }
+            }
+            PlannedEvent::KeyUp { .. } | PlannedEvent::Sleep { .. } => {}
+        }
+    }
+    Ok(())
+}
+
 /// Smooth OS pointer glide parameters for Drive mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlideConfig {
@@ -1763,6 +1828,76 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn uipi_guard_blocks_elevated_targets_but_never_releases_or_elevated_client() {
+        let click_at = |x| {
+            [
+                PlannedEvent::MouseMove { x, y: 20.0 },
+                PlannedEvent::MouseDown { button: Button::Left },
+                PlannedEvent::MouseUp { button: Button::Left },
+            ]
+        };
+        let elev_at = |x: f64, _y: f64| (x >= 500.0).then(|| "Taskmgr.exe".to_string());
+        let elev_fg_none = || None;
+        let elev_fg_ps = || Some("powershell.exe".to_string());
+
+        // Standard client clicking an elevated window is blocked with clear uipi: prefix.
+        let err =
+            require_not_elevated(&click_at(600.0), (100.0, 20.0), Some(false), &elev_at, &elev_fg_none).unwrap_err();
+        assert!(err.starts_with("uipi:"));
+        assert!(err.contains("Taskmgr.exe"));
+
+        // Standard client clicking a normal window passes.
+        assert!(require_not_elevated(&click_at(200.0), (100.0, 20.0), Some(false), &elev_at, &elev_fg_none).is_ok());
+
+        // Plain pointer hover across an elevated window is allowed; dragging onto it is blocked.
+        assert!(
+            require_not_elevated(
+                &[PlannedEvent::MouseMove { x: 600.0, y: 20.0 }],
+                (100.0, 20.0),
+                Some(false),
+                &elev_at,
+                &elev_fg_none
+            )
+            .is_ok()
+        );
+        let drag_into_admin = [
+            PlannedEvent::MouseMove { x: 100.0, y: 20.0 },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::MouseMove { x: 650.0, y: 20.0 },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        assert!(
+            require_not_elevated(&drag_into_admin, (50.0, 20.0), Some(false), &elev_at, &elev_fg_none)
+                .unwrap_err()
+                .starts_with("uipi:")
+        );
+
+        // Typing into an elevated foreground window is blocked.
+        let typing = [PlannedEvent::Unicode { text: "dir".into() }];
+        let kerr = require_not_elevated(&typing, (100.0, 20.0), Some(false), &elev_at, &elev_fg_ps).unwrap_err();
+        assert!(kerr.starts_with("uipi:") && kerr.contains("powershell.exe"));
+
+        // Releasing held keys/buttons is NEVER blocked even if foreground is elevated.
+        assert!(
+            require_not_elevated(
+                &[
+                    PlannedEvent::KeyUp { key: "control".into() },
+                    PlannedEvent::MouseUp { button: Button::Left },
+                ],
+                (600.0, 20.0),
+                Some(false),
+                &elev_at,
+                &elev_fg_ps
+            )
+            .is_ok()
+        );
+
+        // Elevated Freefall client can interact with elevated targets cleanly.
+        assert!(require_not_elevated(&click_at(600.0), (100.0, 20.0), Some(true), &elev_at, &elev_fg_ps).is_ok());
+        assert!(require_not_elevated(&typing, (600.0, 20.0), Some(true), &elev_at, &elev_fg_ps).is_ok());
     }
 
     #[test]

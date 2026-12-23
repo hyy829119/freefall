@@ -837,6 +837,302 @@ impl ClickToTalkVad {
     }
 }
 
+/// Bounded in-RAM mixer for optional Windows system-audio sharing (`--system-audio`
+/// / Live "Share system audio"). Receives 24 kHz mono resampled WASAPI loopback
+/// samples and mixes them smoothly under the user's microphone stream with soft
+/// headroom limiting so speech remains intelligible and never hard-clips.
+#[derive(Debug, Clone)]
+pub struct SystemAudioMixer {
+    buf: VecDeque<f32>,
+    max_samples: usize,
+}
+
+impl Default for SystemAudioMixer {
+    fn default() -> Self {
+        Self::new(SAMPLE_RATE as usize)
+    }
+}
+
+impl SystemAudioMixer {
+    /// Default mix gain keeping microphone speech prominent over desktop media.
+    pub const DEFAULT_GAIN: f32 = 0.55;
+
+    pub fn new(max_samples: usize) -> Self {
+        let cap = max_samples.max(960);
+        Self {
+            buf: VecDeque::with_capacity(cap.min(SAMPLE_RATE as usize)),
+            max_samples: cap,
+        }
+    }
+
+    pub fn push_system_f32(&mut self, samples: &[f32]) {
+        for &s in samples {
+            if self.buf.len() >= self.max_samples {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.buf.clear();
+    }
+
+    pub fn buffered_samples(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Mix available system playback audio into `mic_pcm16` (24 kHz mono PCM16LE).
+    /// When no system audio is buffered, returns `mic_pcm16` unchanged.
+    pub fn mix_into_pcm16(&mut self, mic_pcm16: &[u8], gain: f32) -> Vec<u8> {
+        let n = mic_pcm16.len() / 2;
+        if n == 0 || self.buf.is_empty() {
+            return mic_pcm16.to_vec();
+        }
+        let g = if gain.is_finite() {
+            gain.clamp(0.0, 0.85)
+        } else {
+            Self::DEFAULT_GAIN
+        };
+        // Keep system audio tightly aligned to real-time mic capture (drop stale backlog > 3 chunks).
+        let max_lag = n.saturating_mul(3);
+        if self.buf.len() > max_lag {
+            let drop_n = self.buf.len() - max_lag;
+            self.buf.drain(..drop_n);
+        }
+        let mut out = Vec::with_capacity(n * 2);
+        for pair in mic_pcm16.chunks_exact(2) {
+            let mic = f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.0;
+            let sys = self.buf.pop_front().unwrap_or(0.0);
+            // Smooth soft-clipper preserves mic clarity under loud desktop audio.
+            let combined = (mic + sys * g).tanh();
+            let q = (combined * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&q.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Debounced tracker for Windows audio endpoint hot-plug / default-device switches
+/// (e.g., plugging/unplugging Bluetooth headphones or USB mics).
+#[derive(Debug, Clone, Default)]
+pub struct AudioHotplugTracker {
+    last_capture_id: Option<String>,
+    last_render_id: Option<String>,
+    pending_since_ms: Option<u64>,
+    rebinds: u64,
+}
+
+impl AudioHotplugTracker {
+    pub const DEFAULT_DEBOUNCE_MS: u64 = 350;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record the latest default capture/render endpoint IDs. Returns true if an endpoint changed.
+    pub fn observe(&mut self, capture_id: Option<String>, render_id: Option<String>, now_ms: u64) -> bool {
+        if self.last_capture_id.is_none() && self.last_render_id.is_none() {
+            self.last_capture_id = capture_id;
+            self.last_render_id = render_id;
+            return false;
+        }
+        let changed = self.last_capture_id != capture_id || self.last_render_id != render_id;
+        if changed {
+            self.last_capture_id = capture_id;
+            self.last_render_id = render_id;
+            self.pending_since_ms = Some(now_ms);
+        }
+        changed
+    }
+
+    /// True once a detected device change has settled for `debounce_ms`.
+    pub fn poll_rebind_ready(&mut self, now_ms: u64, debounce_ms: u64) -> bool {
+        let Some(since) = self.pending_since_ms else {
+            return false;
+        };
+        if now_ms.saturating_sub(since) >= debounce_ms {
+            self.pending_since_ms = None;
+            self.rebinds = self.rebinds.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn rebind_count(&self) -> u64 {
+        self.rebinds
+    }
+}
+
+/// Outcome of checking a local-ASR transcript against offline wake/stop phrases.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeMatch {
+    /// Wake phrase matched; `remainder` carries any command spoken in the same breath.
+    Wake { remainder: Option<String> },
+    /// Hands-free stop phrase matched (supplements hardware `Esc` twice, never replaces it).
+    Stop,
+    /// Ambient speech unrelated to wake/stop — ignore silently in standby.
+    None,
+}
+
+/// Offline wake/stop phrase matcher designed for zero-cloud standby voice gating.
+/// Matches normalized Chinese and English phrases plus bounded edit-distance
+/// tolerance for common ASR phonetic variants ("free fall", "freefour", etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeWordMatcher {
+    pub wake_phrases: Vec<String>,
+    pub stop_phrases: Vec<String>,
+}
+
+impl Default for WakeWordMatcher {
+    fn default() -> Self {
+        Self {
+            wake_phrases: vec![
+                "你好freefall".into(),
+                "你好小飞".into(),
+                "小飞同学".into(),
+                "hey freefall".into(),
+                "ok freefall".into(),
+                "hi freefall".into(),
+            ],
+            stop_phrases: vec![
+                "停止freefall".into(),
+                "停下freefall".into(),
+                "stop freefall".into(),
+                "停止小飞".into(),
+                "全部停止".into(),
+            ],
+        }
+    }
+}
+
+fn normalize_wake_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    // Common ASR phonetic splits / homophones for "freefall".
+    out.replace("freefour", "freefall")
+        .replace("freefor", "freefall")
+        .replace("freephone", "freefall")
+        .replace("飞佛", "freefall")
+}
+
+fn bounded_ascii_edit_le1(a: &str, b: &str) -> bool {
+    if !a.is_ascii() || !b.is_ascii() {
+        return a == b;
+    }
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len().abs_diff(bb.len()) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0usize, 0usize, 0usize);
+    while i < ab.len() && j < bb.len() {
+        if ab[i] == bb[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            if ab.len() > bb.len() {
+                i += 1;
+            } else if bb.len() > ab.len() {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    edits + (ab.len() - i) + (bb.len() - j) <= 1
+}
+
+/// Strip the leading normalized `needle` prefix from `raw`, returning the clean
+/// remaining command text (preserving original casing and punctuation).
+fn strip_normalized_prefix(raw: &str, norm_needle: &str) -> Option<String> {
+    let target_chars = norm_needle.chars().count();
+    if target_chars == 0 {
+        return None;
+    }
+    let mut seen_norm = String::new();
+    for (idx, c) in raw.char_indices() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                seen_norm.push(lc);
+            }
+        }
+        let canon = seen_norm
+            .replace("freefour", "freefall")
+            .replace("freefor", "freefall")
+            .replace("freephone", "freefall")
+            .replace("飞佛", "freefall");
+        let cut_byte = idx + c.len_utf8();
+        if canon == norm_needle || (canon.len() >= 7 && bounded_ascii_edit_le1(&canon, norm_needle)) {
+            let rest = raw[cut_byte..]
+                .trim_start_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ',' | '，' | '。' | '.' | ':' | '：' | '!' | '！' | '、')
+                })
+                .trim();
+            return Some(rest.to_string());
+        }
+        if canon.chars().count() > target_chars + 2 {
+            break;
+        }
+    }
+    None
+}
+
+impl WakeWordMatcher {
+    /// Build a matcher merging optional user custom wake phrase (comma-separated) with defaults.
+    pub fn with_custom_phrase(custom: &str) -> Self {
+        let mut m = Self::default();
+        for part in custom.split([',', '，', ';', '；']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                m.wake_phrases.insert(0, trimmed.to_string());
+            }
+        }
+        m
+    }
+
+    pub fn classify(&self, transcript: &str) -> WakeMatch {
+        let norm = normalize_wake_text(transcript);
+        if norm.is_empty() {
+            return WakeMatch::None;
+        }
+        // Check stop phrases first so "stop freefall" never accidentally wakes.
+        for stop in &self.stop_phrases {
+            let n = normalize_wake_text(stop);
+            if !n.is_empty() && (norm.contains(&n) || (n.len() >= 8 && bounded_ascii_edit_le1(&norm, &n))) {
+                return WakeMatch::Stop;
+            }
+        }
+        for wake in &self.wake_phrases {
+            let n = normalize_wake_text(wake);
+            if n.is_empty() {
+                continue;
+            }
+            if let Some(rest) = strip_normalized_prefix(transcript, &n) {
+                return WakeMatch::Wake {
+                    remainder: (!rest.is_empty()).then_some(rest),
+                };
+            }
+            if norm == n || (n.len() >= 8 && bounded_ascii_edit_le1(&norm, &n)) {
+                return WakeMatch::Wake { remainder: None };
+            }
+        }
+        WakeMatch::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1340,6 +1636,70 @@ mod tests {
         assert!(
             (750..=765).contains(&chunks_fed),
             "unexpected chunk count: {chunks_fed}"
+        );
+    }
+
+    #[test]
+    fn system_audio_mixer_blends_cleanly_and_bounds_backlog() {
+        let mut mixer = SystemAudioMixer::default();
+        let mic_samples: Vec<f32> = (0..960).map(|i| 0.35 * (i as f32 * 0.1).sin()).collect();
+        let mic_pcm = f32_to_pcm16(&mic_samples);
+        // Empty mixer returns exact mic bytes.
+        assert_eq!(mixer.mix_into_pcm16(&mic_pcm, SystemAudioMixer::DEFAULT_GAIN), mic_pcm);
+
+        // Push 6 chunks of loud system audio -> mixer trims stale lag and soft-clips without overflow.
+        let sys_loud = vec![0.95f32; 960 * 6];
+        mixer.push_system_f32(&sys_loud);
+        let mixed = mixer.mix_into_pcm16(&mic_pcm, SystemAudioMixer::DEFAULT_GAIN);
+        assert_eq!(mixed.len(), mic_pcm.len());
+        let mixed_f32 = pcm16_to_f32(&mixed);
+        assert!(mixed_f32.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        // Mixed energy differs from raw mic and stays bounded.
+        assert_ne!(mixed, mic_pcm);
+        assert!(mixer.buffered_samples() <= 960 * 2);
+    }
+
+    #[test]
+    fn audio_hotplug_tracker_debounces_burst_device_switches() {
+        let mut tr = AudioHotplugTracker::new();
+        assert!(!tr.observe(Some("mic-1".into()), Some("spk-1".into()), 100));
+        assert!(!tr.poll_rebind_ready(500, AudioHotplugTracker::DEFAULT_DEBOUNCE_MS));
+        // Rapid Bluetooth HFP switch fires two changes within 120 ms -> collapsed to one rebind.
+        assert!(tr.observe(Some("bt-mic".into()), Some("spk-1".into()), 1_000));
+        assert!(!tr.poll_rebind_ready(1_100, AudioHotplugTracker::DEFAULT_DEBOUNCE_MS));
+        assert!(tr.observe(Some("bt-mic".into()), Some("bt-spk".into()), 1_120));
+        assert!(!tr.poll_rebind_ready(1_400, AudioHotplugTracker::DEFAULT_DEBOUNCE_MS));
+        assert!(tr.poll_rebind_ready(1_470, AudioHotplugTracker::DEFAULT_DEBOUNCE_MS));
+        assert_eq!(tr.rebind_count(), 1);
+        assert!(!tr.poll_rebind_ready(2_000, AudioHotplugTracker::DEFAULT_DEBOUNCE_MS));
+    }
+
+    #[test]
+    fn wake_word_matcher_handles_cn_en_homophones_and_stop_priority() {
+        let m = WakeWordMatcher::default();
+        assert_eq!(
+            m.classify("你好 Freefall，帮我打开记事本"),
+            WakeMatch::Wake {
+                remainder: Some("帮我打开记事本".into())
+            }
+        );
+        assert_eq!(
+            m.classify("Hey freefour! Open Chrome"),
+            WakeMatch::Wake {
+                remainder: Some("Open Chrome".into())
+            }
+        );
+        assert_eq!(m.classify("你好小飞"), WakeMatch::Wake { remainder: None });
+        assert_eq!(m.classify("停止 Freefall"), WakeMatch::Stop);
+        assert_eq!(m.classify("stop freefall please"), WakeMatch::Stop);
+        assert_eq!(m.classify("今天天气不错"), WakeMatch::None);
+
+        let custom = WakeWordMatcher::with_custom_phrase("嗨助手");
+        assert_eq!(
+            custom.classify("嗨助手，保存文件"),
+            WakeMatch::Wake {
+                remainder: Some("保存文件".into())
+            }
         );
     }
 }

@@ -35,6 +35,9 @@ pub struct Facts<'a> {
     pub mic_test: &'a MicTestState,
     pub vocab_entries: &'a [(String, String)],
     pub vocab_error: Option<&'a str>,
+    pub doctor_summary: Option<&'a str>,
+    pub diagnostics_note: Option<&'a str>,
+    pub local_actions_count: usize,
     pub key_saved: &'a dyn Fn(&str) -> bool,
 }
 
@@ -573,6 +576,11 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     Trailing::Switch(settings.drawings_visible, Some(Setting::DrawingsVisible)),
                 );
                 f.row(
+                    "Action visual feedback",
+                    Some("Shows a subtle click ripple and drag trail on screen (always excluded from screenshots)."),
+                    Trailing::Switch(settings.action_feedback, Some(Setting::ActionFeedback)),
+                );
+                f.row(
                     "Pointer speed",
                     None,
                     Trailing::Controls(vec![Ctl::Segment {
@@ -589,7 +597,26 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     }]),
                 );
             });
+            let display_label = settings.capture_display.label();
+            let actions_note = if facts.local_actions_count == 0 {
+                "Allowlisted local commands invoked via @ff <id> or exact voice triggers (0 configured).".to_string()
+            } else {
+                format!(
+                    "{} allowlisted local action(s) ready (@ff <id> or registered voice trigger).",
+                    facts.local_actions_count
+                )
+            };
             section!("Local tools", {
+                f.row(
+                    "Capture display",
+                    Some("Which monitor full-screen mode captures. Private mode always follows the bound app."),
+                    Trailing::Controls(vec![Ctl::Popup {
+                        text: &display_label,
+                        w: 150.0,
+                        mono: false,
+                        hit: Hit::PickCaptureDisplay,
+                    }]),
+                );
                 f.row(
                     "File search tool",
                     Some("Used for fast local file search commands without calling the model."),
@@ -605,12 +632,33 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     Some("Uses Windows built-in offline OCR when an app has few accessibility labels."),
                     Trailing::Switch(settings.ocr_assist, Some(Setting::OcrAssist)),
                 );
+                f.row(
+                    "Local shortcut actions (@ff)",
+                    Some(&actions_note),
+                    Trailing::Controls(vec![
+                        Ctl::Button {
+                            text: "Add starters",
+                            hit: Hit::AddStarterActions,
+                            enabled: true,
+                        },
+                        Ctl::Button {
+                            text: "Open file",
+                            hit: Hit::OpenLocalActions,
+                            enabled: true,
+                        },
+                    ]),
+                );
             });
             section!("Startup", {
                 f.row(
                     "Open Freefall at sign-in",
                     None,
                     Trailing::Switch(facts.open_at_sign_in, Some(Setting::OpenAtSignIn)),
+                );
+                f.row(
+                    "Auto-heal local brain",
+                    Some("Automatically restarts the local brain with bounded backoff after crashes or Windows sleep resume."),
+                    Trailing::Switch(settings.auto_reconnect_brain, Some(Setting::AutoReconnectBrain)),
                 );
                 f.row(
                     "Check for updates once a day",
@@ -802,6 +850,11 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     "Filter speaker echo (AEC)",
                     Some("Cancels PC audio during voice capture and lets you interrupt spoken replies by speaking."),
                     Trailing::Switch(settings.echo_cancel, Some(Setting::EchoCancel)),
+                );
+                f.row(
+                    "Share system audio in Live",
+                    Some("Opt-in: mixes desktop playback audio into Live sessions so the model can hear meetings or videos."),
+                    Trailing::Switch(settings.share_system_audio, Some(Setting::ShareSystemAudio)),
                 );
                 let mic_busy_elsewhere = !facts.mic_test.is_recording() && (model.listening || model.live);
                 let mic_test_note = match facts.mic_test {
@@ -1027,6 +1080,11 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     "Allow local Live voice",
                     Some(local_live_toggle_note),
                     Trailing::Switch(settings.local_live_voice, Some(Setting::LocalLiveVoice)),
+                );
+                f.row(
+                    "Offline wake phrase gate",
+                    Some("In local Live standby, ignore ambient speech until you say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} (say \u{201C}Stop Freefall\u{201D} to stop). Zero cloud audio."),
+                    Trailing::Switch(settings.wake_word_enabled, Some(Setting::WakeWordEnabled)),
                 );
                 for (idx, sm) in LOCAL_SPEECH_MODELS.iter().enumerate() {
                     let st = facts.speech.state(sm.id);
@@ -1800,6 +1858,24 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                 Align::Center,
             );
             f.y += 24.0;
+            section!("Diagnostics", {
+                let doc_note = facts
+                    .doctor_summary
+                    .unwrap_or("Checks capture, displays, privilege/UIPI, audio, GPU/Qwen-ASR, and brain locally without taking a screenshot.");
+                f.row(
+                    "System health check",
+                    Some(doc_note),
+                    Trailing::Button("Run doctor", Hit::RunDoctor),
+                );
+                let exp_note = facts
+                    .diagnostics_note
+                    .unwrap_or("Exports a redacted JSON report (strips API keys, typed text, and user paths).");
+                f.row(
+                    "Diagnostic bundle",
+                    Some(exp_note),
+                    Trailing::Button("Export report", Hit::ExportDiagnostics),
+                );
+            });
             section!("Updates", {
                 f.row(
                     "Check for Updates",
@@ -1861,6 +1937,9 @@ mod tests {
             mic_test: &MT,
             vocab_entries: &VC,
             vocab_error: None,
+            doctor_summary: None,
+            diagnostics_note: None,
+            local_actions_count: 0,
             key_saved: &|a| a == "OPENAI_API_KEY",
         }
     }
@@ -1953,7 +2032,7 @@ mod tests {
         };
         let v = View {
             tab: 1,
-            scroll: 490.0,
+            scroll: 560.0,
             ..View::default()
         };
         let settings = Settings {
@@ -1996,7 +2075,7 @@ mod tests {
 
         // Replacing a saved voice key shows Cancel + Save + secret field, and preserves scroll drafts & error.
         let mut v_rep = v.clone();
-        v_rep.scroll = 550.0;
+        v_rep.scroll = 620.0;
         v_rep.voice_key_draft.begin_replacement();
         v_rep.voice_key_draft.value = "sk-new".into();
         v_rep.voice_stt_url_draft = Some("http://bad-remote.example/v1".into());
@@ -2028,7 +2107,7 @@ mod tests {
         // Even with saved defaults, an uncommitted/invalid URL draft surfaces the Reset button.
         let v_err = View {
             tab: 1,
-            scroll: 320.0,
+            scroll: 400.0,
             voice_stt_url_draft: Some("http://bad".into()),
             voice_stt_url_error: Some(brain::STT_URL_TLS_RULE.into()),
             ..View::default()
@@ -2042,7 +2121,7 @@ mod tests {
         let m = Model::new("Ctrl+Space", true, Vec::new());
         let v = View {
             tab: 1,
-            scroll: 700.0,
+            scroll: 880.0,
             ..View::default()
         };
         let mut speech = SpeechInstall::new();
@@ -2506,7 +2585,7 @@ mod tests {
             ..facts()
         };
         let mut found_auto_setup = false;
-        for scroll in [500.0_f32, 750.0, 1050.0, 1300.0] {
+        for scroll in [500.0_f32, 750.0, 1050.0, 1300.0, 1550.0] {
             let scene_314 = layout(
                 &st,
                 &m,
@@ -2750,5 +2829,71 @@ mod tests {
         assert!(s_saved.hits.iter().any(|(_, h)| *h == Hit::ReplaceLiveKey));
         assert!(s_saved.hits.iter().any(|(_, h)| *h == Hit::RemoveLiveKey));
         assert!(s_saved.inputs.iter().all(|i| i.id != FieldId::LiveKey));
+    }
+
+    #[test]
+    fn tier1_and_tier2_settings_controls_render_and_hit_test() {
+        let m = Model::new("Ctrl+Space", true, Vec::new());
+        let st = Settings::default();
+        let f = facts();
+
+        // Tab 0 (General): ActionFeedback, PickCaptureDisplay, AddStarterActions, OpenLocalActions, AutoReconnectBrain.
+        let mut general_hits = Vec::new();
+        for scroll in [0.0_f32, 300.0, 600.0, 900.0, 1200.0] {
+            let s = layout(
+                &st,
+                &m,
+                &f,
+                &View {
+                    tab: 0,
+                    scroll,
+                    ..View::default()
+                },
+                &Palette::light(),
+                &Estimate,
+            );
+            general_hits.extend(s.hits.into_iter().map(|(_, h)| h));
+        }
+        assert!(general_hits.contains(&Hit::Toggle(Setting::ActionFeedback)));
+        assert!(general_hits.contains(&Hit::PickCaptureDisplay));
+        assert!(general_hits.contains(&Hit::AddStarterActions));
+        assert!(general_hits.contains(&Hit::OpenLocalActions));
+        assert!(general_hits.contains(&Hit::Toggle(Setting::AutoReconnectBrain)));
+
+        // Tab 1 (Voice): ShareSystemAudio, WakeWordEnabled.
+        let mut voice_hits = Vec::new();
+        for scroll in [0.0_f32, 300.0, 600.0, 900.0] {
+            let s = layout(
+                &st,
+                &m,
+                &f,
+                &View {
+                    tab: 1,
+                    scroll,
+                    ..View::default()
+                },
+                &Palette::light(),
+                &Estimate,
+            );
+            voice_hits.extend(s.hits.into_iter().map(|(_, h)| h));
+        }
+        assert!(voice_hits.contains(&Hit::Toggle(Setting::ShareSystemAudio)));
+        assert!(voice_hits.contains(&Hit::Toggle(Setting::WakeWordEnabled)));
+
+        // Tab 6 (About): RunDoctor, ExportDiagnostics.
+        let s_about = layout(
+            &st,
+            &m,
+            &f,
+            &View {
+                tab: 6,
+                scroll: 0.0,
+                ..View::default()
+            },
+            &Palette::light(),
+            &Estimate,
+        );
+        assert!(s_about.hits.iter().any(|(_, h)| *h == Hit::RunDoctor));
+        assert!(s_about.hits.iter().any(|(_, h)| *h == Hit::ExportDiagnostics));
     }
 }

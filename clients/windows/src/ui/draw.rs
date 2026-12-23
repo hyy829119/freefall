@@ -226,6 +226,11 @@ pub enum Hit {
     ThemeMode(ThemeMode),
     /// Settings > General: local file search engine popup.
     PickFileSearch,
+    /// Settings > General: full-screen target display selector.
+    PickCaptureDisplay,
+    /// Settings > General: open or seed allowlisted local actions (`@ff`).
+    OpenLocalActions,
+    AddStarterActions,
     Speed(u8),
     CursorSpeed(u8),
     PointerTolerance(u8),
@@ -273,8 +278,10 @@ pub enum Hit {
     PickNoteApp,
     AddAppNote,
     RemoveAppNote(usize),
-    /// Settings > About / Updates
+    /// Settings > About / Updates / Diagnostics
     CheckUpdates,
+    RunDoctor,
+    ExportDiagnostics,
     /// The first-run permissions page: open Windows Settings for row n.
     OpenPermission(usize),
     /// A text field's frame (its native edit control sits on top).
@@ -343,13 +350,17 @@ pub enum Setting {
     ConfirmRisky,
     DrawingOn,
     DrawingsVisible,
+    ActionFeedback,
     LetModelSeeFreefall,
     Memory,
     PrivateMode,
     VoiceLocal,
     LocalLiveVoice,
+    WakeWordEnabled,
+    ShareSystemAudio,
     VoiceOn,
     UpdateDaily,
+    AutoReconnectBrain,
     CustomAllowHttp,
     VoiceSttAllowHttp,
     LiveAllowHttp,

@@ -81,7 +81,7 @@ pub fn parse_windows_args_with_display(
             if let Some(val) = it.next() {
                 if matches!(
                     val.as_str(),
-                    "--capture" | "--version" | "--list-displays" | "--list-apps" | "--check-capture"
+                    "--capture" | "--version" | "--list-displays" | "--list-apps" | "--check-capture" | "--doctor"
                 ) {
                     return Err(format!("{arg} needs a value"));
                 }
@@ -214,6 +214,15 @@ pub fn main() -> i32 {
         }
         return runner::exit_code(check_capture());
     }
+    if args.iter().any(|arg| arg == "--doctor") {
+        let json = args.iter().any(|arg| arg == "--json");
+        let valid_len = if json { 2 } else { 1 };
+        if args.len() != valid_len {
+            eprintln!("use --doctor [--json] on its own");
+            return 2;
+        }
+        return runner::exit_code(run_doctor(json));
+    }
     let env_capture = std::env::var("FREEFALL_CAPTURE").ok();
     let (a, mode, display) = match parse_windows_args_with_display(&args, env_capture.as_deref()) {
         Ok(parsed) => parsed,
@@ -223,6 +232,7 @@ pub fn main() -> i32 {
                 eprintln!("       --list-displays or --display N (full screen only)");
                 eprintln!("       freefall-windows --list-apps        list local names for --private");
                 eprintln!("       freefall-windows --check-capture    check support locally without taking a frame");
+                eprintln!("       freefall-windows --doctor [--json]  run local diagnostics without taking a frame");
                 eprintln!("       freefall-windows --version          print the installed client version");
             }
             return 2;
@@ -287,6 +297,69 @@ fn check_capture() -> Result<(), String> {
 #[cfg(not(windows))]
 fn check_capture() -> Result<(), String> {
     Err("--check-capture requires Windows".into())
+}
+
+#[cfg(windows)]
+fn run_doctor(as_json: bool) -> Result<(), String> {
+    let init_res = win::init();
+    let capture_check = match init_res {
+        Ok(()) => win::capture::check_support()
+            .map(|()| "Windows.Graphics.Capture supported (no frame captured).".to_string()),
+        Err(e) => Err(e),
+    };
+    let displays = win::capture::display_labels();
+    let elevated = win::probe::elevated(std::process::id());
+    let microphones = win::gui::audio::list_microphones();
+    let loopback_available = win::gui::audio::wasapi_loopback_available();
+    let data_dir = win::gui::system::data_dir();
+    let settings = ui::store::Store::new(&data_dir).settings();
+    let local_actions_count =
+        ui::local_actions::LocalActionStore::load(&ui::local_actions::LocalActionStore::file_path(&data_dir))
+            .actions
+            .len();
+    let exe = std::env::current_exe().unwrap_or_default();
+    let brain_python_found = win::gui::system::brain_command(&exe).is_some();
+    let qwen_venv = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|h| {
+            h.join(".freefall")
+                .join("qwen-asr-venv")
+                .join("Scripts")
+                .join("python.exe")
+                .is_file()
+        })
+        .unwrap_or(false);
+    let report = ui::doctor::evaluate(&ui::doctor::DoctorFacts {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        capture_check,
+        displays,
+        elevated,
+        microphones,
+        selected_mic: settings.microphone.clone(),
+        loopback_available,
+        shortcut_note: None,
+        brain_url: settings.brain.clone(),
+        brain_running: false,
+        brain_python_found,
+        qwen_asr_venv_ready: qwen_venv,
+        nvidia_gpu_hint: None,
+        local_actions_count,
+    });
+    if as_json {
+        println!("{}", report.to_json_pretty()?);
+    } else {
+        print!("{}", report.format_text());
+    }
+    if report.has_failures() {
+        Err(report.summary_line())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn run_doctor(_as_json: bool) -> Result<(), String> {
+    Err("--doctor requires Windows".into())
 }
 
 /// A real run, with the bundled brain started first when none listens

@@ -462,6 +462,69 @@ const TEMPLATES: &[(&str, &str)] = &[
     ("Planned {n} step.", "已规划 {0} 步。"),
     ("Or try \u{201C}{0}\u{201D} on your screen", "或在你的屏幕上试试“{0}”"),
     ("Results for {q}: {q}", "“{0}”的搜索结果：{1}"),
+    // Tier 1 + Tier 2 diagnostics, displays, local actions, brain self-heal
+    ("Display {n}", "显示器 {0}"),
+    ("All {n} checks passed.", "全部 {0} 项检测均通过。"),
+    ("{n} passed, {n} warning(s).", "{0} 项通过，{1} 项警告。"),
+    (
+        "{n} passed, {n} warning(s), {n} failed.",
+        "{0} 项通过，{1} 项警告，{2} 项失败。",
+    ),
+    ("Doctor: {0}", "系统体检：{0}"),
+    (
+        "Selected input '{0}' is a loopback/Stereo Mix device (causes voice echo).",
+        "当前选择的输入“{0}”是内录/立体声混音设备（会引发语音回声）。",
+    ),
+    (
+        "Saved microphone '{0}' is disconnected; will fall back to system default.",
+        "已保存的麦克风“{0}”已断开，将自动回退到系统默认设备。",
+    ),
+    (
+        "System default ({n} device(s) available)",
+        "系统默认（共 {0} 个可用设备）",
+    ),
+    (
+        "Configured for remote brain endpoint ({0}).",
+        "已配置为远程大脑端点（{0}）。",
+    ),
+    ("Local brain running at {0}.", "本地大脑正运行于 {0}。"),
+    ("Invalid local action: {0}", "无效的本地快捷动作：{0}"),
+    ("Failed to start '{0}': {1}", "无法启动“{0}”：{1}"),
+    (
+        "Local action '{0}' timed out after {n} ms",
+        "本地快捷动作“{0}”在 {1} ms 后超时",
+    ),
+    ("Ran local action '{0}'", "已执行本地快捷动作“{0}”"),
+    (
+        "Local action '{0}' exited with status {1}",
+        "本地快捷动作“{0}”退出，状态码 {1}",
+    ),
+    (
+        "Saved {n} allowlisted local actions to local_actions.json.",
+        "已将 {0} 项白名单本地动作保存到 local_actions.json。",
+    ),
+    (
+        "{n} allowlisted local action(s) ready (@ff <id> or registered voice trigger).",
+        "已有 {0} 项白名单本地动作就绪（可用 @ff <id> 或注册语音口令触发）。",
+    ),
+    ("Available @ff local actions: {0}", "可用的 @ff 本地快捷动作：{0}"),
+    (
+        "Unknown @ff action '{0}'. Available: {1}",
+        "未知的 @ff 动作“{0}”。可用列表：{1}",
+    ),
+    (
+        "Run allowlisted local action \u{201C}{0}\u{201D}?",
+        "确认执行白名单本地动作“{0}”？",
+    ),
+    ("Command: {0}", "命令：{0}"),
+    ("Cancelled local action '{0}'.", "已取消本地动作“{0}”。"),
+    ("Running local action '{0}'\u{2026}", "正在执行本地动作“{0}”\u{2026}"),
+    ("Saved redacted bundle: {0}", "已导出脱敏诊断包：{0}"),
+    ("Export failed: {0}", "导出失败：{0}"),
+    (
+        "Local brain stopped unexpectedly; auto-restarting in {n} s\u{2026}",
+        "本地大脑意外退出，将在 {0} 秒后自动重启\u{2026}",
+    ),
 ];
 
 /// Joins inside a slot only ("OpenAI and Google"), so that a sentence
@@ -1897,6 +1960,131 @@ const ZH: &[(&str, &str)] = &[
     (
         "Your speech is turned into text on this PC, never sent to a cloud service. Local Live voice is enabled.",
         "你的语音在本机转为文字，不会发送到云端。已允许本机实时语音。",
+    ),
+    ("Action visual feedback", "操作视觉微动画反馈"),
+    (
+        "Shows a subtle click ripple and drag trail on screen (always excluded from screenshots).",
+        "执行点击和拖拽时在屏幕显示轻量涟漪与轨迹反馈（始终不进入截屏）。",
+    ),
+    ("Capture display", "采图显示器"),
+    (
+        "Which monitor full-screen mode captures. Private mode always follows the bound app.",
+        "全屏模式下默认采集的显示器；隐私模式始终跟随已绑定的目标应用窗口。",
+    ),
+    ("Follow cursor", "跟随鼠标所在屏"),
+    ("Primary display", "主显示器"),
+    ("Local shortcut actions (@ff)", "本地白名单快捷动作（@ff）"),
+    (
+        "Allowlisted local commands invoked via @ff <id> or exact voice triggers (0 configured).",
+        "可通过 @ff <id> 或精确语音口令秒级触发的本地白名单动作（当前 0 项）。",
+    ),
+    ("Add starters", "添加示例"),
+    ("Open file", "打开配置"),
+    ("Auto-heal local brain", "本地大脑断线自愈"),
+    (
+        "Automatically restarts the local brain with bounded backoff after crashes or Windows sleep resume.",
+        "本地大脑异常退出或系统休眠唤醒后，自动按退避策略重启并恢复连接。",
+    ),
+    ("Share system audio in Live", "实时模式共享电脑声音"),
+    (
+        "Opt-in: mixes desktop playback audio into Live sessions so the model can hear meetings or videos.",
+        "可选隐私开关：将系统播放音频混入实时语音流，便于模型同步听懂会议或视频内容（默认关闭）。",
+    ),
+    ("Offline wake phrase gate", "离线唤醒词门控"),
+    (
+        "In local Live standby, ignore ambient speech until you say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} (say \u{201C}Stop Freefall\u{201D} to stop). Zero cloud audio.",
+        "本机实时待机时过滤环境闲聊，说到“你好 Freefall”或“Hey Freefall”再唤醒执行（说“停止 Freefall”立即停止），待机零云端流量。",
+    ),
+    ("Diagnostics", "系统诊断"),
+    ("System health check", "一键健康体检"),
+    (
+        "Checks capture, displays, privilege/UIPI, audio, GPU/Qwen-ASR, and brain locally without taking a screenshot.",
+        "零截屏、零外发，一键检测采图、多屏、提权/UIPI、音频、GPU/Qwen-ASR 与本地大脑健康状态。",
+    ),
+    ("Run doctor", "立即体检"),
+    ("Diagnostic bundle", "脱敏诊断包"),
+    (
+        "Exports a redacted JSON report (strips API keys, typed text, and user paths).",
+        "导出脱敏 JSON 诊断报告（自动剔除 API Key、输入明文与本机用户名路径）。",
+    ),
+    ("Export report", "导出报告"),
+    (
+        "Check Windows Privacy > Screen capture permissions or run in an interactive desktop session.",
+        "请检查 Windows 隐私 > 屏幕录制权限，或确保在交互式桌面会话中运行。",
+    ),
+    ("No active displays detected.", "未检测到活动显示器。"),
+    (
+        "Ensure an active desktop monitor is attached.",
+        "请确保已连接可用的桌面显示器。",
+    ),
+    (
+        "Running as Administrator (can interact with elevated windows).",
+        "当前以管理员权限运行（可操作管理员提权窗口）。",
+    ),
+    (
+        "Running as standard user (recommended; elevated admin windows are safely blocked by UIPI guard).",
+        "当前以标准用户权限运行（推荐；遇到管理员提权窗口时将由 UIPI 防护即时拦截提示）。",
+    ),
+    (
+        "Could not inspect process elevation token.",
+        "无法检测当前进程的权限令牌状态。",
+    ),
+    ("No microphone input devices detected.", "未检测到任何麦克风输入设备。"),
+    (
+        "Connect a microphone and check Windows Privacy > Microphone settings.",
+        "请连接麦克风并检查 Windows 隐私 > 麦克风权限设置。",
+    ),
+    (
+        "Switch to a physical microphone in Settings > Voice.",
+        "请在“设置 > 语音”中切换为物理麦克风。",
+    ),
+    (
+        "Reconnect your microphone or pick another input in Settings > Voice.",
+        "请重新连接麦克风，或在“设置 > 语音”中选择其他输入设备。",
+    ),
+    ("WASAPI loopback AEC ready", "WASAPI 回环回声消除就绪"),
+    (
+        "Assign an unused shortcut in Settings > Shortcuts.",
+        "请在“设置 > 快捷键”中重新绑定未被占用的组合键。",
+    ),
+    (
+        "Registered cleanly (Esc twice kill switch always active).",
+        "全局快捷键注册正常（双击 Esc 急停开关始终生效）。",
+    ),
+    (
+        "Local Python runtime found, but brain process is not currently running.",
+        "已检测到本地 Python 环境，但大脑进程当前未运行。",
+    ),
+    (
+        "Start a task or click Restart Brain in Settings.",
+        "发起任意任务即可自动拉起，或在设置中重启大脑。",
+    ),
+    (
+        "Bundled or .venv Python brain runtime not found.",
+        "未找到内置或 .venv 下的本地大脑 Python 运行环境。",
+    ),
+    (
+        "Reinstall Freefall or create the repository .venv.",
+        "请重新安装 Freefall，或在项目目录下创建 .venv 环境。",
+    ),
+    (
+        "Optional Qwen3-ASR isolated runtime not configured yet.",
+        "可选的本地 Qwen3-ASR 独立运行环境尚未配置。",
+    ),
+    (
+        "Use Settings > Voice > One-click setup if you want local Qwen3-ASR.",
+        "如需启用本地 Qwen3-ASR，请在“设置 > 语音”点击“一键配置”。",
+    ),
+    ("Allowlisted local actions (@ff)", "白名单本地快捷动作（@ff）"),
+    ("Open Downloads folder", "打开下载文件夹"),
+    (
+        "Starting Live (sharing system audio)\u{2026}",
+        "正在启动实时模式（已共享电脑声音）\u{2026}",
+    ),
+    ("Freefall \u{2014} Confirm Local Action", "Freefall — 确认执行本地动作"),
+    (
+        "Windows.Graphics.Capture supported (no frame captured).",
+        "Windows.Graphics.Capture 采图接口可用（未截取任何画面）。",
     ),
     ("Local Live", "本机实时语音"),
     ("Listening hands-free (on this PC)", "本机免提连续收音中"),

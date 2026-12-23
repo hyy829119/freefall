@@ -245,6 +245,54 @@ impl CursorSpeed {
     }
 }
 
+/// Which display full-screen capture targets in the Windows GUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDisplay {
+    /// Automatically capture whichever monitor holds the mouse pointer when a run starts.
+    #[default]
+    AutoFollowCursor,
+    /// Always capture Display 1 (primary monitor).
+    Primary,
+    /// Pin capture to a specific 1-based monitor number (`Display(2)` etc.).
+    Display(u32),
+}
+
+impl CaptureDisplay {
+    pub fn label(self) -> String {
+        match self {
+            CaptureDisplay::AutoFollowCursor => "Follow cursor".into(),
+            CaptureDisplay::Primary => "Primary display".into(),
+            CaptureDisplay::Display(n) => format!("Display {}", n.max(1)),
+        }
+    }
+
+    pub fn next(self, monitor_count: usize) -> Self {
+        let max_n = monitor_count.max(1) as u32;
+        match self {
+            CaptureDisplay::AutoFollowCursor => CaptureDisplay::Primary,
+            CaptureDisplay::Primary => {
+                if max_n >= 2 {
+                    CaptureDisplay::Display(2)
+                } else {
+                    CaptureDisplay::AutoFollowCursor
+                }
+            }
+            CaptureDisplay::Display(n) => {
+                if n < max_n {
+                    CaptureDisplay::Display(n + 1)
+                } else {
+                    CaptureDisplay::AutoFollowCursor
+                }
+            }
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PointerTolerance {
@@ -438,6 +486,13 @@ pub struct Settings {
     pub cursor_speed: CursorSpeed,
     /// Include Freefall's popover and companion in screenshots.
     pub let_model_see_freefall: bool,
+    /// Show non-intrusive click ripples / drag trails on the Direct2D overlay
+    /// (excluded from screen capture so screenshots stay untouched).
+    #[serde(default = "default_true")]
+    pub action_feedback: bool,
+    /// Which monitor full-screen capture targets (`AutoFollowCursor` / `Primary` / `Display(N)`).
+    #[serde(default)]
+    pub capture_display: CaptureDisplay,
     /// Whole screen vs Private mode (one app only).
     pub capture_mode: CaptureMode,
     /// App executable/title picked for Private mode.
@@ -466,6 +521,20 @@ pub struct Settings {
     pub microphone: Option<String>,
     /// Cancel speaker playback echo (WASAPI loopback + NLMS AEC) and enable voice barge-in.
     pub echo_cancel: bool,
+    /// Opt-in: mix desktop playback audio (WASAPI loopback) into Live voice sessions
+    /// so the model can hear meetings, videos, or app alerts (off by default).
+    #[serde(default)]
+    pub share_system_audio: bool,
+    /// Opt-in: zero-cloud offline wake phrase gating during continuous local voice standby
+    /// ("你好 Freefall" / "Hey Freefall" to wake, "停止 Freefall" / "Stop Freefall" to stop).
+    #[serde(default)]
+    pub wake_word_enabled: bool,
+    /// Optional custom comma-separated wake phrases added to the built-in defaults.
+    #[serde(default)]
+    pub wake_phrase: String,
+    /// Automatically recover local brain crashes and sleep/resume disconnects with bounded backoff.
+    #[serde(default = "default_true")]
+    pub auto_reconnect_brain: bool,
     /// Speak replies out loud (opt-in, off by default).
     pub voice_on: bool,
     /// Spoken reply voice engine: on-device Windows SAPI or OpenAI cloud.
@@ -535,6 +604,8 @@ impl Default for Settings {
             drawings_visible: true,
             cursor_speed: CursorSpeed::Normal,
             let_model_see_freefall: false,
+            action_feedback: true,
+            capture_display: CaptureDisplay::AutoFollowCursor,
             capture_mode: CaptureMode::Screen,
             private_app: String::new(),
             memory_enabled: true,
@@ -548,6 +619,10 @@ impl Default for Settings {
             voice_stt_allow_http: false,
             microphone: None,
             echo_cancel: true,
+            share_system_audio: false,
+            wake_word_enabled: false,
+            wake_phrase: String::new(),
+            auto_reconnect_brain: true,
             voice_on: false,
             voice_engine: VoiceEngine::System,
             voice_name: String::new(),

@@ -622,6 +622,10 @@ class SessionBrain(Brain):
                         f"{cmd.raw} did not run (stale_target): the UI changed and element #N numbers were "
                         "refreshed; check the new screenshot and updated element list before trying again."
                     )
+            elif isinstance(error, str) and error.startswith("uipi:"):
+                notice = " ".join(redact(error.removeprefix("uipi:")).split())
+                await s.emit("say", text=notice or "Target window runs as administrator and blocked input.")
+                self.killswitch.trigger(stop_reason(cmd, timing.extra))
             elif (hint := recoverable(error, mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.

@@ -270,6 +270,12 @@ struct App {
     demo: onboarding::Demo,
     demo_instant: bool,
     hotkey_note: Option<String>,
+    audio_hotplug: crate::ui::aec::AudioHotplugTracker,
+    watchdog: crate::ui::doctor::ReconnectWatchdog,
+    local_actions: crate::ui::local_actions::LocalActionStore,
+    doctor_report: Option<crate::ui::doctor::DoctorReport>,
+    doctor_summary: Option<String>,
+    diagnostics_note: Option<String>,
     frames: u32,
 }
 
@@ -454,6 +460,9 @@ unsafe fn setup() -> Result<(), String> {
         let mic_vad_snapshot = Arc::new(std::sync::Mutex::new(None));
         let vocab_entries = vocab::load_entries(&vocab::brain_data_dir());
 
+        let local_actions = crate::ui::local_actions::LocalActionStore::load(
+            &crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir()),
+        );
         let app = App {
             pages: Vec::new(),
             popover,
@@ -559,6 +568,12 @@ unsafe fn setup() -> Result<(), String> {
             demo: onboarding::Demo::Idle,
             demo_instant: false,
             hotkey_note: None,
+            audio_hotplug: crate::ui::aec::AudioHotplugTracker::new(),
+            watchdog: crate::ui::doctor::ReconnectWatchdog::default(),
+            local_actions,
+            doctor_report: None,
+            doctor_summary: None,
+            diagnostics_note: None,
             frames: 0,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
@@ -1126,6 +1141,9 @@ impl App {
             return;
         }
         self.clear_ask_edit();
+        if self.try_run_local_action(&text) {
+            return;
+        }
         self.start_task(text);
     }
 
@@ -1275,6 +1293,14 @@ impl App {
                 _ => None,
             };
             match &e {
+                SessionEvent::Connected { .. } => {
+                    self.watchdog.note_healthy(now);
+                }
+                SessionEvent::PointerAction { x, y, click, .. } => {
+                    if self.settings.action_feedback {
+                        self.draw_board.add_click_ripple(*x, *y, !*click, now);
+                    }
+                }
                 SessionEvent::Said { text } => self.speak_if_enabled(text),
                 SessionEvent::TaskUpdated { title, state, origin } => {
                     if state == "active" {
@@ -1503,6 +1529,17 @@ impl App {
         self.frames = self.frames.wrapping_add(1);
         if self.frames % 30 == 0 {
             self.poll_brain();
+            if self.model.status == Status::Connected {
+                self.watchdog.note_healthy(now);
+            } else if self.settings.auto_reconnect_brain
+                && self.settings.start_brain
+                && self.brain.is_none()
+                && self.watchdog.should_retry(now)
+            {
+                self.brain_failed = false;
+                self.brain_why = None;
+                self.check_brain();
+            }
         }
         self.tick_guide();
         if before != self.model.buddy {
@@ -1829,6 +1866,9 @@ impl App {
             mic_test: &self.mic_test,
             vocab_entries: &self.vocab_entries,
             vocab_error: self.vocab_error.as_deref(),
+            doctor_summary: self.doctor_summary.as_deref(),
+            diagnostics_note: self.diagnostics_note.as_deref(),
+            local_actions_count: self.local_actions.actions.len(),
             key_saved: &key_saved,
         };
         let pg = &self.pages[i];
@@ -2269,6 +2309,7 @@ fn prepare_full(
     mode: Mode,
     target_hwnd: isize,
     private_app_name: Option<&str>,
+    capture_display: crate::ui::store::CaptureDisplay,
     drive_consent: bool,
     interrupt_on_input: bool,
     confirmations: Option<bool>,
@@ -2329,7 +2370,21 @@ fn prepare_full(
         interrupt_on_input,
         stop: Some(stop.clone()),
     };
-    let backends = win::backends_with_controls(binding.as_ref().map(|b| b.0), mode == Mode::Background, controls)?;
+    let selected_display = if binding.is_none() {
+        match capture_display {
+            crate::ui::store::CaptureDisplay::AutoFollowCursor => win::capture::select_display_at_cursor(),
+            crate::ui::store::CaptureDisplay::Primary => win::capture::select_display(1).ok(),
+            crate::ui::store::CaptureDisplay::Display(n) => win::capture::select_display(n).ok(),
+        }
+    } else {
+        None
+    };
+    let backends = win::backends_with_controls_on_display(
+        binding.as_ref().map(|b| b.0),
+        mode == Mode::Background,
+        selected_display,
+        controls,
+    )?;
     if let Some((b, name)) = &binding {
         let displays = backends.capture.displays();
         let display = match displays.as_slice() {
@@ -2441,6 +2496,16 @@ unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         WM_APP_OPEN => with_app(|a| {
             a.show_popover();
             LRESULT(0)
+        }),
+        // WM_POWERBROADCAST (0x0218): Windows sleep/hibernate resume -> trigger prompt brain/overlay recovery.
+        0x0218 => with_app(|a| {
+            let ev = wparam.0 as u32;
+            if ev == 0x0012 /* PBT_APMRESUMEAUTOMATIC */ || ev == 0x0007
+            /* PBT_APMRESUMESUSPEND */
+            {
+                a.on_power_resume();
+            }
+            LRESULT(1)
         }),
         WM_HOTKEY => with_app(|a| {
             match wparam.0 as i32 {

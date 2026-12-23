@@ -1,0 +1,30 @@
+{
+  "version": "0.4.0",
+  "description": "Freefall desktop voice & computer-use assistant for Windows",
+  "homepage": "https://github.com/walidboulanouar/freefall",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/walidboulanouar/freefall/releases/download/v0.4.0/freefall-windows-x86_64.zip",
+      "hash": "REPLACE_WITH_SHA256_FROM_VERIFY_RELEASE_PY",
+      "bin": [
+        "freefall-windows.exe",
+        "freefall-app.exe"
+      ],
+      "shortcuts": [
+        [
+          "freefall-app.exe",
+          "Freefall"
+        ]
+      ]
+    }
+  },
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/walidboulanouar/freefall/releases/download/v$version/freefall-windows-x86_64.zip"
+      }
+    }
+  }
+}

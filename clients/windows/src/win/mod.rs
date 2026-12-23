@@ -167,12 +167,13 @@ pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backe
 }
 
 /// Same as [`backends`], with custom GUI Drive controls (smooth glide, speed, interruption).
-pub(crate) fn backends_with_controls(
+pub(crate) fn backends_with_controls_on_display(
     target: Option<TargetBinding>,
     background: bool,
+    selected: Option<capture::DisplayHandle>,
     controls: input::DriveControls,
 ) -> Result<Backends, String> {
-    backends_full(target, background, CaptureMode::from_env(), None, controls)
+    backends_full(target, background, CaptureMode::from_env(), selected, controls)
 }
 
 /// Same as [`backends`], with an explicit [`CaptureMode`].

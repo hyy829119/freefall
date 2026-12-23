@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import struct
 import sys
 import time
@@ -261,6 +262,85 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 MAX_TALK_S = 120
 
 
+DEFAULT_WAKE_PHRASES = (
+    "你好freefall",
+    "你好小飞",
+    "小飞同学",
+    "hey freefall",
+    "ok freefall",
+    "hi freefall",
+)
+DEFAULT_WAKE_STOP_PHRASES = (
+    "停止freefall",
+    "停下freefall",
+    "stop freefall",
+    "停止小飞",
+    "全部停止",
+)
+WAKE_ARMED_WINDOW_S = 15.0
+
+
+def _norm_wake(text: str) -> str:
+    norm = "".join(ch.lower() for ch in text if ch.isalnum())
+    return (
+        norm.replace("freefour", "freefall")
+        .replace("freefor", "freefall")
+        .replace("freephone", "freefall")
+        .replace("飞佛", "freefall")
+    )
+
+
+def _strip_wake_prefix(raw: str, norm_needle: str) -> str | None:
+    if not norm_needle:
+        return None
+    seen = []
+    for idx, ch in enumerate(raw):
+        if ch.isalnum():
+            seen.append(ch.lower())
+        canon = (
+            "".join(seen)
+            .replace("freefour", "freefall")
+            .replace("freefor", "freefall")
+            .replace("freephone", "freefall")
+            .replace("飞佛", "freefall")
+        )
+        if canon == norm_needle:
+            return raw[idx + 1 :].lstrip(" \t\r\n,，。.!！:：、")
+        if len(canon) > len(norm_needle) + 2:
+            break
+    return None
+
+
+def classify_wake_transcript(text: str, custom_phrases: str = "") -> tuple[str, str | None]:
+    """Classify local-voice transcript for offline wake-word standby gating.
+
+    Returns ("stop", None), ("wake", remainder_or_none), or ("ignore", None).
+    """
+    norm = _norm_wake(text)
+    if not norm:
+        return ("ignore", None)
+    for stop in DEFAULT_WAKE_STOP_PHRASES:
+        ns = _norm_wake(stop)
+        if ns and ns in norm:
+            return ("stop", None)
+    phrases: list[str] = []
+    for part in re.split(r"[,，;；]", custom_phrases or ""):
+        p = part.strip()
+        if p:
+            phrases.append(p)
+    phrases.extend(DEFAULT_WAKE_PHRASES)
+    for phrase in phrases:
+        np = _norm_wake(phrase)
+        if not np:
+            continue
+        rest = _strip_wake_prefix(text, np)
+        if rest is not None:
+            return ("wake", rest or None)
+        if norm == np:
+            return ("wake", None)
+    return ("ignore", None)
+
+
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -312,6 +392,7 @@ class Session:
         self._job_started = False
         self.capture = None
         self.transcription = None
+        self._wake_armed_until = 0.0
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
@@ -732,8 +813,34 @@ class Session:
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
+                self._wake_armed_until = 0.0
                 await self.stop()
                 return
+            if os.environ.get("FREEFALL_WAKE_WORD", "").strip().lower() in ("1", "true", "yes", "on"):
+                now_mono = time.monotonic()
+                kind, remainder = classify_wake_transcript(text, os.environ.get("FREEFALL_WAKE_PHRASE", ""))
+                if kind == "stop":
+                    failure = "Heard stop. Could not stop the task."
+                    self._wake_armed_until = 0.0
+                    await self.stop()
+                    return
+                if kind == "wake":
+                    if remainder:
+                        text = remainder
+                        self._wake_armed_until = 0.0
+                    else:
+                        self._wake_armed_until = now_mono + WAKE_ARMED_WINDOW_S
+                        await self.emit("say", text="Listening. Say your command.")
+                        return
+                elif now_mono > self._wake_armed_until:
+                    print(
+                        f"voice_diag: wake_standby_ignored chars={len(text)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return
+                else:
+                    self._wake_armed_until = 0.0
             if not self.guard_tripped():
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:

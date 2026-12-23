@@ -14,16 +14,16 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, CALLBACK_EVENT, HWAVEIN, HWAVEOUT, IAudioCaptureClient,
     IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR,
-    WAVEINCAPSW, WHDR_DONE, eConsole, eRender, waveInAddBuffer, waveInClose, waveInGetDevCapsW, waveInGetNumDevs,
-    waveInOpen, waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader, waveOutClose,
-    waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
+    WAVEINCAPSW, WHDR_DONE, eCapture, eConsole, eRender, waveInAddBuffer, waveInClose, waveInGetDevCapsW,
+    waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
 
-use crate::ui::aec::{AecFilter, resample_to_24k_mono};
+use crate::ui::aec::{AecFilter, SystemAudioMixer, resample_to_24k_mono};
 
 pub const SAMPLE_RATE: u32 = 24_000;
 /// 40 ms of 24 kHz mono 16-bit PCM = 960 samples = 1,920 bytes.
@@ -112,6 +112,45 @@ pub fn new_shared_aec() -> SharedAec {
     Arc::new(Mutex::new(AecFilter::default()))
 }
 
+/// Shared in-RAM desktop playback mixer for opt-in Live system audio sharing.
+pub type SharedSystemMixer = Arc<Mutex<SystemAudioMixer>>;
+
+pub fn new_shared_system_mixer() -> SharedSystemMixer {
+    Arc::new(Mutex::new(SystemAudioMixer::default()))
+}
+
+/// Query current default Windows capture and render endpoint IDs via WASAPI.
+/// Used for hot-plug detection (Bluetooth/USB audio switches) and `--doctor`.
+pub fn default_audio_endpoints() -> (Option<String>, Option<String>) {
+    // SAFETY: COM MTA read-only query; returned PWSTR endpoint IDs freed via CoTaskMemFree.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComGuard(hr.is_ok());
+        if hr.is_err() && hr.0 != -2147417850i32 {
+            return (None, None);
+        }
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return (None, None);
+        };
+        let read_id = |flow| -> Option<String> {
+            let dev = enumerator.GetDefaultAudioEndpoint(flow, eConsole).ok()?;
+            let id_ptr = dev.GetId().ok()?;
+            let text = id_ptr.to_string().ok();
+            CoTaskMemFree(Some(id_ptr.0.cast()));
+            text.filter(|s| !s.is_empty())
+        };
+        (read_id(eCapture), read_id(eRender))
+    }
+}
+
+/// Lightweight check whether Windows WASAPI loopback render endpoint is reachable
+/// (zero audio captured or transmitted; used by `--doctor`).
+pub fn wasapi_loopback_available() -> bool {
+    default_audio_endpoints().1.is_some()
+}
+
 struct ComGuard(bool);
 impl Drop for ComGuard {
     fn drop(&mut self) {
@@ -123,15 +162,15 @@ impl Drop for ComGuard {
 }
 
 /// Optional Windows WASAPI loopback capture of system render output into `aec`
-/// strictly in RAM (never written to disk, never sent over the network).
-/// Fails silently if no audio output device exists or loopback is unavailable.
+/// (strictly in RAM for echo cancellation) and/or opt-in `system_mixer` (when
+/// the user explicitly enables Share System Audio during Live sessions).
 struct LoopbackCapture {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl LoopbackCapture {
-    fn start(aec: SharedAec) -> Self {
+    fn start(aec: Option<SharedAec>, system_mixer: Option<SharedSystemMixer>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let thread = thread::spawn(move || {
@@ -143,17 +182,24 @@ impl LoopbackCapture {
             {
                 return;
             }
-            // Reconnect up to 3 times if the active render endpoint is invalidated
+            // Reconnect up to 5 times if the active render endpoint is invalidated
             // mid-session (for example, headset unplugged or default output changed).
             // Exit immediately on initial setup failure (headless / no output device).
-            for attempt in 0..=3 {
-                match run_wasapi_loopback(&stop_bg, &aec) {
+            for attempt in 0..=5 {
+                match run_wasapi_loopback(&stop_bg, aec.as_ref(), system_mixer.as_ref()) {
                     Ok(()) | Err(LoopbackStop::InitFailed) => break,
                     Err(LoopbackStop::StreamLost) => {
-                        if attempt == 3 || stop_bg.load(Ordering::Relaxed) {
+                        if attempt == 5 || stop_bg.load(Ordering::Relaxed) {
                             break;
                         }
-                        if let Ok(mut g) = aec.lock() {
+                        if let Some(ref a) = aec
+                            && let Ok(mut g) = a.lock()
+                        {
+                            g.reset();
+                        }
+                        if let Some(ref m) = system_mixer
+                            && let Ok(mut g) = m.lock()
+                        {
                             g.reset();
                         }
                         for _ in 0..6 {
@@ -203,7 +249,11 @@ enum LoopbackStop {
     StreamLost,
 }
 
-fn run_wasapi_loopback(stop: &AtomicBool, aec: &SharedAec) -> Result<(), LoopbackStop> {
+fn run_wasapi_loopback(
+    stop: &AtomicBool,
+    aec: Option<&SharedAec>,
+    system_mixer: Option<&SharedSystemMixer>,
+) -> Result<(), LoopbackStop> {
     // SAFETY: WASAPI COM calls on initialized thread; mix format pointer freed via CoTaskMemFree.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -313,8 +363,15 @@ fn run_wasapi_loopback(stop: &AtomicBool, aec: &SharedAec) -> Result<(), Loopbac
                 let _ = capture.ReleaseBuffer(num_frames);
                 if !scratch.is_empty() {
                     let resampled = resample_to_24k_mono(&scratch, sample_rate, channels);
-                    if let Ok(mut guard) = aec.lock() {
+                    if let Some(a) = aec
+                        && let Ok(mut guard) = a.lock()
+                    {
                         guard.push_reference_f32(&resampled);
+                    }
+                    if let Some(m) = system_mixer
+                        && let Ok(mut guard) = m.lock()
+                    {
+                        guard.push_system_f32(&resampled);
                     }
                 }
             }
@@ -338,6 +395,19 @@ impl MicCapture {
         preferred_device: &str,
         echo_cancel: bool,
         shared_aec: Option<SharedAec>,
+        on_barge_in: Option<Box<dyn FnMut() + Send>>,
+        on_chunk: Box<dyn FnMut(Vec<u8>, f32) + Send>,
+    ) -> Result<Self, String> {
+        Self::start_with_options(preferred_device, echo_cancel, false, shared_aec, on_barge_in, on_chunk)
+    }
+
+    /// Start microphone capture with optional NLMS echo cancellation and optional
+    /// opt-in desktop system-audio mixing (for Live mode "Share system audio").
+    pub fn start_with_options(
+        preferred_device: &str,
+        echo_cancel: bool,
+        share_system_audio: bool,
+        shared_aec: Option<SharedAec>,
         mut on_barge_in: Option<Box<dyn FnMut() + Send>>,
         mut on_chunk: Box<dyn FnMut(Vec<u8>, f32) + Send>,
     ) -> Result<Self, String> {
@@ -348,15 +418,20 @@ impl MicCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
 
-        let (aec_for_thread, loopback) = if echo_cancel {
+        let aec_for_thread = if echo_cancel {
             let aec = shared_aec.unwrap_or_else(new_shared_aec);
             if let Ok(mut g) = aec.lock() {
                 g.reset();
             }
-            let lb = LoopbackCapture::start(aec.clone());
-            (Some(aec), Some(lb))
+            Some(aec)
         } else {
-            (None, None)
+            None
+        };
+        let mixer_for_thread = share_system_audio.then(new_shared_system_mixer);
+        let loopback = if aec_for_thread.is_some() || mixer_for_thread.is_some() {
+            Some(LoopbackCapture::start(aec_for_thread.clone(), mixer_for_thread.clone()))
+        } else {
+            None
         };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -429,13 +504,18 @@ impl MicCapture {
                         if got >= 2 {
                             let even = got - (got % 2);
                             let raw_chunk = &bufs[idx][..even];
-                            let (chunk, barge_in) = if let Some(ref aec) = aec_for_thread
+                            let (mut chunk, barge_in) = if let Some(ref aec) = aec_for_thread
                                 && let Ok(mut guard) = aec.lock()
                             {
                                 guard.process_chunk(raw_chunk)
                             } else {
                                 (raw_chunk.to_vec(), false)
                             };
+                            if let Some(ref mixer) = mixer_for_thread
+                                && let Ok(mut guard) = mixer.lock()
+                            {
+                                chunk = guard.mix_into_pcm16(&chunk, SystemAudioMixer::DEFAULT_GAIN);
+                            }
                             if requeue
                                 && barge_in
                                 && let Some(ref mut cb) = on_barge_in

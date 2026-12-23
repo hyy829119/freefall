@@ -170,11 +170,62 @@ fn map_rect(x: i64, y: i64, w: i64, h: i64, m: Option<Mapping>) -> [f64; 4] {
     }
 }
 
+/// Ephemeral click-through visual feedback pulse for real-time user situational
+/// awareness (expanding click ripple, drag trajectory arc, or target ring).
+/// Always excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`) when shown
+/// alone and never hit-tested so real OS clicks pass straight through.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionPulseKind {
+    /// Concentric expanding ring at global physical pixel `(x, y)`.
+    ClickRipple { x: f64, y: f64, secondary: bool },
+    /// Brief glowing trajectory line from `(x1, y1)` to `(x2, y2)`.
+    DragTrail { x1: f64, y1: f64, x2: f64, y2: f64 },
+    /// Subtle focus ring around a target rectangle `[x, y, w, h]`.
+    TargetRing { rect: [f64; 4] },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionPulse {
+    pub kind: ActionPulseKind,
+    pub created_at: f64,
+    pub duration: f64,
+}
+
+impl ActionPulse {
+    pub const CLICK_DURATION_S: f64 = 0.40;
+    pub const DRAG_DURATION_S: f64 = 0.50;
+    pub const RING_DURATION_S: f64 = 0.42;
+
+    pub fn progress(&self, now: f64) -> f32 {
+        let dur = self.duration.max(0.05);
+        ((now - self.created_at) / dur).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn is_expired(&self, now: f64) -> bool {
+        now - self.created_at >= self.duration
+    }
+
+    fn bounds_rect(&self) -> [f64; 4] {
+        match self.kind {
+            ActionPulseKind::ClickRipple { x, y, .. } => [x - 40.0, y - 40.0, 80.0, 80.0],
+            ActionPulseKind::DragTrail { x1, y1, x2, y2 } => {
+                let min_x = x1.min(x2) - 24.0;
+                let min_y = y1.min(y2) - 24.0;
+                [min_x, min_y, (x1.max(x2) - min_x) + 24.0, (y1.max(y2) - min_y) + 24.0]
+            }
+            ActionPulseKind::TargetRing { rect } => [rect[0] - 12.0, rect[1] - 12.0, rect[2] + 24.0, rect[3] + 24.0],
+        }
+    }
+}
+
+const MAX_PULSES: usize = 16;
+
 #[derive(Debug, Default)]
 pub struct DrawBoard {
     next_id: u64,
     revision: u64,
     pub items: Vec<DrawItem>,
+    pub pulses: Vec<ActionPulse>,
     pub paused: bool,
     pub hover: Option<u64>,
 }
@@ -189,11 +240,12 @@ impl DrawBoard {
     }
 
     pub fn animating(&self, now: f64) -> bool {
-        self.items.iter().any(|it| {
-            it.progress(now) < 1.0
-                || it.opacity(now) < 1.0
-                || it.ttl.is_some_and(|life| now - it.created_at >= life - 0.05)
-        })
+        !self.pulses.is_empty()
+            || self.items.iter().any(|it| {
+                it.progress(now) < 1.0
+                    || it.opacity(now) < 1.0
+                    || it.ttl.is_some_and(|life| now - it.created_at >= life - 0.05)
+            })
     }
 
     fn touch(&mut self) {
@@ -201,7 +253,56 @@ impl DrawBoard {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && self.pulses.is_empty()
+    }
+
+    /// True when only ephemeral click-through action pulses are present (no model drawings).
+    pub fn has_only_pulses(&self) -> bool {
+        self.items.is_empty() && !self.pulses.is_empty()
+    }
+
+    /// Add an ephemeral click ripple at global physical coordinates `(x, y)`.
+    pub fn add_click_ripple(&mut self, x: f64, y: f64, secondary: bool, now: f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        self.push_pulse(ActionPulse {
+            kind: ActionPulseKind::ClickRipple { x, y, secondary },
+            created_at: now,
+            duration: ActionPulse::CLICK_DURATION_S,
+        });
+    }
+
+    /// Add an ephemeral drag trajectory flash from `(x1, y1)` to `(x2, y2)`.
+    pub fn add_drag_trail(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, now: f64) {
+        if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+            return;
+        }
+        self.push_pulse(ActionPulse {
+            kind: ActionPulseKind::DragTrail { x1, y1, x2, y2 },
+            created_at: now,
+            duration: ActionPulse::DRAG_DURATION_S,
+        });
+    }
+
+    /// Add an ephemeral target focus highlight around `[x, y, w, h]`.
+    pub fn add_target_ring(&mut self, rect: [f64; 4], now: f64) {
+        if rect.iter().any(|v| !v.is_finite()) || rect[2] < 2.0 || rect[3] < 2.0 {
+            return;
+        }
+        self.push_pulse(ActionPulse {
+            kind: ActionPulseKind::TargetRing { rect },
+            created_at: now,
+            duration: ActionPulse::RING_DURATION_S,
+        });
+    }
+
+    fn push_pulse(&mut self, pulse: ActionPulse) {
+        if self.pulses.len() >= MAX_PULSES {
+            self.pulses.remove(0);
+        }
+        self.pulses.push(pulse);
+        self.touch();
     }
 
     pub fn add_action(&mut self, action: DrawAction, now: f64) -> Result<(), String> {
@@ -437,9 +538,11 @@ impl DrawBoard {
     }
 
     pub fn tick(&mut self, now: f64) -> bool {
-        let before = self.items.len();
+        let before_items = self.items.len();
+        let before_pulses = self.pulses.len();
         self.items.retain(|it| !it.is_expired(now));
-        if before != self.items.len() {
+        self.pulses.retain(|p| !p.is_expired(now));
+        if before_items != self.items.len() || before_pulses != self.pulses.len() {
             self.touch();
         }
         if let Some(h) = self.hover
@@ -447,7 +550,7 @@ impl DrawBoard {
         {
             self.hover = None;
         }
-        !self.items.is_empty() || before != self.items.len()
+        !self.is_empty() || before_items != self.items.len() || before_pulses != self.pulses.len()
     }
 
     pub fn set_paused(&mut self, paused: bool) -> DrawEvent {
@@ -585,6 +688,77 @@ impl DrawBoard {
                 continue;
             }
             render_card(&mut s, it, bounds, ox, oy, alpha, p, ms);
+        }
+        // 3. Ephemeral click-through action feedback pulses (topmost, never hit-tested).
+        let display_rect = [bounds.x as f64, bounds.y as f64, bounds.w as f64, bounds.h as f64];
+        for pulse in &self.pulses {
+            if !rects_overlap(pulse.bounds_rect(), display_rect) {
+                continue;
+            }
+            let t = pulse.progress(now);
+            if t >= 1.0 {
+                continue;
+            }
+            // Smooth cubic ease-out for expansion and fade.
+            let inv = 1.0 - t;
+            let ease = 1.0 - inv * inv * inv;
+            let fade = (inv * inv).clamp(0.0, 1.0);
+            match pulse.kind {
+                ActionPulseKind::ClickRipple { x, y, secondary } => {
+                    let cx = x as f32 - ox;
+                    let cy = y as f32 - oy;
+                    let base = if secondary { p.hold } else { p.sky };
+                    let outer_r = 7.0 + ease * 25.0;
+                    let inner_r = 3.5 + ease * 11.0;
+                    s.circle(
+                        cx,
+                        cy,
+                        outer_r,
+                        Some(base.opacity(0.14 * fade)),
+                        Some((base.opacity(0.88 * fade), 2.2 * (0.5 + 0.5 * inv))),
+                    );
+                    s.circle(cx, cy, inner_r, None, Some((Rgba::WHITE.opacity(0.75 * fade), 1.4)));
+                    // Crisp center target dot that vanishes quickly.
+                    if t < 0.55 {
+                        let dot_a = (1.0 - t / 0.55).clamp(0.0, 1.0);
+                        s.circle(cx, cy, 3.2, Some(base.opacity(0.95 * dot_a)), None);
+                    }
+                }
+                ActionPulseKind::DragTrail { x1, y1, x2, y2 } => {
+                    let a = (x1 as f32 - ox, y1 as f32 - oy);
+                    let b = (x2 as f32 - ox, y2 as f32 - oy);
+                    let cur = (a.0 + (b.0 - a.0) * ease, a.1 + (b.1 - a.1) * ease);
+                    s.ops.push(Op::Line {
+                        from: a,
+                        to: cur,
+                        color: p.sky.opacity(0.78 * fade),
+                        width: 2.5,
+                    });
+                    s.circle(a.0, a.1, 4.0, Some(p.sky.opacity(0.65 * fade)), None);
+                    s.circle(
+                        cur.0,
+                        cur.1,
+                        6.0 + ease * 8.0,
+                        Some(p.sky.opacity(0.18 * fade)),
+                        Some((p.sky.opacity(0.85 * fade), 1.8)),
+                    );
+                }
+                ActionPulseKind::TargetRing { rect } => {
+                    let expand = ease * 5.0;
+                    let r = Rect::new(
+                        rect[0] as f32 - ox - expand,
+                        rect[1] as f32 - oy - expand,
+                        rect[2] as f32 + expand * 2.0,
+                        rect[3] as f32 + expand * 2.0,
+                    );
+                    s.ops.push(Op::RoundRect {
+                        rect: r,
+                        radius: 6.0,
+                        fill: Some(Paint::Solid(p.canopy.opacity(0.10 * fade))),
+                        stroke: Some((p.canopy.opacity(0.85 * fade), 2.0)),
+                    });
+                }
+            }
         }
         s
     }
@@ -1355,5 +1529,30 @@ mod tests {
         let ev = board.clear_by_user().unwrap();
         let ids = ev.ids.unwrap();
         assert!(ids.len() <= 32, "expected <= 32 draw ids, got {}", ids.len());
+    }
+
+    #[test]
+    fn action_pulses_animate_stay_click_through_and_expire_cleanly() {
+        let mut board = DrawBoard::new();
+        let mon = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mon2 = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        board.add_click_ripple(420.0, 310.0, false, 10.0);
+        board.add_drag_trail(100.0, 100.0, 300.0, 220.0, 10.0);
+        board.add_target_ring([500.0, 200.0, 120.0, 36.0], 10.0);
+
+        assert!(!board.is_empty());
+        assert!(board.has_only_pulses());
+        assert!(board.animating(10.1));
+        // Never intercept real mouse clicks (always click-through).
+        assert!(board.hit_test(420.0, 310.0, mon, 10.1, &Estimate).is_none());
+        // Renders on target monitor, empty on unrelated secondary monitor.
+        assert!(!board.scene(mon, 10.1, &Palette::light(), &Estimate).ops.is_empty());
+        assert!(board.scene(mon2, 10.1, &Palette::light(), &Estimate).ops.is_empty());
+        // Clearing user drawings leaves transient pulses unaffected and returns None when no items exist.
+        assert!(board.clear_by_user().is_none());
+        // Expires cleanly after max pulse duration.
+        board.tick(11.0);
+        assert!(board.is_empty());
+        assert!(!board.animating(11.0));
     }
 }

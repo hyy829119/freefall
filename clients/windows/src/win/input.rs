@@ -6,8 +6,8 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::{Input, OpenOutcome};
@@ -343,7 +343,47 @@ fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))
 }
 
+fn client_is_elevated() -> Option<bool> {
+    static ELEVATED: OnceLock<Option<bool>> = OnceLock::new();
+    *ELEVATED.get_or_init(|| probe::elevated(std::process::id()))
+}
+
+fn elevated_pid_name(pid: u32) -> Option<String> {
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    if probe::elevated(pid) != Some(true) {
+        return None;
+    }
+    let name = probe::image_path(pid)
+        .and_then(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "an administrator window".into());
+    Some(name)
+}
+
+fn elevated_owner_name(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let pid = probe::window_owner_pid(hwnd);
+    let pid = if pid != 0 { pid } else { probe::pid_of(hwnd) };
+    elevated_pid_name(pid)
+}
+
 fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+    if client_is_elevated() != Some(true)
+        && let Some(app) = elevated_pid_name(target.pid)
+    {
+        return Err(format!(
+            "uipi: {app} runs as administrator and blocks input from standard Freefall; \
+             act on it yourself or restart Freefall as administrator"
+        ));
+    }
     let msgs = background::messages(events)?;
     // Remembered only between pauses: after a sleep the target may have
     // exited and its pid been reused, so its start time is read again.
@@ -563,6 +603,24 @@ impl WinInput {
                 top_owned_by(front, target, &start_time),
             )?;
         }
+        keys::require_not_elevated(
+            events,
+            (cursor_pos.x as f64, cursor_pos.y as f64),
+            client_is_elevated(),
+            &|x, y| {
+                // SAFETY: plain read-only window hit-test at global physical coordinates.
+                elevated_owner_name(unsafe {
+                    WindowFromPoint(POINT {
+                        x: x.floor() as i32,
+                        y: y.floor() as i32,
+                    })
+                })
+            },
+            &|| {
+                // SAFETY: plain read-only foreground window handle lookup.
+                elevated_owner_name(unsafe { GetForegroundWindow() })
+            },
+        )?;
         let expected = keys::readback_target(events, &self.held);
         let readback = expected.as_deref().and_then(|_| self.begin_readback(target));
         let (screen, front_layout) = screen_and_layout();

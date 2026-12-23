@@ -20,7 +20,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, PostMessageW, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    GetCursorPos, GetForegroundWindow, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostMessageW,
+    SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 
 use super::{
@@ -85,6 +86,7 @@ pub(super) enum BgMsg {
         url: Option<String>,
         note: String,
     },
+    LocalActionDone(crate::ui::local_actions::LocalActionOutcome),
 }
 
 impl App {
@@ -236,6 +238,7 @@ impl App {
         // prepare_full refuses instead of falling back to full-screen capture.
         let private_app =
             (self.settings.capture_mode == CaptureMode::App).then(|| self.settings.private_app.trim().to_string());
+        let capture_display = self.settings.capture_display;
         let target_hwnd = if mode == Mode::Background || self.settings.capture_mode == CaptureMode::App {
             LAST_FOREGROUND.get()
         } else {
@@ -302,6 +305,7 @@ impl App {
                     mode,
                     target_hwnd,
                     private_app.as_deref(),
+                    capture_display,
                     drive_consent,
                     interrupt_on_input,
                     confirmations,
@@ -579,7 +583,9 @@ impl App {
                 crate::ui::aec::ClickToTalkVad::new()
             }
         });
-        let mut pre_roll = local_live_turn.then(crate::ui::aec::LocalLivePreRoll::new);
+        // Buffer 600 ms of pre-onset speech for BOTH continuous Local Live and click-to-talk
+        // so opening syllables are never clipped while pre-speech silence stays local.
+        let mut pre_roll = (!hold_key).then(crate::ui::aec::LocalLivePreRoll::new);
         match MicCapture::start_with_aec(
             pref,
             self.settings.echo_cancel,
@@ -800,9 +806,11 @@ impl App {
             let level_ref = self.mic_level_bits.clone();
             let pref = self.settings.microphone.as_deref().unwrap_or("");
             let barge_cb = self.make_barge_in_callback();
-            match MicCapture::start_with_aec(
+            let share_sys = self.settings.share_system_audio;
+            match MicCapture::start_with_options(
                 pref,
                 self.settings.echo_cancel,
+                share_sys,
                 None,
                 Some(barge_cb),
                 Box::new(move |pcm, lv| {
@@ -820,7 +828,11 @@ impl App {
                     });
                     self.model.live = true;
                     self.clear_ask_edit();
-                    self.model.live_detail = Some("Starting Live\u{2026}".into());
+                    self.model.live_detail = Some(if share_sys {
+                        "Starting Live (sharing system audio)\u{2026}".into()
+                    } else {
+                        "Starting Live\u{2026}".into()
+                    });
                 }
                 Err(e) => {
                     self.wants_live = false;
@@ -900,6 +912,18 @@ impl App {
         }
         let bits = self.mic_level_bits.load(Ordering::Relaxed);
         self.model.mic_level = f32::from_bits(bits);
+        // Detect Bluetooth headset / USB microphone hot-plug while mic is active (~every 0.75 s).
+        if self.mic.is_some() && self.frames % 45 == 0 {
+            let now_ms = (self.now() * 1000.0) as u64;
+            let (cap_id, ren_id) = audio::default_audio_endpoints();
+            let _ = self.audio_hotplug.observe(cap_id, ren_id, now_ms);
+            if self
+                .audio_hotplug
+                .poll_rebind_ready(now_ms, crate::ui::aec::AudioHotplugTracker::DEFAULT_DEBOUNCE_MS)
+            {
+                self.restart_active_mic_if_needed();
+            }
+        }
         if self.mic_test.is_recording()
             && self
                 .mic_test_started
@@ -969,9 +993,10 @@ impl App {
             let level_ref = self.mic_level_bits.clone();
             let pref = self.settings.microphone.as_deref().unwrap_or("");
             let barge_cb = self.make_barge_in_callback();
-            match MicCapture::start_with_aec(
+            match MicCapture::start_with_options(
                 pref,
                 self.settings.echo_cancel,
+                self.settings.share_system_audio,
                 None,
                 Some(barge_cb),
                 Box::new(move |pcm, lv| {
@@ -1799,6 +1824,13 @@ impl App {
                     self.app_notes = ans;
                     self.app_notes_error = None;
                 }
+                BgMsg::LocalActionDone(out) => {
+                    if out.ok && !out.output.is_empty() {
+                        self.model.answer = Some(out.output.clone());
+                    }
+                    self.model.notice = Some(out.summary);
+                    self.relayout();
+                }
                 BgMsg::AppNotes(Err(e)) => {
                     self.app_notes_error = Some(e);
                 }
@@ -2175,6 +2207,35 @@ impl App {
                 }
             }
             Hit::CheckUpdates => self.check_updates(true),
+            Hit::PickCaptureDisplay => {
+                let count = crate::win::capture::display_labels().len().max(1);
+                self.settings.capture_display = self.settings.capture_display.next(count);
+                self.store.save_settings(&self.settings);
+                self.reset_idle_worker();
+            }
+            Hit::AddStarterActions => {
+                let path = crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir());
+                for tmpl in crate::ui::local_actions::LocalActionStore::starter_templates() {
+                    let _ = self.local_actions.upsert(tmpl);
+                }
+                if let Err(e) = self.local_actions.save(&path) {
+                    self.model.notice = Some(e);
+                } else {
+                    self.model.notice = Some(format!(
+                        "Saved {} allowlisted local actions to local_actions.json.",
+                        self.local_actions.actions.len()
+                    ));
+                }
+            }
+            Hit::OpenLocalActions => {
+                let path = crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir());
+                if !path.is_file() {
+                    let _ = self.local_actions.save(&path);
+                }
+                let _ = Command::new("explorer.exe").arg(&path).spawn();
+            }
+            Hit::RunDoctor => self.run_gui_doctor(),
+            Hit::ExportDiagnostics => self.export_gui_diagnostics(),
             Hit::Tab(t) => {
                 if self.pages[i].settings.tab == 1 && t != 1 {
                     self.stop_mic_test_if_recording();
@@ -2226,7 +2287,173 @@ impl App {
             self.refresh_speech_models();
             self.refresh_vocab();
             self.refresh_app_notes();
+            self.local_actions = crate::ui::local_actions::LocalActionStore::load(
+                &crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir()),
+            );
         }
+    }
+
+    /// Handle Windows `WM_POWERBROADCAST` resume from sleep/hibernate: refresh monitors
+    /// and schedule prompt local brain reconnection without losing history.
+    pub(super) fn on_power_resume(&mut self) {
+        if let Some(ov) = self.draw_overlay.as_mut() {
+            ov.sync_monitors();
+        }
+        if self.settings.auto_reconnect_brain && self.settings.start_brain {
+            self.watchdog.note_power_resume(self.now());
+            self.brain_failed = false;
+            self.brain_why = None;
+            if self.model.status != crate::ui::model::Status::Connected {
+                self.check_brain();
+            }
+        }
+    }
+
+    /// Match `@ff <id>` or exact registered voice triggers against allowlisted local actions.
+    /// Returns true when handled locally (bypassing the VLM planner cleanly).
+    pub(super) fn try_run_local_action(&mut self, text: &str) -> bool {
+        use crate::ui::local_actions::{ActionMatch, LocalActionStore};
+        let path = LocalActionStore::file_path(&system::data_dir());
+        self.local_actions = LocalActionStore::load(&path);
+        match self.local_actions.match_input(text) {
+            ActionMatch::None => false,
+            ActionMatch::UnknownExplicit(query) => {
+                let ids: Vec<&str> = self.local_actions.actions.iter().map(|a| a.id.as_str()).collect();
+                let list = if ids.is_empty() {
+                    "none registered yet — add starters in Settings > General".to_string()
+                } else {
+                    ids.join(", ")
+                };
+                self.model.notice = Some(if query.is_empty() {
+                    format!("Available @ff local actions: {list}")
+                } else {
+                    format!("Unknown @ff action '{query}'. Available: {list}")
+                });
+                self.relayout();
+                true
+            }
+            ActionMatch::Matched(act) => {
+                let action = act.clone();
+                if action.effective_confirm() {
+                    let args_preview = if action.args.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", action.args.join(" "))
+                    };
+                    let prompt = crate::win::gui::render::wide(&format!(
+                        "Run allowlisted local action “{}”?\n\nCommand: {}{}",
+                        action.label, action.program, args_preview
+                    ));
+                    let title = crate::win::gui::render::wide("Freefall — Confirm Local Action");
+                    // SAFETY: modal confirmation on our own popover window before running allowlisted action.
+                    let ans = unsafe {
+                        MessageBoxW(
+                            Some(self.popover),
+                            windows::core::PCWSTR(prompt.as_ptr()),
+                            windows::core::PCWSTR(title.as_ptr()),
+                            MB_YESNO | MB_ICONQUESTION,
+                        )
+                    };
+                    if ans != IDYES {
+                        self.model.notice = Some(format!("Cancelled local action '{}'.", action.label));
+                        self.relayout();
+                        return true;
+                    }
+                }
+                let tx = self.bg_tx.clone();
+                let hwnd = self.popover.0 as isize;
+                self.model.notice = Some(format!("Running local action '{}'\u{2026}", action.label));
+                self.relayout();
+                let _ = std::thread::Builder::new()
+                    .name("freefall-local-action".to_string())
+                    .spawn(move || {
+                        let out = crate::ui::local_actions::execute_action(&action);
+                        let _ = tx.send(BgMsg::LocalActionDone(out));
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                        }
+                    });
+                true
+            }
+        }
+    }
+
+    fn collect_doctor_report(&self) -> crate::ui::doctor::DoctorReport {
+        let capture_check = crate::win::capture::check_support()
+            .map(|()| "Windows.Graphics.Capture supported (no frame captured).".to_string());
+        let displays = crate::win::capture::display_labels();
+        let elevated = crate::win::probe::elevated(std::process::id());
+        let microphones = audio::list_microphones();
+        let loopback_available = audio::wasapi_loopback_available();
+        let exe = std::env::current_exe().unwrap_or_default();
+        let brain_python_found = system::brain_command(&exe).is_some();
+        let qwen_asr_venv_ready = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .map(|h| {
+                h.join(".freefall")
+                    .join("qwen-asr-venv")
+                    .join("Scripts")
+                    .join("python.exe")
+                    .is_file()
+            })
+            .unwrap_or(false);
+        crate::ui::doctor::evaluate(&crate::ui::doctor::DoctorFacts {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            capture_check,
+            displays,
+            elevated,
+            microphones,
+            selected_mic: self.settings.microphone.clone(),
+            loopback_available,
+            shortcut_note: self.hotkey_note.clone(),
+            brain_url: self.settings.brain.clone(),
+            brain_running: self.brain.is_some() || self.model.status == crate::ui::model::Status::Connected,
+            brain_python_found,
+            qwen_asr_venv_ready,
+            nvidia_gpu_hint: None,
+            local_actions_count: self.local_actions.actions.len(),
+        })
+    }
+
+    pub(super) fn run_gui_doctor(&mut self) {
+        let report = self.collect_doctor_report();
+        let summary = report.summary_line();
+        self.doctor_summary = Some(summary.clone());
+        self.doctor_report = Some(report);
+        self.model.notice = Some(format!("Doctor: {summary}"));
+        self.relayout_pages();
+        self.relayout();
+    }
+
+    pub(super) fn export_gui_diagnostics(&mut self) {
+        let report = self
+            .doctor_report
+            .clone()
+            .unwrap_or_else(|| self.collect_doctor_report());
+        self.doctor_summary = Some(report.summary_line());
+        let log_tail = std::fs::read_to_string(Self::log_path()).unwrap_or_default();
+        let out_dir = system::data_dir().join("diagnostics");
+        match crate::ui::doctor::export_redacted_bundle(
+            &out_dir,
+            &report,
+            &self.settings,
+            &log_tail,
+            unix_now().max(0) as u64,
+        ) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.diagnostics_note = Some(format!("Saved redacted bundle: {name}"));
+                let _ = Command::new("explorer.exe").arg("/select,").arg(&path).spawn();
+            }
+            Err(e) => {
+                self.diagnostics_note = Some(format!("Export failed: {e}"));
+            }
+        }
+        self.doctor_report = Some(report);
+        self.relayout_pages();
     }
 }
 

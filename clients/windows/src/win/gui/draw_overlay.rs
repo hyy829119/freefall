@@ -42,6 +42,7 @@ pub struct DrawOverlay {
     instance: HINSTANCE,
     panels: Vec<Panel>,
     visible_to_capture: bool,
+    effective_capture_visible: bool,
 }
 
 impl DrawOverlay {
@@ -64,6 +65,7 @@ impl DrawOverlay {
             instance,
             panels: Vec::new(),
             visible_to_capture,
+            effective_capture_visible: visible_to_capture,
         };
         this.rebuild()?;
         Ok(this)
@@ -130,6 +132,11 @@ impl DrawOverlay {
 
     pub fn set_visible_to_capture(&mut self, visible: bool) {
         self.visible_to_capture = visible;
+        self.apply_capture_affinity(visible);
+    }
+
+    fn apply_capture_affinity(&mut self, visible: bool) {
+        self.effective_capture_visible = visible;
         let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
         for p in &self.panels {
             // SAFETY: valid owned hwnd.
@@ -185,6 +192,12 @@ impl DrawOverlay {
         }
 
         board.tick(now);
+        // Never allow transient click-ripple / drag-trail pulses to contaminate screenshots:
+        // exclude overlay panels from capture whenever only pulses are displayed.
+        let want_capture_visible = self.visible_to_capture && !board.has_only_pulses();
+        if want_capture_visible != self.effective_capture_visible {
+            self.apply_capture_affinity(want_capture_visible);
+        }
         if board.is_empty() {
             for panel in &mut self.panels {
                 if panel.visible {

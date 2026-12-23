@@ -18,6 +18,25 @@ pub const MAX_EDGE: u32 = 1920;
 /// Width limit for callers of the original width-only scaler.
 pub const MAX_WIDTH: u32 = MAX_EDGE;
 
+/// Target `(width, height)` produced by [`fit`] for an image of `(width, height)`
+/// under `max_edge`, preserving aspect ratio. Returns `(width, height)` unchanged
+/// when already within `max_edge`.
+pub fn fitted_size(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let edge = max_edge.max(1);
+    if width == 0 || height == 0 || (width <= edge && height <= edge) {
+        return (width, height);
+    }
+    if height <= width {
+        let w = edge;
+        let h = ((height as u64 * w as u64) / width as u64).max(1) as u32;
+        (w, h)
+    } else {
+        let h = edge;
+        let w = ((width as u64 * h as u64) / height as u64).max(1) as u32;
+        (w, h)
+    }
+}
+
 /// Scale down until neither edge is over `max_edge` (box filter, aspect kept).
 pub fn fit(src: Bgra, max_edge: u32) -> Bgra {
     let edge = max_edge.max(1);
@@ -87,6 +106,89 @@ pub fn crop(src: &Bgra, origin: [f64; 2], region: [f64; 4]) -> Result<Bgra, Stri
         height: h,
         data,
     })
+}
+
+/// Crop `src` (which covers `monitor_size` global pixels starting at `origin`,
+/// either at native resolution or already GPU-downscaled) to `region`.
+/// When `region` covers the entire monitor, avoids redundant pixel-by-pixel cropping.
+pub fn crop_scaled(src: &Bgra, origin: [f64; 2], monitor_size: [u32; 2], region: [f64; 4]) -> Result<Bgra, String> {
+    let mon_w = monitor_size[0] as f64;
+    let mon_h = monitor_size[1] as f64;
+    if mon_w <= 0.0 || mon_h <= 0.0 || src.width == 0 || src.height == 0 {
+        return Err("capture: empty source frame".into());
+    }
+    if src.width == monitor_size[0] && src.height == monitor_size[1] {
+        if (region[0] - origin[0]).abs() < 0.5
+            && (region[1] - origin[1]).abs() < 0.5
+            && (region[2] - mon_w).abs() < 0.5
+            && (region[3] - mon_h).abs() < 0.5
+        {
+            return Ok(src.clone());
+        }
+        return crop(src, origin, region);
+    }
+    if (region[0] - origin[0]).abs() < 0.5
+        && (region[1] - origin[1]).abs() < 0.5
+        && (region[2] - mon_w).abs() < 0.5
+        && (region[3] - mon_h).abs() < 0.5
+    {
+        return Ok(src.clone());
+    }
+    let sx = src.width as f64 / mon_w;
+    let sy = src.height as f64 / mon_h;
+    let scaled_local = [
+        (region[0] - origin[0]) * sx,
+        (region[1] - origin[1]) * sy,
+        region[2] * sx,
+        region[3] * sy,
+    ];
+    let [x, y, w, h] = clamp_rect(scaled_local, src.width, src.height).ok_or("capture: region outside the display")?;
+    let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+    for row in y..y + h {
+        let start = (row as usize * src.width as usize + x as usize) * 4;
+        data.extend_from_slice(&src.data[start..start + w as usize * 4]);
+    }
+    Ok(Bgra {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Black out `rects` (global pixels) in `img`, which covers `region` at either
+/// native or GPU-downscaled resolution. When downscaled, pads conservatively
+/// outward by 1 pixel on each edge so password fields can never be under-masked.
+pub fn mask_scaled(img: &mut Bgra, region: [f64; 4], rects: &[[f64; 4]]) {
+    if rects.is_empty() || region[2] <= 0.0 || region[3] <= 0.0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let sx = img.width as f64 / region[2];
+    let sy = img.height as f64 / region[3];
+    if (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 {
+        mask(img, region, rects);
+        return;
+    }
+    let extra = 1.0;
+    for r in rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            continue;
+        }
+        let local = [
+            (r[0] - region[0] - SECRET_PAD) * sx - extra,
+            (r[1] - region[1] - SECRET_PAD) * sy - extra,
+            (r[2] + 2.0 * SECRET_PAD) * sx + 2.0 * extra,
+            (r[3] + 2.0 * SECRET_PAD) * sy + 2.0 * extra,
+        ];
+        let Some([x, y, w, h]) = clamp_rect(local, img.width, img.height) else {
+            continue;
+        };
+        for row in y..y + h {
+            let start = (row as usize * img.width as usize + x as usize) * 4;
+            for px in img.data[start..start + w as usize * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+        }
+    }
 }
 
 /// One captured window of the target: its pixels and where they sit
@@ -1443,5 +1545,31 @@ mod tests {
             private_capture_error(0, 0, None),
             Err("capture: no window of the target app on screen".to_string())
         );
+    }
+
+    #[test]
+    fn fitted_size_and_scaled_mask_protect_passwords_conservatively() {
+        assert_eq!(fitted_size(3840, 2160, MAX_EDGE), (1920, 1080));
+        assert_eq!(fitted_size(2560, 1440, MAX_EDGE), (1920, 1080));
+        assert_eq!(fitted_size(1920, 1080, MAX_EDGE), (1920, 1080));
+        assert_eq!(fitted_size(2160, 3840, MAX_EDGE), (1080, 1920));
+
+        // 4K monitor GPU-downscaled 2x to 1920x1080: password field at global [200, 100, 100, 40].
+        let mut white = Bgra {
+            width: 1920,
+            height: 1080,
+            data: vec![255u8; 1920 * 1080 * 4],
+        };
+        let region = [0.0, 0.0, 3840.0, 2160.0];
+        let cropped = crop_scaled(&white, [0.0, 0.0], [3840, 2160], region).unwrap();
+        assert_eq!((cropped.width, cropped.height), (1920, 1080));
+        mask_scaled(&mut white, region, &[[200.0, 100.0, 100.0, 40.0]]);
+        // Scaled center (125, 60) and edges (100, 50) & (150, 70) must all be masked pure black.
+        for (px_x, px_y) in [(100, 50), (125, 60), (150, 70)] {
+            let p = white.px(px_x, px_y);
+            assert_eq!(p, &[0, 0, 0, 255], "pixel ({px_x},{px_y}) must stay masked");
+        }
+        // Far outside remains white.
+        assert_eq!(white.px(500, 500), &[255, 255, 255, 255]);
     }
 }
