@@ -172,6 +172,15 @@ impl Speaker {
         self.player.flush();
         self.sapi.shutdown();
     }
+
+    /// Fast bounded teardown used on app exit so SAPI never stalls process exit.
+    pub fn shutdown_fast(&self) {
+        self.openai_active.store(false, Ordering::SeqCst);
+        self.openai_streaming.store(0, Ordering::SeqCst);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        self.player.flush();
+        self.sapi.shutdown_with_timeout(std::time::Duration::from_millis(250));
+    }
 }
 
 impl Drop for Speaker {

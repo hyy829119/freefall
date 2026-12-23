@@ -179,6 +179,7 @@ function Download-WithMirrors([string]$url, [string]$dest) {
     $candidates = @(
         $url,
         "https://ghfast.top/$url",
+        "https://ghproxy.net/$url",
         "https://gh-proxy.com/$url"
     )
     $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
@@ -200,7 +201,7 @@ function Download-WithMirrors([string]$url, [string]$dest) {
                 if (-not $okHeader) { Remove-Item -Force -ErrorAction SilentlyContinue $part }
             }
             if ($curl) {
-                & $curl.Source -L -C - --fail --connect-timeout 15 --max-time 600 --retry 2 --progress-bar -o $part $u
+                & $curl.Source -L -C - --fail --connect-timeout 10 --speed-limit 20480 --speed-time 15 --max-time 600 --retry 1 --progress-bar -o $part $u
                 if ($LASTEXITCODE -eq 0 -and (Test-ValidZip $part)) {
                     Move-Item -Force $part $dest
                     return $true
@@ -221,60 +222,72 @@ function Download-WithMirrors([string]$url, [string]$dest) {
     return $false
 }
 
+# Verified known-good llama.cpp Windows release tag (used only if GitHub API & release page are both blocked/rate-limited).
+$FALLBACK_LLAMA_TAG = "b13655"
+
+function Pick-AssetsFromRelease($assets, [string]$kind) {
+    $list = @($assets)
+    if ($list.Count -eq 0) { return @() }
+    if ($kind -eq "cuda") {
+        # Prefer CUDA 12.4 x64 build + exact matching cudart runtime DLL pack (broadest driver compatibility incl. RTX 5060).
+        $main = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-12\.4-x64\.zip$" } | Select-Object -First 1
+        if (-not $main) {
+            $main = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-(\d+\.\d+)-x64\.zip$" } | Select-Object -First 1
+        }
+        if ($main) {
+            $urls = @($main.browser_download_url)
+            if ($main.name -match "bin-win-cuda-(\d+\.\d+)-x64\.zip$") {
+                $verEsc = [Regex]::Escape($Matches[1])
+                $cudart = $list | Where-Object { $_.name -match "^cudart-llama-bin-win-cuda-$verEsc-x64\.zip$" } | Select-Object -First 1
+                if ($cudart) { $urls += $cudart.browser_download_url }
+            }
+            return $urls
+        }
+    }
+    $vk = $list | Where-Object { $_.name -match "^llama-.*-bin-win-vulkan-x64\.zip$" } | Select-Object -First 1
+    if ($vk) { return @($vk.browser_download_url) }
+    $cpu = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-x64\.zip$" } | Select-Object -First 1
+    if ($cpu) { return @($cpu.browser_download_url) }
+    return @()
+}
+
 function Resolve-ReleaseTagFallback {
-    $urls = @(
-        "https://github.com/ggml-org/llama.cpp/releases/latest",
-        "https://ghfast.top/https://github.com/ggml-org/llama.cpp/releases/latest"
+    # Scan the releases page (official + China mirrors) for the newest `bNNNN` binary build tag.
+    $pages = @(
+        "https://github.com/ggml-org/llama.cpp/releases",
+        "https://ghfast.top/https://github.com/ggml-org/llama.cpp/releases",
+        "https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases"
     )
-    foreach ($u in $urls) {
+    foreach ($u in $pages) {
         try {
-            $req = [System.Net.HttpWebRequest]::Create($u)
-            $req.Method = "HEAD"
-            $req.AllowAutoRedirect = $true
-            $req.Timeout = 15000
-            $req.UserAgent = "Freefall-Setup"
-            $resp = $req.GetResponse()
-            try {
-                $finalUri = $resp.ResponseUri.AbsoluteUri
-                if ($finalUri -match "/releases/tag/(b\d+)") {
-                    return $Matches[1]
-                }
-            } finally { $resp.Close() }
+            $html = Invoke-WebRequest -Uri $u -Headers @{ "User-Agent" = "Freefall-Setup" } -UseBasicParsing -TimeoutSec 15
+            if ($html.Content -match "/releases/tag/(b\d{4,6})") {
+                return $Matches[1]
+            }
         } catch {}
     }
-    return $null
+    Write-WarnLine "GitHub release index unavailable; using pinned verified release tag $FALLBACK_LLAMA_TAG."
+    return $FALLBACK_LLAMA_TAG
 }
 
 function Resolve-LatestLlamaAssets([string]$kind) {
-    $apiUrl = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+    # Query recent releases (not `/releases/latest`, which can point to a non-binary tag like v1.2.0).
+    $apiUrl = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
     try {
-        $resp = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Freefall-Setup" } -TimeoutSec 20
-        $assets = @($resp.assets)
-        if ($kind -eq "cuda") {
-            # Prefer CUDA 12.4 x64 build + exact matching cudart runtime DLL pack.
-            $main = $assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-12\.4-x64\.zip$" } | Select-Object -First 1
-            if (-not $main) {
-                $main = $assets | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-(\d+\.\d+)-x64\.zip$" } | Select-Object -First 1
-            }
-            if ($main) {
-                $urls = @($main.browser_download_url)
-                if ($main.name -match "bin-win-cuda-(\d+\.\d+)-x64\.zip$") {
-                    $verEsc = [Regex]::Escape($Matches[1])
-                    $cudart = $assets | Where-Object { $_.name -match "^cudart-llama-bin-win-cuda-$verEsc-x64\.zip$" } | Select-Object -First 1
-                    if ($cudart) { $urls += $cudart.browser_download_url }
-                }
-                return $urls
+        $releases = @(Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Freefall-Setup" } -TimeoutSec 20)
+        foreach ($rel in $releases) {
+            if ($rel.draft) { continue }
+            $picked = @(Pick-AssetsFromRelease $rel.assets $kind)
+            if ($picked.Count -gt 0) {
+                Write-Ok "Resolved release $($rel.tag_name) ($($picked.Count) archive(s))"
+                return $picked
             }
         }
-        $vk = $assets | Where-Object { $_.name -match "^llama-.*-bin-win-vulkan-x64\.zip$" } | Select-Object -First 1
-        if ($vk) { return @($vk.browser_download_url) }
-        $cpu = $assets | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-x64\.zip$" } | Select-Object -First 1
-        if ($cpu) { return @($cpu.browser_download_url) }
+        Write-WarnLine "No Windows binary assets found in recent GitHub API releases; falling back to build tag probe..."
     } catch {
         Write-WarnLine "GitHub API release query failed: $($_.Exception.Message)"
     }
 
-    # Fallback when api.github.com is rate-limited or unreachable: probe latest tag redirect.
     $tag = Resolve-ReleaseTagFallback
     if ($tag) {
         $base = "https://github.com/ggml-org/llama.cpp/releases/download/$tag"

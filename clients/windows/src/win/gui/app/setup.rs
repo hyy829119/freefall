@@ -633,28 +633,39 @@ impl App {
         }
     }
 
-    pub(super) fn stop_brain(&mut self) {
-        if let Some(mut child) = self.brain.take() {
-            // Closing stdin lets the brain exit through its cleanup and delete
-            // ~/.freefall/control-<port>.json (#1476); kill only if it hangs,
-            // and bound the wait so quit never blocks indefinitely (#1559).
-            drop(child.stdin.take());
-            let grace = Instant::now() + Duration::from_secs(2);
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < grace {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
+    /// Close the brain's stdin immediately so it begins graceful cleanup in parallel
+    /// with the rest of app shutdown; pair with [`Self::finish_stop_brain`].
+    pub(super) fn begin_stop_brain(&mut self) -> Option<(std::process::Child, Instant)> {
         self.brain_started = None;
         self.brain_fingerprint = None;
         self.brain_secrets.clear();
         self.brain_token = None;
+        let mut child = self.brain.take()?;
+        drop(child.stdin.take());
+        Some((child, Instant::now()))
+    }
+
+    pub(super) fn finish_stop_brain(mut child: std::process::Child, closed_at: Instant, grace: Duration) {
+        let deadline = closed_at + grace;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+            let kill_deadline = Instant::now() + Duration::from_millis(500);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < kill_deadline {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    }
+
+    pub(super) fn stop_brain(&mut self) {
+        if let Some((child, closed_at)) = self.begin_stop_brain() {
+            // Closing stdin lets the brain exit through its cleanup and delete
+            // ~/.freefall/control-<port>.json (#1476); kill only if it hangs,
+            // and bound the wait so quit never blocks indefinitely (#1559).
+            Self::finish_stop_brain(child, closed_at, Duration::from_secs(2));
+        }
     }
 
     /// Where a session goes and with which owner token. The brain the app

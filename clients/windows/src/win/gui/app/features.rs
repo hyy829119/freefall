@@ -1506,13 +1506,18 @@ impl App {
         }
     }
 
-    pub(super) fn cancel_speech_download(&mut self) {
+    /// Terminate any active speech model download/import during app shutdown without spawning a refresh.
+    pub(super) fn stop_speech_download(&mut self) {
         self.speech_job_id = self.speech_job_id.wrapping_add(1);
         if let Some(mut ch) = self.speech_child.take() {
             let _ = ch.kill();
             let _ = ch.wait();
         }
         self.speech_install.cancel();
+    }
+
+    pub(super) fn cancel_speech_download(&mut self) {
+        self.stop_speech_download();
         self.refresh_speech_models();
     }
 

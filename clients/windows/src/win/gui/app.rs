@@ -335,7 +335,7 @@ pub fn run() -> i32 {
         }
     }
     APP.with(|a| {
-        if let Some(app) = a.borrow_mut().as_mut() {
+        if let Some(mut app) = a.borrow_mut().take() {
             app.shutdown();
         }
     });
@@ -2596,26 +2596,43 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        // 1. Hide every visible window and remove the tray icon FIRST (< 1 ms) so exit
+        // feels instant and never leaves frozen UI frames on screen while children unwind.
         self.stop.store(true, Ordering::SeqCst);
+        self.top_bar.visible = false;
+        self.draw_overlay = None;
+        // SAFETY: hiding our own windows, stopping our timer, and removing our tray icon.
+        unsafe {
+            let _ = KillTimer(Some(self.popover), TIMER_FRAME);
+            let _ = ShowWindow(self.popover, SW_HIDE);
+            let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
+            let _ = ShowWindow(self.companion.hwnd, SW_HIDE);
+            for pg in &self.pages {
+                let _ = ShowWindow(pg.hwnd, SW_HIDE);
+            }
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
+        }
+
+        // 2. Kick off async/child shutdowns immediately so brain cleanup runs in parallel
+        // with local audio, history, hook, and GDI teardown.
+        let brain_pending = self.begin_stop_brain();
         self.stop_mic_test_if_recording();
         self.reset_session();
         self.mic = None;
-        self.speaker.shutdown();
         self.voice_player.shutdown();
-        self.cancel_speech_download();
+        self.stop_speech_download();
         self.stop_grounding_download();
-        self.draw_overlay = None;
+        self.store.save_history(&self.model.history);
         self.unregister_shortcuts();
         for i in 0..self.pages.len() {
             self.destroy_fields(i);
         }
-        // SAFETY: clean up hooks, subclasses, tray icon, icons, and GDI objects owned by this app.
+        // SAFETY: clean up hooks, subclasses, icons, windows, and GDI objects owned by this app.
         unsafe {
             let _ = RemoveWindowSubclass(self.edit, Some(edit_proc), 1);
             if !self.win_event_hook.is_invalid() {
                 let _ = UnhookWinEvent(self.win_event_hook);
             }
-            let _ = Shell_NotifyIconW(NIM_DELETE, &self.tray_data());
             if let Some(icon) = self.tray_icon.take() {
                 let _ = DestroyIcon(icon);
             }
@@ -2631,11 +2648,19 @@ impl App {
             if !self.edit_font.is_invalid() {
                 let _ = DeleteObject(self.edit_font.into());
             }
+            for pg in &self.pages {
+                let _ = DestroyWindow(pg.hwnd);
+            }
+            let _ = DestroyWindow(self.companion.hwnd);
             let _ = DestroyWindow(self.top_bar.hwnd);
+            let _ = DestroyWindow(self.popover);
         }
-        self.stop_brain();
+        self.pages.clear();
         self.free_brushes();
-        self.store.save_history(&self.model.history);
+        self.speaker.shutdown_fast();
+        if let Some((child, closed_at)) = brain_pending {
+            Self::finish_stop_brain(child, closed_at, Duration::from_millis(600));
+        }
     }
 }
 
