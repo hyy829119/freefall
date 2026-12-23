@@ -221,6 +221,11 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     assert "setlocal EnableDelayedExpansion" in body and 'set "TASK=!TASK:"=!"' in body
     assert '"!CLIENT!" --text "!TASK!"' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    # Public #1826: explain Smart App Control / Code Integrity blocks instead of suggesting reinstall.
+    for code in ("1073751882", "-1073740760", "4551"):
+        assert f'if "%CODE%"=="{code}" goto smart_app_control' in body
+    assert "Smart App Control" in START and "CodeIntegrity" in START and "3077" in START
+    assert "Reinstalling Freefall will not" in START
 
 
 _FAKE_CLIENT = r"""@echo off
@@ -296,6 +301,9 @@ def test_the_launcher_stops_when_the_client_fails_and_never_says_ready(tmp_path)
     stopped(run([], client=False), "client is missing", client)
     stopped(run([2]), "code 2:", client)
     stopped(run([-1073741515]), "code -1073741515:", client)
+    stopped(run([1073751882]), "code 1073751882:", "Smart App Control", "CodeIntegrity", client)
+    stopped(run([-1073740760]), "code -1073740760:", "Smart App Control", "CodeIntegrity", client)
+    stopped(run([4551]), "code 4551:", "Smart App Control", "CodeIntegrity", client)
     # Another Freefall's brain answers and serves only its own Freefall (exit 3):
     # say so at once instead of starting a brain that cannot get the port.
     stopped(run([3]), "Freefall is already running", '"Freefall brain" window')

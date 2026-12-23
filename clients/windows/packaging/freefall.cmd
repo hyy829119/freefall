@@ -80,7 +80,20 @@ goto stop
 :client_failed
 echo Freefall cannot start: the Windows client exited with code %CODE%:
 echo   "%CLIENT%"
+rem 1073751882, -1073740760 (0xC0000428 STATUS_INVALID_IMAGE_HASH) and 4551
+rem (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION): Smart App Control / WDAC (#1826).
+if "%CODE%"=="1073751882" goto smart_app_control
+if "%CODE%"=="-1073740760" goto smart_app_control
+if "%CODE%"=="4551" goto smart_app_control
 echo Run that file in a terminal to see the error, or reinstall Freefall.
+goto stop
+
+:smart_app_control
+echo Windows Application Control / Smart App Control blocked this unsigned
+echo preview executable (exit code %CODE%). Reinstalling Freefall will not
+echo fix this, and Smart App Control has no per-app override.
+echo Check Event Viewer ^> Applications and Services Logs ^> Microsoft ^>
+echo Windows ^> CodeIntegrity ^> Operational (Events 3077 / 3033).
 goto stop
 
 :missing
