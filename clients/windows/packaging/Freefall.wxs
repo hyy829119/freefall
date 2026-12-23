@@ -29,8 +29,9 @@
     <Property Id="ARPPRODUCTICON" Value="FreefallIcon" />
 
     <!-- Apps and features: links. No Modify button (there is one feature):
-         WixUI_Minimal below sets ARPNOMODIFY itself, and setting it here too
-         fails the build (WIX0091, duplicate property). -->
+         WixUI_InstallDir below sets ARPNOMODIFY itself (and WIXUI_INSTALLDIR
+         from InstallDirectory), and setting either here too fails the build
+         (WIX0091, duplicate property). -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/walidboulanouar/freefall" />
     <Property Id="ARPHELPLINK" Value="https://github.com/walidboulanouar/freefall/issues" />
 
@@ -89,9 +90,9 @@
       <ComponentRef Id="DesktopShortcut" />
     </Feature>
 
-    <!-- License, progress and a last page. The last page names the folder,
-         set at run time so [INSTALLFOLDER] is the real one. -->
-    <ui:WixUI Id="WixUI_Minimal" />
+    <!-- Welcome, license, install directory picker (defaults to Program Files\Freefall,
+         #2357), progress and a last page that names [INSTALLFOLDER] at run time. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT"
                  Value="Freefall is installed in [INSTALLFOLDER]. Start it from the Desktop icon or Start menu: Freefall."
