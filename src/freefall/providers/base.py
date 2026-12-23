@@ -238,6 +238,8 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    reasoning_chars: int = 0
     # True when the reply stopped at the output token limit mid-line: the
     # parser's leftover buffer is a different command from what the model
     # meant, so the brain drops it instead of flushing.

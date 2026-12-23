@@ -2640,6 +2640,20 @@ class Brain:
                         "Your retry ended before repeating the unfinished line. That line did not run. "
                         "Look at the new screenshot and plan from there."
                     )
+                elif not guard.text.strip() and not self._stopping():
+                    # A stream of role, usage, or reasoning-only events can end normally.
+                    # Sending the screen again with command feedback would waste a turn (#2895).
+                    pt = getattr(self.provider, "timing", None)
+                    r_chars = getattr(pt, "reasoning_chars", 0) or 0
+                    r_tokens = getattr(pt, "reasoning_tokens", None)
+                    if r_chars > 0 or (isinstance(r_tokens, int) and r_tokens > 0):
+                        spent = f"{r_tokens} reasoning tokens" if r_tokens else f"{r_chars} reasoning chars"
+                        limit_note = " (hit max_tokens)" if getattr(pt, "truncated", False) else ""
+                        raise ProviderError(
+                            f"the planner spent {spent}{limit_note} without emitting any command lines; "
+                            'try reasoning_effort = "none" or raise max_tokens'
+                        )
+                    raise ProviderError("the planner returned no text")
                 elif getattr(getattr(self.provider, "timing", None), "truncated", False):
                     # The reply hit the output limit mid-line: what is left in
                     # the buffer is a different command from the one the model

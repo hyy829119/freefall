@@ -192,15 +192,22 @@ class OpenAICompatibleProvider:
                         self.timing.mark_stop(choice.get("finish_reason"))
                         if choice.get("finish_reason") in ("length", "max_tokens"):
                             self.timing.truncated = True
-                        text = (choice.get("delta") or {}).get("content")
+                        delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                        if isinstance(reasoning, str) and reasoning:
+                            self.timing.reasoning_chars += len(reasoning)
+                        text = delta.get("content")
                         if text:
                             yielded = True
                             self.timing.mark_token()
                             yield text
                     usage = ev.get("usage")
-                    if usage:
+                    if isinstance(usage, dict):
                         self.timing.input_tokens = usage.get("prompt_tokens")
                         self.timing.output_tokens = usage.get("completion_tokens")
+                        details = usage.get("completion_tokens_details")
+                        if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
+                            self.timing.reasoning_tokens = details["reasoning_tokens"]
                 self.timing.mark_done()
                 return
             except ProviderError as exc:
