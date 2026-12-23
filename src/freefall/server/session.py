@@ -1753,13 +1753,20 @@ class Session:
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
-                return dict(
+                out = dict(
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
                     mode=self.mode,
                     tasks=await self.call("tasks"),
                 )
+                if self.target_app and not self.local:
+                    table = await self.elements.wait_for(f.seq, f.width, f.height)
+                    if self.frames_held is not None:
+                        raise ValueError(self.held_message())
+                    if table is not None:
+                        out["elements"] = table.lines()
+                return out
             case "tasks":
                 return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":
