@@ -41,6 +41,7 @@ Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+  In type "text", write \\\\ for a literal backslash (e.g. type "C:\\\\temp\\\\notes.txt") so \\n and \\t stay text instead of Return or Tab.
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
