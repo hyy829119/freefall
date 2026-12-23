@@ -53,7 +53,7 @@ click X Y [left|right|middle] [xN]
 double X Y
 drag X1 Y1 X2 Y2
 scroll X Y DX DY          (DY > 0 scrolls down by about DY pixels)
-type "text"               (types into the focused field; \\n for newline)
+type "text"               (types into the focused field; \\n for newline, \\\\ for a literal backslash, e.g. type "C:\\\\temp\\\\notes.txt")
 press KEY[+KEY]           (e.g. press {modifier}+l, press return, press {modifier}+shift+t)
 hold KEY | release KEY    (modifiers only, release what you hold)
 hold mouse [left|right|middle] | release mouse   (press or release a button at the pointer; move while held drags)

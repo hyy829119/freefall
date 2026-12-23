@@ -58,6 +58,7 @@ Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
     type "text"        press enter         press {modifier}+a       wait 300
+  In type "text", write \\ for a literal backslash (e.g. type "C:\\temp\\notes.txt") so \n and \t stay text instead of Return or Tab.
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   In a quoted type command, use \\ for a literal backslash, \n for a newline and \t for a tab.
   To type {_EXAMPLE_PATH}, pass these JSON arguments to act:
