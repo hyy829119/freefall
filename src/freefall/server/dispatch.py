@@ -371,7 +371,18 @@ RECOVERY_HINTS = {
     "background_focus": "focusing that element would bring its app to the front, which Background mode never "
     "does. Click it by its position, or type into it with type #N; if it really needs focus, say so with say "
     "and ask the user to switch to Drive mode.",
+    "uia": "the UI Automation action failed because that control changed or did not accept it. Check the fresh "
+    "screenshot and updated #N element list, or click its coordinates instead.",
 }
+_RECOVERABLE_BAD_COMMAND = (
+    "element takes no text",
+    "element has no",
+    "not an element",
+)
+_ELEMENT_CAPABILITY_HINT = (
+    "that element does not accept that action. Check the fresh screenshot and updated #N element list for an "
+    "editable or clickable control, or click its coordinates instead."
+)
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
 
@@ -387,7 +398,15 @@ def recoverable(error, mode):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code, _, detail = error.partition(":")
+    code = code.strip()
+    if hint := RECOVERY_HINTS.get(code):
+        return hint
+    if code == "bad_command":
+        lower = detail.strip().lower()
+        if any(phrase in lower for phrase in _RECOVERABLE_BAD_COMMAND):
+            return _ELEMENT_CAPABILITY_HINT
+    return None
 
 
 def stop_reason(cmd: Command, extra: dict) -> str:
@@ -593,12 +612,24 @@ class SessionBrain(Brain):
             ):
                 await self._replan_refused_insert(frame)
             elif error == "stale_target":
-                if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
+                fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 5)
+                if not fresh:
                     self.killswitch.trigger("no fresh frame")
+                else:
+                    if "ax.elements" in s.capabilities:
+                        await s.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=1.0)
+                    self.feedback.append(
+                        f"{cmd.raw} did not run (stale_target): the UI changed and element #N numbers were "
+                        "refreshed; check the new screenshot and updated element list before trying again."
+                    )
             elif (hint := recoverable(error, mode)) and self._recoveries < MAX_RECOVERIES:
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1
+                if error.startswith(("uia:", "bad_command:")):
+                    fresh = await s.ring.wait_for(lambda f: f.seq > frame.seq, 1.0)
+                    if fresh and "ax.elements" in s.capabilities:
+                        await s.elements.wait_for(fresh.seq, fresh.width, fresh.height, timeout=0.5)
                 self.feedback.append(f"{cmd.raw} did not run ({error.split(':')[0]}): {hint}")
             else:
                 self.killswitch.trigger(stop_reason(cmd, timing.extra))
