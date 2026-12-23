@@ -48,6 +48,7 @@ from ..open_links import SCHEME
 from ..providers.base import (
     Message,
     Provider,
+    ProviderError,
     blip_delay,
     certificate_failure,
     next_step,
@@ -1303,7 +1304,7 @@ class Brain:
             and self._pointer_at is not None
         ):
             out.append(self._hit(*self._pointer_at))
-        elif focus_key or (v == "type" and any(c in a["text"] for c in " \n\r")):
+        elif focus_key or v == "type":
             used_carried_focus = self._focus_from_client and self._focus is not None
             out += self._focused()
         targets = [e for e in out if e]

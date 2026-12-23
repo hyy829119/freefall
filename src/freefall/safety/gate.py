@@ -1188,6 +1188,9 @@ class SafetyGate:
         if under and (risky(under) or (typing and sensitive_floor(under))):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):
+            role = f"{el.get('role') or ''} {el.get('subrole') or ''}".lower()
+            if typing and ("password" in role or "secure" in role):
+                return f"target is {element_describe(el) or 'password_field'}"
             names = element_names(el)
             if any(risky(n) or (typing and sensitive_floor(n)) for n in names):
                 return f"target is {element_describe(el)}"
@@ -1384,6 +1387,10 @@ class SafetyGate:
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.
                 return Verdict("confirm", closes, v.risk, v.decision_ms, v.backend)
+            low_reason = v.reason.lower()
+            if "password_field" in low_reason or "axsecuretextfield" in low_reason:
+                # Password / secure fields always ask even with confirmations off.
+                return v
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
         return v
 

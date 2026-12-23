@@ -471,14 +471,17 @@ def test_windows_background_replans_only_a_refused_insert(monkeypatch, error):
             )
             await ws.send(frame(18, "red"))
             await send(ws, "ax.elements", **payload(dict(FIELD, n=2, placeholder="New field"), seq=18, table="t2"))
-            if error != "bad_command: element takes no text":
+            if error == "bad_command: the field is read-only":
                 await until(ws, "task.updated", state="stopped")
                 assert len(planner.calls) == 1
                 return
             second = (await until(ws, "computer.commands"))["cmds"][0]
             assert second["line"] == 'type #2 "hello"' and second["element"]["table"] == "t2"
             feedback = planner.calls[1]["messages"][-1].content
-            assert "New field" in feedback and "editable field" in feedback
+            if error == "bad_command: element takes no text":
+                assert "New field" in feedback and "editable field" in feedback
+            else:
+                assert "UI Automation action failed" in feedback
             await ack(ws, second)
             last = (await until(ws, "computer.commands"))["cmds"][0]
             assert last["line"] == 'done "filled"'

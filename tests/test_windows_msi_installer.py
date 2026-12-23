@@ -790,13 +790,10 @@ def test_gui_app_embeds_require_administrator_uac_manifest():
     manifest_text = manifest_path.read_text(encoding="utf-8")
     root = ET.fromstring(manifest_text)
     v3 = "{urn:schemas-microsoft-com:asm.v3}"
-    levels = [
-        (el.get("level"), el.get("uiAccess"))
-        for el in root.iter(f"{v3}requestedExecutionLevel")
-    ]
+    levels = [(el.get("level"), el.get("uiAccess")) for el in root.iter(f"{v3}requestedExecutionLevel")]
     assert levels == [("requireAdministrator", "false")]
     assert "PerMonitorV2" in manifest_text
-    assert 'freefall-app.manifest' in SCRIPT
+    assert "freefall-app.manifest" in SCRIPT
     assert '"-outputresource:$StagedApp;#1"' in SCRIPT
     assert '"-inputresource:$StagedApp;#1"' in SCRIPT
     assert 'level="requireAdministrator"' in SCRIPT

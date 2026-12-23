@@ -44,7 +44,8 @@ def _missing_encoding_sites(directory: Path) -> list[str]:
                 if (
                     isinstance(fn, ast.Attribute)
                     and isinstance(fn.value, ast.Name)
-                    and fn.value.id in (
+                    and fn.value.id
+                    in (
                         "Image",
                         "os",
                         "webbrowser",
