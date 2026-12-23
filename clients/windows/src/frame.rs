@@ -450,6 +450,40 @@ const ACCESS_DENIED_CHECKLIST: &str = "Check Settings > Privacy & security \
      endpoint/antivirus screen-capture protection, or whether Freefall was launched \
      from a restricted/RDP session";
 
+/// True when a Windows.Graphics.Capture error indicates `E_INVALIDARG`
+/// (`0x80070057`), which Windows 10 22H2 returns from `CreateForWindow` for
+/// secondary tool windows, owned popups, and IME overlays (#2538).
+pub fn is_invalid_arg_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("0x80070057")
+        || lower.contains("e_invalidarg")
+        || lower.contains("parameter is incorrect")
+        || msg.contains("参数错误")
+}
+
+/// Decide the outcome of a Private-mode per-window capture loop (#2538).
+///
+/// Skipping an uncapturable secondary/popup window that rejected
+/// `CreateForWindow` with `E_INVALIDARG` (`0x80070057`) is allowed only when
+/// at least one other window belonging to the bound target was captured.
+/// When zero windows were captured, Private mode always fails closed with the
+/// real error and never falls back to full-screen capture.
+pub fn private_capture_error(
+    captured_layers: usize,
+    skipped_invalid_arg: usize,
+    last_invalid_arg: Option<String>,
+) -> Result<(), String> {
+    if captured_layers > 0 {
+        return Ok(());
+    }
+    if skipped_invalid_arg > 0
+        && let Some(err) = last_invalid_arg
+    {
+        return Err(err);
+    }
+    Err("capture: no window of the target app on screen".into())
+}
+
 fn wgc_unavailable_detail(session: Option<u32>, supported: &Result<bool, String>) -> Option<String> {
     if session == Some(0) {
         return Some(
@@ -1383,5 +1417,31 @@ mod tests {
             let e = select_capture_backend_with_consent(mode, Some(1), Ok(()), Ok(false), true).unwrap_err();
             assert!(e.contains("--capture=dxgi/gdi is full screen only"), "{mode:?}: {e}");
         }
+    }
+
+    #[test]
+    fn private_capture_skips_0x80070057_secondary_windows_only_when_main_window_captures() {
+        let zh_err = "capture: window item: 参数错误。 (0x80070057)";
+        let en_err = "capture: window item: The parameter is incorrect. (0x80070057)";
+        let denied_err = "capture: window item: Access is denied. (0x80070005)";
+
+        assert!(is_invalid_arg_error(zh_err));
+        assert!(is_invalid_arg_error(en_err));
+        assert!(!is_invalid_arg_error(denied_err));
+
+        // Main window captured + uncapturable popup skipped -> succeeds.
+        assert_eq!(private_capture_error(1, 1, Some(zh_err.into())), Ok(()));
+
+        // Every window failed with 0x80070057 -> fails closed with the real error.
+        assert_eq!(
+            private_capture_error(0, 1, Some(zh_err.into())),
+            Err(zh_err.to_string())
+        );
+
+        // No windows captured and no invalid-arg skips -> standard no-window error.
+        assert_eq!(
+            private_capture_error(0, 0, None),
+            Err("capture: no window of the target app on screen".to_string())
+        );
     }
 }

@@ -1336,30 +1336,42 @@ impl WinCapture {
         // its stream's image, which compositing borrows below without cloning.
         let mut checked: HashMap<isize, bool> = HashMap::new();
         let mut layers_meta: Vec<(isize, [f64; 4], [f64; 4])> = Vec::with_capacity(wanted.len());
+        let mut skipped_invalid_arg: usize = 0;
+        let mut last_invalid_arg: Option<String> = None;
         let mut changed = false;
         for (hwnd, rect, part) in wanted {
             let owned = match checked.get(&hwnd) {
                 Some(&owned) => owned,
-                None => {
-                    changed |= Self::window_stream(d3d, streams, hwnd)
-                        .map_err(|why| frame::annotate_wgc_runtime_error(why, true))?
-                        .1;
-                    let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
-                    let owned = pid == target.pid && probe::start_time(pid) == Some(target.start_time);
-                    if !owned {
-                        streams.remove(&hwnd);
+                None => match Self::window_stream(d3d, streams, hwnd) {
+                    Ok((_, win_changed)) => {
+                        changed |= win_changed;
+                        let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
+                        let owned = pid == target.pid && probe::start_time(pid) == Some(target.start_time);
+                        if !owned {
+                            streams.remove(&hwnd);
+                        }
+                        checked.insert(hwnd, owned);
+                        owned
                     }
-                    checked.insert(hwnd, owned);
-                    owned
-                }
+                    Err(why) if frame::is_invalid_arg_error(&why) => {
+                        // Windows 10 22H2 rejects CreateForWindow with 0x80070057 for
+                        // secondary tool windows, owned popups, and IME overlays (#2538).
+                        // Skip only those so the target's main window still captures;
+                        // if zero target windows succeed, private_capture_error fails closed.
+                        streams.remove(&hwnd);
+                        checked.insert(hwnd, false);
+                        skipped_invalid_arg += 1;
+                        last_invalid_arg = Some(frame::annotate_wgc_runtime_error(why, true));
+                        false
+                    }
+                    Err(why) => return Err(frame::annotate_wgc_runtime_error(why, true)),
+                },
             };
             if owned {
                 layers_meta.push((hwnd, rect, part));
             }
         }
-        if layers_meta.is_empty() {
-            return Err("capture: no window of the target app on screen".into());
-        }
+        frame::private_capture_error(layers_meta.len(), skipped_invalid_arg, last_invalid_arg)?;
         let key = GrabKey::Private {
             target,
             region: plan.region,
