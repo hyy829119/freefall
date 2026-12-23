@@ -548,10 +548,32 @@ def doctor_notes(cfg: Config) -> list[str]:
 def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     """(status line, fix or None) for the pointer lane. Sends no frames."""
     if not cfg.pointer or cfg.pointer.strip().lower() in ("off", "none"):
-        return "off (optional: FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)", None
-    from .point import PointerError, pointer_url
+        return (
+            "off (optional: FREEFALL_POINTER=grounding:<provider:model> or "
+            "FREEFALL_POINTER=dexter and FREEFALL_DEXTER_URL=ws://host:port/ws)",
+            None,
+        )
+    from .point import PointerError, grounding_spec, pointer_url
     from .point.dexter import cleartext_remote
     from .point.dexter import probe as dexter_probe
+
+    vendor, _ = split_spec(cfg.pointer)
+    if vendor == "grounding":
+        try:
+            target = grounding_spec(cfg.pointer, cfg)
+        except PointerError as exc:
+            return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
+        key_vendor = _key_vendor(target)
+        if key_vendor is not None and cfg.api_key(key_vendor) is None:
+            env = (cfg.key_envs.get(key_vendor) or [KEY_ENV_FOR.get(key_vendor, f"{key_vendor.upper()}_API_KEY")])[0]
+            return (
+                f"MISCONFIGURED: {target} needs {env}",
+                f"The grounding pointer {target} needs {env}, or switch to a local grounding server "
+                "(for example FREEFALL_POINTER=grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B).",
+            )
+        space = cfg.pointer_grounding_space
+        refine = ", coarse-to-fine crop refine on" if cfg.pointer_grounding_refine else ""
+        return f"grounding ok, {target} (space={space}{refine}). Sends frames only on `point` calls.", None
 
     try:
         url = pointer_url(cfg.pointer, cfg)
@@ -904,6 +926,11 @@ async def _run_async(args, cfg: Config) -> int:
     from .act.ax import element_chain
     from .act.focus import make_front_app
     from .act.win_focus import read_windows_focus
+    from .point import get_pointer, pointer_requires_private
+
+    cli_pointer = None
+    if cfg.pointer and not pointer_requires_private(cfg.pointer):
+        cli_pointer = get_pointer(cfg.pointer, cfg)
 
     brain = Brain(
         provider=provider,
@@ -916,6 +943,7 @@ async def _run_async(args, cfg: Config) -> int:
         tasks=tasks,
         killswitch=killswitch,
         printer=out,
+        pointer=cli_pointer,
         cursor=cursor_position,
         ax_chain=None if sys.platform == "win32" else element_chain,
         # Keyboard lines after a terminal confirmation go back to the target

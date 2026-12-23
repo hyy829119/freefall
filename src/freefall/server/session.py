@@ -1107,13 +1107,17 @@ class Session:
         return bool(self.target_app) and self.capture_mode == "app" and not self.local
 
     def pointer(self):
-        """The pointer lane, only for a remote client capturing one target app
-        (Private mode). Screen capture and local sessions never get one.
-        """
-        if not self.cfg.pointer or not self.private_capture:
-            return None
-        from ..point import get_pointer
+        """The pointer lane.
 
+        Dexter only accepts Private-mode target-app capture; grounding vision
+        models work in both Private mode and full-screen sessions.
+        """
+        if not self.cfg.pointer or self.cfg.pointer.strip().lower() in ("off", "none"):
+            return None
+        from ..point import get_pointer, pointer_requires_private
+
+        if pointer_requires_private(self.cfg.pointer) and not self.private_capture:
+            return None
         return get_pointer(self.cfg.pointer, self.cfg)
 
     def brain(self, provider=None, decider=None, planning=False, model=None, mode=None):

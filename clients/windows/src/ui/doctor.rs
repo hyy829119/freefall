@@ -530,7 +530,10 @@ mod tests {
             nvidia_gpu_hint: None,
             local_actions_count: 0,
         });
-        let raw_log = r"2026-12-23 loaded C:\Users\secretalice\AppData\Freefall key=sk-1234567890abcdef99999";
+        let raw_log = concat!(
+            "2026-12-23 loaded C:",
+            "\\Users\\secretalice\\AppData\\Freefall key=sk-1234567890abcdef99999"
+        );
         let path = export_redacted_bundle(&dir, &report, &Settings::default(), raw_log, 123456).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("secretalice"));

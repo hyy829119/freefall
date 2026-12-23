@@ -859,15 +859,15 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 _NORM1000_MODEL = re.compile(
     r"^(?:qwen(?:3(?:[._-]?vl(?:$|[:._-])|[._-]?omni(?:$|[:._-])|[._](?:[5-9]|[1-9]\d+)(?:$|[^0-9]))"
-    r"|4(?:$|[:._-]))|(?:.+[_-])?ui[_-]?tars(?:$|[:._-]))"
+    r"|4(?:$|[:._-]))|(?:.+[_-])?ui[_-]?tars(?:$|[:._-])|(?:holo-?3(?:\.\d+)?|openskydive|os-?atlas)(?:$|[:._-]))"
 )
 
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
     model = model.strip().lower()
-    # Qwen3-VL, Qwen3.5+, Qwen3.8+, Qwen3-Omni, Qwen4, and UI-TARS models natively
-    # use 0-1000 normalized coordinates. Qwen2.5-VL and text-only qwen3:4b / qwen3-8b stay pixels.
+    # Qwen3-VL, Qwen3.5+, Qwen3.8+, Qwen3-Omni, Qwen4, Holo3, UI-TARS, OpenSkydive,
+    # and OS-Atlas natively use 0-1000 normalized coordinates. Qwen2.5-VL stays pixels.
     name = model.rsplit("/", 1)[-1].strip()
     if _NORM1000_MODEL.match(name):
         return NORM1000

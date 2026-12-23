@@ -2,12 +2,14 @@
 
 The planner (any provider) writes `point "Click the Search button"`. The brain
 hands the instruction to the configured pointer, which watches the target
-app's frames and returns ordinary command lines (move, click, double, drag,
-scroll). Each line goes through the safety gate and the client like any other.
+frame and returns ordinary command lines (move, click, double, drag, scroll).
+Each line goes through the safety gate and the client like any other.
 
-    pointer = ""                          off (default)
-    pointer = "dexter"                    dexter-server at FREEFALL_DEXTER_URL
-    pointer = "dexter:ws://host:8765/ws"  dexter-server at that URL
+    pointer = ""                                          off (default)
+    pointer = "dexter"                                    dexter-server at FREEFALL_DEXTER_URL
+    pointer = "dexter:ws://host:8765/ws"                  dexter-server at that URL
+    pointer = "grounding"                                 vision grounder from config `grounder`
+    pointer = "grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B"  dedicated GUI grounding provider
 """
 
 from __future__ import annotations
@@ -17,8 +19,19 @@ from typing import Protocol
 
 from ..config import Config, split_spec
 from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
+from .grounding import GroundingPointer
 
-__all__ = ["Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "guard_for"]
+__all__ = [
+    "Pointer",
+    "PointResult",
+    "PointerError",
+    "GroundingPointer",
+    "get_pointer",
+    "pointer_url",
+    "grounding_spec",
+    "pointer_requires_private",
+    "guard_for",
+]
 
 
 class Pointer(Protocol):
@@ -34,10 +47,18 @@ class Pointer(Protocol):
     ) -> PointResult: ...
 
 
+def pointer_requires_private(spec: str) -> bool:
+    """True for backends that only accept target-app Private capture (Dexter)."""
+    vendor, _ = split_spec(spec or "")
+    return vendor == "dexter"
+
+
 def pointer_url(spec: str, cfg: Config) -> str:
     vendor, rest = split_spec(spec)
     if vendor != "dexter":
-        raise PointerError(f"unknown pointer {spec!r} (use dexter or dexter:ws://host:port/ws)")
+        raise PointerError(
+            f"unknown pointer {spec!r} (use dexter, dexter:ws://host:port/ws, or grounding:<provider:model>)"
+        )
     url = rest or cfg.dexter_url
     if not url:
         raise PointerError("pointer dexter needs FREEFALL_DEXTER_URL (for example ws://127.0.0.1:8770/ws)")
@@ -48,6 +69,31 @@ def pointer_url(spec: str, cfg: Config) -> str:
             "127.0.0.1 port, or set FREEFALL_DEXTER_ALLOW_CLEARTEXT=1 on a network you trust"
         )
     return url
+
+
+def grounding_spec(spec: str, cfg: Config) -> str:
+    """Resolve and validate a `grounding` or `grounding:<vendor:model>` pointer spec."""
+    from ..providers import VENDORS
+
+    vendor, rest = split_spec(spec)
+    if vendor != "grounding":
+        raise PointerError(f"not a grounding pointer spec: {spec!r}")
+    target = (rest or cfg.grounder or "").strip()
+    if not target:
+        raise PointerError(
+            "pointer grounding needs a provider spec (for example "
+            "FREEFALL_POINTER=grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B, or set grounder in config)"
+        )
+    target_vendor, target_model = split_spec(target)
+    if VENDORS.get(target_vendor) is None:
+        raise PointerError(f"unknown provider vendor {target_vendor!r}; known: {', '.join(sorted(VENDORS))}")
+    if not target_model and target_vendor not in ("fake", "chatgpt", "codex"):
+        raise PointerError(f"provider spec {target!r} needs a model, e.g. {target_vendor}:<model>")
+    try:
+        cfg.base_url(target_vendor)
+    except ValueError as exc:
+        raise PointerError(str(exc)) from exc
+    return target
 
 
 def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
@@ -66,6 +112,23 @@ def guard_for(cfg: Config) -> Callable[[bytes], None] | None:
 def get_pointer(spec: str, cfg: Config) -> Pointer | None:
     if not spec or spec.strip().lower() in ("off", "none"):
         return None
+    vendor, _ = split_spec(spec)
+    if vendor == "grounding":
+        from ..providers import get_provider
+
+        target = grounding_spec(spec, cfg)
+        try:
+            provider = get_provider(target, cfg)
+        except Exception as exc:
+            raise PointerError(str(exc)) from exc
+        return GroundingPointer(
+            provider,
+            spec=target,
+            space=cfg.pointer_grounding_space,
+            max_seconds=cfg.pointer_max_seconds,
+            refine=cfg.pointer_grounding_refine,
+            guard=guard_for(cfg),
+        )
     from .. import __version__
 
     return DexterPointer(
