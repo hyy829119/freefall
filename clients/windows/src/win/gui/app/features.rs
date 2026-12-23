@@ -1594,10 +1594,7 @@ impl App {
         if !self.speech_install.begin_qwen_setup() {
             return;
         }
-        let script = std::env::current_exe()
-            .ok()
-            .and_then(|e| system::qwen_asr_setup_script(&e));
-        let Some(script) = script else {
+        let Some(script) = system::qwen_asr_setup_script() else {
             self.speech_install
                 .finish_qwen_setup(false, Some("Could not prepare the Qwen3-ASR setup script.".into()));
             return;
@@ -1606,19 +1603,10 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let ps_exe = std::env::var_os("SystemRoot")
-                .map(|r| {
-                    std::path::PathBuf::from(r)
-                        .join("System32")
-                        .join("WindowsPowerShell")
-                        .join("v1.0")
-                        .join("powershell.exe")
-                })
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+            let ps_exe = system::powershell_exe_path();
             let mut cmd = Command::new(&ps_exe);
             cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script)
+                .arg(script.path())
                 .creation_flags(CREATE_NEW_CONSOLE);
             if let Some(ref py) = base_python {
                 cmd.arg("-BasePython").arg(py);
@@ -1638,6 +1626,8 @@ impl App {
                 Ok(_) => (false, Some("Qwen3-ASR runtime setup did not finish.".into())),
                 Err(_) => (false, Some("Could not launch PowerShell for Qwen3-ASR setup.".into())),
             };
+            // Release read-share lock and delete the temporary embedded script after exit.
+            drop(script);
             let _ = tx.send(BgMsg::QwenSetupEnded { ok, error });
             // SAFETY: wakes UI thread on our own window.
             unsafe {
@@ -1894,10 +1884,7 @@ impl App {
         if !self.grounding_install.begin_setup() {
             return;
         }
-        let script = std::env::current_exe()
-            .ok()
-            .and_then(|e| system::llama_setup_script(&e));
-        let Some(script) = script else {
+        let Some(script) = system::llama_setup_script() else {
             self.grounding_install
                 .finish_setup(false, Some("Could not prepare the llama-server setup script.".into()));
             return;
@@ -1905,19 +1892,10 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let ps_exe = std::env::var_os("SystemRoot")
-                .map(|r| {
-                    std::path::PathBuf::from(r)
-                        .join("System32")
-                        .join("WindowsPowerShell")
-                        .join("v1.0")
-                        .join("powershell.exe")
-                })
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+            let ps_exe = system::powershell_exe_path();
             let mut cmd = Command::new(&ps_exe);
             cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(&script)
+                .arg(script.path())
                 .creation_flags(CREATE_NEW_CONSOLE);
             for account in brain::key_accounts() {
                 cmd.env_remove(account);
@@ -1936,6 +1914,8 @@ impl App {
                     Some("Could not launch PowerShell for llama-server setup.".into()),
                 ),
             };
+            // Release read-share lock and delete the temporary embedded script after exit.
+            drop(script);
             let _ = tx.send(BgMsg::LlamaSetupEnded { ok, error });
             // SAFETY: wakes UI thread on our own window.
             unsafe {

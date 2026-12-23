@@ -40,6 +40,9 @@ pub fn layout(m: &Model, p: &Palette, ms: &dyn Measure, now: f64, unix: i64) -> 
     if let Some(note) = m.update_note.as_deref() {
         y = update_notice(&mut s, m, p, ms, note, y + 6.0);
     }
+    if let Some(note) = m.uipi_note.as_deref().filter(|_| !m.running_as_admin) {
+        y = uipi_notice(&mut s, m, p, ms, note, y + 6.0);
+    }
     y = mode(&mut s, m, p, ms, y + 10.0) + 12.0;
     if let Some(a) = m.answer.as_deref() {
         s.hline(y, 0.0, WIDTH, p.hairline);
@@ -316,6 +319,39 @@ fn update_notice(s: &mut Scene, m: &Model, p: &Palette, ms: &dyn Measure, note: 
     );
     s.hit_area(dr.inset(-4.0, -4.0), Hit::DownloadUpdate);
     y + th
+}
+
+fn uipi_notice(s: &mut Scene, m: &Model, p: &Palette, ms: &dyn Measure, note: &str, y: f32) -> f32 {
+    let tw = INNER - 16.0;
+    let th = ms.height(note, Font::CAPTION, tw).ceil().max(15.0);
+    s.glyph(Glyph::Warning, PAD + 5.0, y + 7.5, 10.0, p.hold);
+    s.wrapped(Rect::new(PAD + 16.0, y, tw, th), note, Font::CAPTION, p.ink2);
+    let btn_y = y + th + 4.0;
+    let restart_w = ms.width("Restart as administrator", Font::CALLOUT).ceil() + 2.0;
+    let rr = Rect::new(PAD + 16.0, btn_y, restart_w, 16.0);
+    s.text(
+        rr,
+        "Restart as administrator",
+        Font::CALLOUT,
+        if m.hover == Some(Hit::RestartAsAdmin) {
+            p.canopy
+        } else {
+            p.sky
+        },
+        Align::Leading,
+    );
+    s.hit_area(rr.inset(-4.0, -4.0), Hit::RestartAsAdmin);
+    let later_w = ms.width("Later", Font::CALLOUT).ceil() + 2.0;
+    let lr = Rect::new(WIDTH - PAD - later_w, btn_y, later_w, 16.0);
+    s.text(
+        lr,
+        "Later",
+        Font::CALLOUT,
+        link_color(m, p, Hit::DismissUipiNotice),
+        Align::Trailing,
+    );
+    s.hit_area(lr.inset(-4.0, -4.0), Hit::DismissUipiNotice);
+    btn_y + 18.0
 }
 
 fn switch(s: &mut Scene, p: &Palette, x: f32, cy: f32, on: bool, h: Hit) {
@@ -795,5 +831,20 @@ mod tests {
         assert!(s.texts().contains(&"Use Gemini"));
         assert!(s.hits.iter().any(|(_, h)| *h == Hit::UseOffer));
         assert!(s.hits.iter().any(|(_, h)| *h == Hit::OtherModels));
+    }
+
+    #[test]
+    fn uipi_notice_offers_restart_as_administrator_when_not_elevated() {
+        let mut m = Model::new("Ctrl+Space", true, Vec::new());
+        m.running_as_admin = false;
+        m.uipi_note = Some("Taskmgr.exe runs as administrator and blocks input from standard Freefall".into());
+        let s = layout(&m, &Palette::light(), &Estimate, 0.0, 0);
+        assert!(s.texts().contains(&"Restart as administrator"));
+        assert!(s.hits.iter().any(|(_, h)| *h == Hit::RestartAsAdmin));
+        assert!(s.hits.iter().any(|(_, h)| *h == Hit::DismissUipiNotice));
+
+        m.running_as_admin = true;
+        let s_admin = layout(&m, &Palette::light(), &Estimate, 0.0, 0);
+        assert!(!s_admin.hits.iter().any(|(_, h)| *h == Hit::RestartAsAdmin));
     }
 }

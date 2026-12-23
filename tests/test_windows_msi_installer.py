@@ -785,17 +785,19 @@ def test_the_lock_tool_reads_and_writes_utf8():
         assert 'encoding="utf-8"' in call, call
 
 
-def test_gui_app_embeds_require_administrator_uac_manifest():
+def test_gui_app_embeds_as_invoker_uac_manifest():
     manifest_path = PKG / "freefall-app.manifest"
     manifest_text = manifest_path.read_text(encoding="utf-8")
     root = ET.fromstring(manifest_text)
     v3 = "{urn:schemas-microsoft-com:asm.v3}"
     levels = [(el.get("level"), el.get("uiAccess")) for el in root.iter(f"{v3}requestedExecutionLevel")]
-    assert levels == [("requireAdministrator", "false")]
+    assert levels == [("asInvoker", "false")]
+    assert "requireAdministrator" not in manifest_text
     assert "PerMonitorV2" in manifest_text
     assert "freefall-app.manifest" in SCRIPT
     assert '"-outputresource:$StagedApp;#1"' in SCRIPT
     assert '"-inputresource:$StagedApp;#1"' in SCRIPT
-    assert 'level="requireAdministrator"' in SCRIPT
+    assert '$ExecLevel.level -cne "asInvoker"' in SCRIPT
     assert "freefall-windows.exe;#1" not in SCRIPT, "CLI stays asInvoker so launchers and tests work without Error 740"
-    assert "requireAdministrator" in CHECK
+    assert 'level="asInvoker"' in CHECK
+    assert "must not request requireAdministrator" in CHECK

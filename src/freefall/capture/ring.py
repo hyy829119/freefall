@@ -34,7 +34,7 @@ class FrameRing:
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
             self._frames.append(frame)
-            if frame.meta.get("meta_received"):
+            if frame.meta_received or frame.meta.get("meta_received"):
                 self._saw_meta = True
             if frame.changed:
                 self.last_changed_t = frame.t
@@ -47,7 +47,7 @@ class FrameRing:
         """Wake readers after a kept frame changed in place (its metadata arrived
         after the pixels): a predicate may match it now without a new push."""
         with self._lock:
-            if not self._saw_meta and any(f.meta.get("meta_received") for f in self._frames):
+            if not self._saw_meta and any(f.meta_received or f.meta.get("meta_received") for f in self._frames):
                 self._saw_meta = True
             waiters = self._take_waiters()
         self._wake(waiters)
@@ -146,7 +146,7 @@ class FrameRing:
         def shows(f: Frame) -> bool:
             if not (f.changed and shows_after(f, t, client_t)):
                 return False
-            if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            if client_t is None or "captured" in f.meta or f.meta_received or f.meta.get("meta_received"):
                 return True
             if self._saw_meta:
                 # This client sends `media.frame.meta` separately after the

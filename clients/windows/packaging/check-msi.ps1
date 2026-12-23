@@ -94,10 +94,13 @@ try {
   }
   $InstalledAppBytes = [IO.File]::ReadAllBytes((Join-Path $InstallDir "bin\freefall-app.exe"))
   $InstalledAppText = [Text.Encoding]::ASCII.GetString($InstalledAppBytes)
-  if ($InstalledAppText -notmatch 'requestedExecutionLevel' -or $InstalledAppText -notmatch 'requireAdministrator') {
-    throw "installed bin\freefall-app.exe is missing its embedded requireAdministrator UAC manifest"
+  if ($InstalledAppText -match 'level="requireAdministrator"') {
+    throw "installed bin\freefall-app.exe must not request requireAdministrator"
   }
-  Write-Host "UAC manifest: bin\freefall-app.exe requests requireAdministrator"
+  if ($InstalledAppText -notmatch 'requestedExecutionLevel' -or $InstalledAppText -notmatch 'level="asInvoker"') {
+    throw "installed bin\freefall-app.exe is missing its embedded asInvoker UAC manifest"
+  }
+  Write-Host "UAC manifest: bin\freefall-app.exe requests asInvoker"
 
   # What a user types in a new CMD window finds both commands on PATH (public
   # #1105: freefall-brain.cmd was only in the install folder, not on PATH). A new

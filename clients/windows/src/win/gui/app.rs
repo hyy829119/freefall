@@ -99,6 +99,7 @@ const MENU_UPDATE: usize = 6;
 const MENU_CLEAR_DRAWINGS: usize = 7;
 const MENU_ONBOARDING: usize = 8;
 const MENU_TOP_BAR: usize = 9;
+const MENU_RESTART_ADMIN: usize = 10;
 const EM_SETSEL: u32 = 0x00B1;
 
 thread_local! {
@@ -115,6 +116,13 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+fn opt_str_hash(s: Option<&str>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 struct Companion {
@@ -305,6 +313,13 @@ struct App {
     doctor_summary: Option<String>,
     diagnostics_note: Option<String>,
     frames: u32,
+    frame_timer_ms: u32,
+    last_brain_poll: f64,
+    last_overlay_sync: f64,
+    last_top_bar_sync: f64,
+    last_perm_poll: f64,
+    last_cursor_pos: (i32, i32),
+    companion_settled: bool,
 }
 
 /// Run the app. Returns the process exit code.
@@ -313,14 +328,38 @@ pub fn run() -> i32 {
         eprintln!("{e}");
         return 1;
     }
+    let replace_pid = crate::brain::parse_replace_pid(std::env::args().skip(1));
+    let show_after_handoff = replace_pid.is_some();
     // SAFETY: Win32 setup on this thread; everything created here lives until exit.
     unsafe {
+        if let Some(old_pid) = replace_pid
+            && old_pid != std::process::id()
+            && FindWindowW(POPOVER_CLASS, None).is_ok_and(|h| win::probe::pid_of(h) == old_pid)
+        {
+            // Handoff from a standard instance restarting as administrator: wait
+            // until that outgoing Freefall process has fully exited (so its brain,
+            // hotkeys, tray icon, and popover window are all released cleanly).
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+            if let Ok(proc_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) {
+                let _ = WaitForSingleObject(proc_handle, 8_000);
+                let _ = CloseHandle(proc_handle);
+            }
+            for _ in 0..20 {
+                match FindWindowW(POPOVER_CLASS, None) {
+                    Ok(h) if win::probe::pid_of(h) == old_pid => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    _ => break,
+                }
+            }
+        }
         // One Freefall per session: a second launch opens the first one's popover.
         if let Ok(h) = FindWindowW(POPOVER_CLASS, None) {
             let _ = PostMessageW(Some(h), WM_APP_OPEN, WPARAM(0), LPARAM(0));
             return 0;
         }
-        match setup() {
+        match setup(show_after_handoff) {
             Ok(()) => {}
             Err(e) => {
                 let text = wide(&format!("{}: {e}", tr("Freefall could not start")));
@@ -342,7 +381,7 @@ pub fn run() -> i32 {
     0
 }
 
-unsafe fn setup() -> Result<(), String> {
+unsafe fn setup(show_after_handoff: bool) -> Result<(), String> {
     let e = |e: windows::core::Error| e.to_string();
     // SAFETY: Win32 setup on the UI thread.
     unsafe {
@@ -492,6 +531,11 @@ unsafe fn setup() -> Result<(), String> {
         let memory = MemoryStore::open(MemoryStore::default_dir());
 
         let mut model = Model::new("Ctrl+Space", false, store.history());
+        model.running_as_admin = win::probe::elevated(std::process::id()) == Some(true);
+        if model.running_as_admin {
+            // Allow standard-integrity shortcut launches to wake an elevated popover via WM_APP_OPEN.
+            let _ = ChangeWindowMessageFilterEx(popover, WM_APP_OPEN, MSGFLT_ALLOW, None);
+        }
         model.mode = settings.mode;
         model.drive_consent = settings.drive_consent;
         model.capture_mode = settings.capture_mode;
@@ -650,6 +694,13 @@ unsafe fn setup() -> Result<(), String> {
             doctor_summary: None,
             diagnostics_note: None,
             frames: 0,
+            frame_timer_ms: 0,
+            last_brain_poll: 0.0,
+            last_overlay_sync: 0.0,
+            last_top_bar_sync: 0.0,
+            last_perm_poll: 0.0,
+            last_cursor_pos: (i32::MIN, i32::MIN),
+            companion_settled: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|app| {
@@ -666,13 +717,16 @@ unsafe fn setup() -> Result<(), String> {
             }
             if app.settings.onboarded {
                 app.check_brain();
+                if show_after_handoff {
+                    app.show_popover();
+                }
             } else {
                 // First run: nothing connects before the setup is done, as on macOS.
                 app.open_onboarding(false);
             }
             app.relayout();
+            app.sync_frame_timer();
         });
-        SetTimer(Some(popover), TIMER_FRAME, 16, None);
         Ok(())
     }
 }
@@ -901,6 +955,21 @@ impl App {
                 MENU_UPDATE,
                 PCWSTR(wide(&tr("Check for Updates\u{2026}")).as_ptr()),
             );
+            if self.model.running_as_admin {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    PCWSTR(wide(&tr("Running as administrator")).as_ptr()),
+                );
+            } else {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_RESTART_ADMIN,
+                    PCWSTR(wide(&tr("Restart as administrator")).as_ptr()),
+                );
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, PCWSTR(wide(&tr("Quit Freefall")).as_ptr()));
             let mut p = POINT::default();
@@ -950,8 +1019,30 @@ impl App {
                         self.layout_page(i);
                     }
                 }
+                MENU_RESTART_ADMIN => self.restart_as_admin(),
                 MENU_QUIT => PostQuitMessage(0),
                 _ => {}
+            }
+        }
+    }
+
+    fn restart_as_admin(&mut self) {
+        if self.model.running_as_admin {
+            return;
+        }
+        match system::relaunch_as_admin(self.popover) {
+            system::RelaunchOutcome::Launched => {
+                self.model.uipi_note = None;
+                // SAFETY: exits this standard instance so the elevated instance takes over cleanly.
+                unsafe { PostQuitMessage(0) };
+            }
+            system::RelaunchOutcome::Canceled => {
+                self.model.notice = Some("Administrator restart was canceled.".into());
+                self.relayout();
+            }
+            system::RelaunchOutcome::Failed => {
+                self.model.notice = Some("Could not restart Freefall as administrator.".into());
+                self.relayout();
             }
         }
     }
@@ -1003,6 +1094,7 @@ impl App {
             let _ = SetFocus(Some(self.edit));
         }
         self.relayout();
+        self.sync_frame_timer();
     }
 
     /// Open (or toggle closed) the command popover centered directly below the top-center bar.
@@ -1048,6 +1140,7 @@ impl App {
             let _ = SetFocus(Some(self.edit));
         }
         self.relayout();
+        self.sync_frame_timer();
     }
 
     fn hide_popover(&mut self) {
@@ -1056,6 +1149,7 @@ impl App {
             let _ = ShowWindow(self.popover, SW_HIDE);
         }
         self.model.hover = None;
+        self.sync_frame_timer();
     }
 
     /// Background mode acts in the app that was in front.
@@ -1071,6 +1165,7 @@ impl App {
     /// Lay out again, resize the window to fit, place the ask field, repaint.
     fn relayout(&mut self) {
         self.relayout_scene();
+        self.sync_frame_timer();
         let scale = self.scale;
         // SAFETY: sizing our own windows.
         unsafe {
@@ -1223,6 +1318,12 @@ impl App {
                     self.wants_live = false;
                     self.refresh_disclosure();
                 }
+            }
+            Hit::DismissUipiNotice => {
+                self.model.uipi_note = None;
+            }
+            Hit::RestartAsAdmin => {
+                self.restart_as_admin();
             }
             Hit::Stop => self.stop_everything(),
             Hit::History => self.open_page(PageKind::History),
@@ -1561,6 +1662,7 @@ impl App {
             }
         }
         if !any {
+            self.sync_frame_timer();
             return;
         }
         if ended {
@@ -1571,6 +1673,7 @@ impl App {
         self.relayout_pages();
         self.refresh_tray();
         self.relayout();
+        self.sync_frame_timer();
     }
 
     fn recheck_later(&mut self) {
@@ -1598,6 +1701,50 @@ impl App {
 
     // ---- frame tick: the companion, the popover's live parts ----
 
+    fn sync_frame_timer(&mut self) {
+        let now = self.now();
+        let top_bar_active = self.top_bar.visible
+            && (now < self.top_bar.display_flash_until
+                || self.top_bar.hover.is_some()
+                || self.top_bar.pressed.is_some()
+                || self.top_bar.dirty);
+        let onboarding_animating = self.pages.iter().any(|p| {
+            p.kind == PageKind::Onboarding
+                && (p.setup.guide_start.is_some() || p.setup.flow.step == onboarding::Step::Welcome)
+        });
+        let animating_overlay = self.model.bubble.is_some()
+            || self.model.flight_target.is_some()
+            || self.model.click_ripple_at.is_some()
+            || !self.draw_board.is_empty()
+            || self.draw_overlay.is_some()
+            || top_bar_active
+            || onboarding_animating
+            || self.model.buddy != BuddyState::Idle;
+        let voice_active = self.model.live
+            || self.model.local_live
+            || self.model.listening
+            || self.model.transcribing
+            || self.mic_test.is_busy();
+        let companion_following = self.settings.show_companion && self.settings.follow_pointer;
+        let want_ms = crate::ui::model::frame_timer_interval_ms(crate::ui::model::TimerDemand {
+            popover_visible: self.visible(),
+            busy: self.model.busy() || self.model.status == Status::Connecting,
+            confirm_open: self.model.confirm.is_some(),
+            voice_active,
+            speaking: self.speaker.is_speaking(),
+            animating_overlay,
+            companion_following,
+            companion_settled: self.companion_settled,
+        });
+        if want_ms != self.frame_timer_ms {
+            self.frame_timer_ms = want_ms;
+            // SAFETY: updates the cadence of our own popover's frame timer.
+            unsafe {
+                let _ = SetTimer(Some(self.popover), TIMER_FRAME, want_ms, None);
+            }
+        }
+    }
+
     fn tick(&mut self) {
         // Drain any background/session events whose WM_APP_EVENT wakeup was dropped
         // while a modal TrackPopupMenu held APP's RefCell borrow.
@@ -1613,7 +1760,7 @@ impl App {
         let before_transcribing = self.model.transcribing;
         let before_live = self.model.live;
         let before_listening = self.model.listening;
-        let before_live_detail = self.model.live_detail.clone();
+        let before_live_detail_sig = opt_str_hash(self.model.live_detail.as_deref());
         self.model.tick(now);
         if let Some(expired_id) = self.model.tick_confirm(dt) {
             let _ = self.send_worker(WorkerCmd::ConfirmReply {
@@ -1624,60 +1771,79 @@ impl App {
             self.relayout();
         }
         self.tick_voice();
-        // Global Esc cancels ConfirmPill / clears drawings. Enter approves ConfirmPill only
-        // when pressed at least CONFIRM_ARM_S after it appeared, with Freefall's popover in
-        // front and its ask field empty (model::enter_approves): never a key typed ahead,
-        // never Enter meant for the ask field or for another application.
-        // SAFETY: plain read of key state.
-        let (esc_down, enter_down) = unsafe {
-            (
-                GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0,
-                GetAsyncKeyState(VK_RETURN.0 as i32) < 0,
-            )
-        };
-        let esc_edge = esc_down && !self.esc_was_down;
-        let enter_edge = enter_down && !self.enter_was_down;
-        self.esc_was_down = esc_down;
-        self.enter_was_down = enter_down;
-        let double_esc = if esc_edge {
-            let hit = self.last_esc_at.is_some_and(|prev| now - prev <= 0.65);
-            self.last_esc_at = if hit { None } else { Some(now) };
-            hit
-        } else {
-            false
-        };
-        if (double_esc
-            && (self.model.live
-                || self.model.listening
-                || self.model.busy()
-                || self.model.transcribing
-                || self.mic_test.is_busy()))
-            || (self.stop.load(Ordering::SeqCst)
-                && (self.model.live || self.model.listening || self.mic_test.is_busy()))
-        {
-            self.stop_everything();
-        } else if let Some(conf) = self.model.confirm.as_ref() {
-            // SAFETY: plain window queries.
-            let (front, empty) = unsafe {
+        let speaking = self.speaker.is_speaking();
+        let want_keys = self.model.live
+            || self.model.local_live
+            || self.model.listening
+            || self.model.busy()
+            || self.model.transcribing
+            || self.mic_test.is_busy()
+            || self.model.confirm.is_some()
+            || !self.draw_board.is_empty()
+            || speaking;
+        if want_keys {
+            // Global Esc cancels ConfirmPill / clears drawings. Enter approves ConfirmPill only
+            // when pressed at least CONFIRM_ARM_S after it appeared, with Freefall's popover in
+            // front and its ask field empty (model::enter_approves): never a key typed ahead,
+            // never Enter meant for the ask field or for another application.
+            // SAFETY: plain read of key state.
+            let (esc_down, enter_down) = unsafe {
                 (
-                    GetForegroundWindow() == self.popover,
-                    GetWindowTextLengthW(self.edit) == 0 || self.edit_voice_synced,
+                    GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0,
+                    GetAsyncKeyState(VK_RETURN.0 as i32) < 0,
                 )
             };
-            if esc_edge {
-                self.reply_confirm(false);
-            } else if enter_edge && crate::ui::model::enter_approves(conf, self.now(), front && self.visible(), empty) {
-                self.reply_confirm(true);
+            let esc_edge = esc_down && !self.esc_was_down;
+            let enter_edge = enter_down && !self.enter_was_down;
+            self.esc_was_down = esc_down;
+            self.enter_was_down = enter_down;
+            let double_esc = if esc_edge {
+                let hit = self.last_esc_at.is_some_and(|prev| now - prev <= 0.65);
+                self.last_esc_at = if hit { None } else { Some(now) };
+                hit
+            } else {
+                false
+            };
+            if (double_esc
+                && (self.model.live
+                    || self.model.listening
+                    || self.model.busy()
+                    || self.model.transcribing
+                    || self.mic_test.is_busy()))
+                || (self.stop.load(Ordering::SeqCst)
+                    && (self.model.live || self.model.listening || self.mic_test.is_busy()))
+            {
+                self.stop_everything();
+            } else if let Some(conf) = self.model.confirm.as_ref() {
+                // SAFETY: plain window queries.
+                let (front, empty) = unsafe {
+                    (
+                        GetForegroundWindow() == self.popover,
+                        GetWindowTextLengthW(self.edit) == 0 || self.edit_voice_synced,
+                    )
+                };
+                if esc_edge {
+                    self.reply_confirm(false);
+                } else if enter_edge
+                    && crate::ui::model::enter_approves(conf, self.now(), front && self.visible(), empty)
+                {
+                    self.reply_confirm(true);
+                }
+            } else if esc_edge {
+                self.stop_speech();
+                if !self.draw_board.is_empty() {
+                    self.clear_drawings_by_user();
+                }
             }
-        } else if esc_edge {
-            self.stop_speech();
-            if !self.draw_board.is_empty() {
-                self.clear_drawings_by_user();
-            }
+        } else {
+            self.esc_was_down = false;
+            self.enter_was_down = false;
+            self.last_esc_at = None;
         }
 
         self.frames = self.frames.wrapping_add(1);
-        if self.frames % 30 == 0 {
+        if now - self.last_brain_poll >= 0.5 {
+            self.last_brain_poll = now;
             self.poll_brain();
             if self.model.status == Status::Connected {
                 self.watchdog.note_healthy(now);
@@ -1702,18 +1868,20 @@ impl App {
                 || before_transcribing != self.model.transcribing
                 || before_live != self.model.live
                 || before_listening != self.model.listening
-                || before_live_detail != self.model.live_detail)
+                || before_live_detail_sig != opt_str_hash(self.model.live_detail.as_deref()))
         {
             self.relayout();
         }
         self.tick_companion(now, dt);
         self.tick_top_bar(now);
-        let mut cur = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut cur);
-        }
         if let Some(ov) = self.draw_overlay.as_mut() {
-            if self.frames % 120 == 0 {
+            let mut cur = POINT::default();
+            // SAFETY: plain cursor query only while a drawing overlay is active.
+            unsafe {
+                let _ = GetCursorPos(&mut cur);
+            }
+            if now - self.last_overlay_sync >= 2.0 {
+                self.last_overlay_sync = now;
                 ov.sync_monitors();
             }
             let actions = ov.step(
@@ -1732,11 +1900,13 @@ impl App {
                 }
             }
         }
+        self.sync_frame_timer();
     }
 
     fn tick_companion(&mut self, now: f64, dt: f64) {
         let c = &mut self.companion;
         if !self.settings.show_companion && self.model.confirm.is_none() {
+            self.companion_settled = true;
             return;
         }
         let mut p = POINT::default();
@@ -1744,6 +1914,8 @@ impl App {
         unsafe {
             let _ = GetCursorPos(&mut p);
         }
+        let cursor_moved = (p.x, p.y) != self.last_cursor_pos;
+        self.last_cursor_pos = (p.x, p.y);
         let pointer_scale = system::scale_at(p) as f64;
         let state = self.model.buddy;
         let target = if let Some(ft) = &self.model.flight_target {
@@ -1792,6 +1964,8 @@ impl App {
         } else {
             c.velocity = (0.0, 0.0);
         }
+        self.companion_settled =
+            !cursor_moved && c.velocity == (0.0, 0.0) && (target.0 - c.tip.0).hypot(target.1 - c.tip.1) < 0.5;
         let scale = system::scale_at(POINT {
             x: c.tip.0.round() as i32,
             y: c.tip.1.round() as i32,
@@ -1892,7 +2066,8 @@ impl App {
             }
             return;
         }
-        if self.top_bar.dirty || !self.top_bar.visible || self.frames % 120 == 0 {
+        if self.top_bar.dirty || !self.top_bar.visible || now - self.last_top_bar_sync >= 2.0 {
+            self.last_top_bar_sync = now;
             let (work, scale, count) = self.resolve_top_bar_monitor();
             self.top_bar.work = work;
             self.top_bar.scale = scale;
@@ -2141,6 +2316,7 @@ impl App {
             self.layout_page(self.pages.len() - 1);
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(hwnd);
+            self.sync_frame_timer();
         }
     }
 
@@ -2887,6 +3063,7 @@ unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 HOTKEY_STOP_ID => a.stop_everything(),
                 _ => {}
             }
+            a.sync_frame_timer();
             LRESULT(0)
         }),
         WM_APP_TRAY => {
@@ -2986,6 +3163,9 @@ unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             if let Some(ov) = a.draw_overlay.as_mut() {
                 ov.sync_monitors();
             }
+            let now = a.now();
+            a.tick_top_bar(now);
+            a.sync_frame_timer();
             LRESULT(0)
         }),
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => with_app(|a| {
@@ -3143,6 +3323,9 @@ unsafe extern "system" fn top_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 if hit != a.top_bar.hover {
                     a.top_bar.hover = hit;
                     a.top_bar.dirty = true;
+                    let now = a.now();
+                    a.tick_top_bar(now);
+                    a.sync_frame_timer();
                 }
                 // SAFETY: cursor shape for the interactive pill.
                 unsafe {
@@ -3176,6 +3359,9 @@ unsafe extern "system" fn top_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                     && pressed == Some(hit)
                 {
                     a.top_bar_click(hit);
+                    let now = a.now();
+                    a.tick_top_bar(now);
+                    a.sync_frame_timer();
                 }
                 LRESULT(0)
             }) {

@@ -72,6 +72,7 @@ class ReflectionReport:
     elapsed_ms: float
     rescued: bool = False
     evicted_before_call: bool = False
+    parse_failed: bool = False
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any]:
@@ -333,9 +334,11 @@ class PostActionReflector:
             raise
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        parse_failed = False
         try:
             decision = parse_reflection_json(content)
         except Exception as exc:
+            parse_failed = True
             if not content and reasoning_tail:
                 decision = ReflectionDecision(
                     task_completed=False,
@@ -360,4 +363,5 @@ class PostActionReflector:
             elapsed_ms=elapsed_ms,
             rescued=rescued,
             evicted_before_call=evicted,
+            parse_failed=parse_failed,
         )

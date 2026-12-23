@@ -163,11 +163,14 @@ class WireGate(SafetyGate):
         await s.label("Waiting for you")
         # A floor on the target names what the line lands on: `press space
         # (button "Delete selected")`, `press #2 (button "OK" in dialog ...)`.
-        target = (
-            verdict.reason.removeprefix("target is ").split("; risk ", 1)[0]
-            if verdict.reason.startswith("target is ")
-            else (verdict.reason if verdict.reason.startswith("the focused element") else "")
-        )
+        if verdict.reason.startswith("target is "):
+            target = verdict.reason.removeprefix("target is ").split("; risk ", 1)[0]
+        elif ": target is " in verdict.reason:
+            target = verdict.reason.split(": target is ", 1)[1].split("; risk ", 1)[0]
+        elif verdict.reason.startswith("the focused element"):
+            target = verdict.reason
+        else:
+            target = ""
         what = visible_controls(f"{cmd.raw} ({target})" if target else describe_command(cmd))
         approved = await s.request(
             key,

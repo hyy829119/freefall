@@ -84,7 +84,7 @@ if (Test-Path -LiteralPath $AppExe) {
     if ($FoundMt.Count -gt 0) { $FoundMt[0].FullName } else { $null }
   }
   if (-not $Mt) {
-    throw "Windows SDK mt.exe not found; install Windows 10/11 SDK to embed the requireAdministrator manifest into freefall-app.exe"
+    throw "Windows SDK mt.exe not found; install Windows 10/11 SDK to embed the asInvoker manifest into freefall-app.exe"
   }
   & $Mt -nologo -manifest $AppManifest "-outputresource:$StagedApp;#1"
   if ($LASTEXITCODE -ne 0) { throw "mt.exe failed to embed UAC manifest into freefall-app.exe" }
@@ -93,14 +93,19 @@ if (Test-Path -LiteralPath $AppExe) {
   try {
     & $Mt -nologo "-inputresource:$StagedApp;#1" "-out:$VerifyManifest"
     if ($LASTEXITCODE -ne 0) { throw "mt.exe failed to verify embedded manifest on freefall-app.exe" }
-    $EmbeddedXml = [IO.File]::ReadAllText($VerifyManifest)
-    if ($EmbeddedXml -notmatch 'level="requireAdministrator"') {
-      throw "embedded manifest in freefall-app.exe does not request requireAdministrator"
+    $EmbeddedText = [IO.File]::ReadAllText($VerifyManifest)
+    if ($EmbeddedText.Contains('requireAdministrator')) {
+      throw "embedded manifest in freefall-app.exe must not request requireAdministrator"
+    }
+    [xml]$EmbeddedDoc = $EmbeddedText
+    $ExecLevel = $EmbeddedDoc.assembly.trustInfo.security.requestedPrivileges.requestedExecutionLevel
+    if (-not $ExecLevel -or $ExecLevel.level -cne "asInvoker" -or $ExecLevel.uiAccess -cne "false") {
+      throw "embedded manifest in freefall-app.exe must request asInvoker (uiAccess=false)"
     }
   } finally {
     if (Test-Path -LiteralPath $VerifyManifest) { Remove-Item -LiteralPath $VerifyManifest -Force }
   }
-  Write-Host "embedded requireAdministrator UAC manifest into bin\freefall-app.exe"
+  Write-Host "embedded asInvoker UAC manifest into bin\freefall-app.exe"
 }
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"

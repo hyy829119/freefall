@@ -49,6 +49,7 @@ class Frame:
     diff: float = 0.0  # change score vs previous kept frame (0..255)
     label: str = ""  # e.g. "screen 1 of 2 (cursor here)"
     meta: dict[str, Any] = field(default_factory=dict)
+    meta_received: bool = False  # internal flag: True once `media.frame.meta` arrived for this frame
 
     @property
     def mime(self) -> str:

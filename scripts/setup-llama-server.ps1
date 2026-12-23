@@ -5,11 +5,13 @@
 .DESCRIPTION
     Automatically detects the best compatible backend on any Windows PC:
       1. NVIDIA GPU with driver >= 551.61 -> CUDA 12.4 + matching cudart DLLs
-      2. AMD / Intel / older-driver NVIDIA with Vulkan -> Vulkan GPU build
+      2. AMD / Intel / older-driver NVIDIA / ARM64 with Vulkan -> Vulkan GPU build
       3. Office laptops / VMs / no Vulkan -> universal CPU build (x64 or ARM64)
-    With automatic 3-tier fallback (CUDA -> Vulkan -> CPU), stale DLL cleanup on
-    backend switches, GitHub -> China mirror failover, ZIP/Zip-Slip verification,
-    and VC++ 2015-2022 runtime diagnostics.
+    With pinned llama.cpp release tag + mandatory SHA-256 verification on EVERY
+    downloaded, cached, mirrored, or pre-downloaded archive (never extracts or
+    executes an unverified binary), automatic 3-tier fallback (CUDA -> Vulkan -> CPU),
+    stale DLL cleanup on backend switches, GitHub -> China mirror failover,
+    ZIP/Zip-Slip verification, and VC++ 2015-2022 runtime diagnostics.
 
     Installs cleanly into `%USERPROFILE%\.freefall\llama-cpp\` without touching system PATH.
 #>
@@ -24,8 +26,20 @@ $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-# Verified known-good llama.cpp Windows release tag (used only if GitHub API & release pages are both unreachable).
-$FALLBACK_LLAMA_TAG = "b13655"
+# Pinned ggml-org/llama.cpp Windows release and official SHA-256 checksums.
+# Mirrors and pre-downloaded archives are ONLY accepted when their SHA-256 matches
+# these pinned hashes exactly.
+$PINNED_LLAMA_TAG = "b13655"
+$PINNED_RELEASE_BASE = "https://github.com/ggml-org/llama.cpp/releases/download/$PINNED_LLAMA_TAG"
+$PINNED_ASSET_SHA256 = @{
+    "llama-b13655-bin-win-cuda-12.4-x64.zip"   = "4a5620a87580c2fda3828a5e090689b83903b1746599db5d51f5b8053f7c876e"
+    "cudart-llama-bin-win-cuda-12.4-x64.zip"   = "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6"
+    "llama-b13655-bin-win-vulkan-x64.zip"      = "61fe6f444d2e2e818a89f4b61a2f549ea5ecda89ad79062b342c6be85e4590e9"
+    "llama-b13655-bin-win-vulkan-arm64.zip"    = "c29d24d27aee33b7f476c1c4d37820bbbb920560bc3317d3fdf76589757f91cb"
+    "llama-b13655-bin-win-cpu-x64.zip"         = "c54f9ad2789acad4ca09f4400195a44321156cb953627d6d836bce79d55b26e1"
+    "llama-b13655-bin-win-cpu-arm64.zip"       = "5a0a4d47d9eaeaf49bf41263e165210619b089d8c0861808d47f55644ca2a098"
+}
+
 $MIN_CUDA124_DRIVER = [Version]"551.61"
 $STATUS_DLL_NOT_FOUND = -1073741515
 
@@ -53,14 +67,17 @@ function Exit-WithPause([int]$code, [string]$reason = "") {
     exit $code
 }
 
+function Get-WindowsSystem32 {
+    $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
+    return (Join-Path $sysRoot "System32")
+}
+
 function Test-HasVcRuntime {
-    $sys32 = Join-Path $env:SystemRoot "System32"
-    return (Test-Path (Join-Path $sys32 "vcruntime140.dll") -PathType Leaf)
+    return (Test-Path (Join-Path (Get-WindowsSystem32) "vcruntime140.dll") -PathType Leaf)
 }
 
 function Test-HasVulkanRuntime {
-    $sys32 = Join-Path $env:SystemRoot "System32"
-    return (Test-Path (Join-Path $sys32 "vulkan-1.dll") -PathType Leaf)
+    return (Test-Path (Join-Path (Get-WindowsSystem32) "vulkan-1.dll") -PathType Leaf)
 }
 
 function Test-ValidZip([string]$path) {
@@ -85,6 +102,29 @@ function Test-ValidZip([string]$path) {
     } catch {
         return $false
     }
+}
+
+function Test-ArchiveSha256([string]$path, [string]$expectedSha256) {
+    if (-not $expectedSha256 -or ($expectedSha256 -notmatch '^[0-9a-fA-F]{64}$')) {
+        return $false
+    }
+    if (-not (Test-Path $path -PathType Leaf)) { return $false }
+    try {
+        $actual = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        $want = $expectedSha256.ToLowerInvariant()
+        if ($actual -ceq $want) {
+            return $true
+        }
+        Write-WarnLine "SHA-256 mismatch for $(Split-Path -Leaf $path): expected $want, got $actual."
+        return $false
+    } catch {
+        Write-WarnLine "Could not compute SHA-256 for $path : $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Test-VerifiedArchive([string]$path, [string]$expectedSha256) {
+    return (Test-ValidZip $path) -and (Test-ArchiveSha256 $path $expectedSha256)
 }
 
 function Test-LlamaServerReady([string]$dir, [string]$backendKind = "") {
@@ -173,16 +213,28 @@ function Get-GpuBackend {
     $arch = if ($env:PROCESSOR_ARCHITECTURE -ieq "ARM64") { "arm64" } else { "x64" }
     $hasVulkan = Test-HasVulkanRuntime
     if ($arch -eq "arm64") {
+        if ($hasVulkan) {
+            return @{ Kind = "vulkan"; Arch = "arm64"; HasVulkan = $true; Label = "Windows ARM64 Vulkan" }
+        }
         return @{ Kind = "cpu"; Arch = "arm64"; HasVulkan = $false; Label = "Windows ARM64 CPU" }
     }
     try {
-        $smi = Get-Command "nvidia-smi.exe" -ErrorAction SilentlyContinue
+        # Prefer trusted system paths over user-writable PATH entries.
         $smiPath = $null
-        if ($smi) {
-            $smiPath = $smi.Source
-        } else {
-            $sysSmi = Join-Path $env:SystemRoot "System32\nvidia-smi.exe"
-            if (Test-Path $sysSmi) { $smiPath = $sysSmi }
+        $progFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { "C:\Program Files" }
+        $smiCandidates = @(
+            (Join-Path (Get-WindowsSystem32) "nvidia-smi.exe"),
+            (Join-Path $progFiles "NVIDIA Corporation\NVSMI\nvidia-smi.exe")
+        )
+        foreach ($cand in $smiCandidates) {
+            if ($cand -and (Test-Path $cand -PathType Leaf)) {
+                $smiPath = $cand
+                break
+            }
+        }
+        if (-not $smiPath) {
+            $smi = Get-Command "nvidia-smi.exe" -ErrorAction SilentlyContinue
+            if ($smi) { $smiPath = $smi.Source }
         }
         if ($smiPath) {
             $row = (& $smiPath --query-gpu=name,driver_version --format=csv,noheader 2>$null | Select-Object -First 1)
@@ -209,63 +261,62 @@ function Get-GpuBackend {
     return @{ Kind = "cpu"; Arch = "x64"; HasVulkan = $false; Label = "CPU (no NVIDIA GPU or vulkan-1.dll detected)" }
 }
 
-function Find-LocalArchives([string]$kind, [string]$arch) {
+function Get-PinnedAssets([string]$kind, [string]$arch) {
+    $names = if ($arch -eq "arm64") {
+        if ($kind -eq "vulkan") {
+            @("llama-$PINNED_LLAMA_TAG-bin-win-vulkan-arm64.zip")
+        } else {
+            @("llama-$PINNED_LLAMA_TAG-bin-win-cpu-arm64.zip")
+        }
+    } elseif ($kind -eq "cuda") {
+        @(
+            "llama-$PINNED_LLAMA_TAG-bin-win-cuda-12.4-x64.zip",
+            "cudart-llama-bin-win-cuda-12.4-x64.zip"
+        )
+    } elseif ($kind -eq "vulkan") {
+        @("llama-$PINNED_LLAMA_TAG-bin-win-vulkan-x64.zip")
+    } else {
+        @("llama-$PINNED_LLAMA_TAG-bin-win-cpu-x64.zip")
+    }
+
+    $specs = @()
+    foreach ($name in $names) {
+        if (-not $PINNED_ASSET_SHA256.ContainsKey($name)) {
+            throw "Internal error: missing pinned SHA-256 for $name"
+        }
+        $specs += [PSCustomObject]@{
+            Name   = $name
+            Url    = "$PINNED_RELEASE_BASE/$name"
+            Sha256 = $PINNED_ASSET_SHA256[$name]
+        }
+    }
+    return $specs
+}
+
+function Find-VerifiedLocalArchive([string]$fileName, [string]$expectedSha256) {
     $dirs = @(
         (Join-Path $env:USERPROFILE ".freefall\downloads"),
         (Join-Path $env:USERPROFILE "Downloads")
     )
-    $mainPatterns = if ($arch -eq "arm64") {
-        @("llama-*-bin-win-*-arm64.zip", "llama-*-bin-win-cpu-x64.zip")
-    } elseif ($kind -eq "cuda") {
-        @("llama-*-bin-win-cuda-*-x64.zip")
-    } elseif ($kind -eq "vulkan") {
-        @("llama-*-bin-win-vulkan-x64.zip")
-    } else {
-        @("llama-*-bin-win-cpu-x64.zip")
-    }
-    $mainZip = $null
-    foreach ($pat in $mainPatterns) {
-        foreach ($d in $dirs) {
-            if (-not (Test-Path $d)) { continue }
-            $hit = Get-ChildItem -Path $d -Filter $pat -File -ErrorAction SilentlyContinue |
-                Sort-Object LastWriteTime -Descending | Select-Object -First 1
-            if ($hit -and (Test-ValidZip $hit.FullName)) {
-                $mainZip = $hit
-                break
-            }
+    foreach ($d in $dirs) {
+        $cand = Join-Path $d $fileName
+        if (-not (Test-Path $cand -PathType Leaf)) { continue }
+        if (Test-VerifiedArchive $cand $expectedSha256) {
+            return $cand
         }
-        if ($mainZip) { break }
+        Write-WarnLine "Ignoring unverified local file (SHA-256 mismatch): $cand"
     }
-    if (-not $mainZip) { return @() }
-
-    $found = @($mainZip.FullName)
-    if ($mainZip.Name -match "bin-win-cuda-(\d+\.\d+)-x64\.zip$") {
-        $cudaVer = $Matches[1]
-        $rtPatterns = @("cudart-llama-bin-win-cuda-$cudaVer-x64.zip", "cudart-llama-bin-win-cuda-*-x64.zip")
-        foreach ($rpat in $rtPatterns) {
-            $rtHit = $null
-            foreach ($d in $dirs) {
-                if (-not (Test-Path $d)) { continue }
-                $cand = Get-ChildItem -Path $d -Filter $rpat -File -ErrorAction SilentlyContinue |
-                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-                if ($cand -and (Test-ValidZip $cand.FullName)) {
-                    $rtHit = $cand
-                    break
-                }
-            }
-            if ($rtHit) {
-                $found += $rtHit.FullName
-                break
-            }
-        }
-    }
-    return $found
+    return $null
 }
 
-function Download-WithMirrors([string]$url, [string]$dest) {
-    if (Test-ValidZip $dest) {
-        Write-Ok "Reusing verified local archive: $dest"
-        return $true
+function Download-WithMirrors([string]$url, [string]$dest, [string]$expectedSha256) {
+    if (Test-Path $dest -PathType Leaf) {
+        if (Test-VerifiedArchive $dest $expectedSha256) {
+            Write-Ok "Reusing SHA-256 verified local archive: $dest"
+            return $true
+        }
+        Write-WarnLine "Cached archive failed SHA-256 check; removing and re-downloading: $dest"
+        Remove-Item -Force -ErrorAction SilentlyContinue $dest
     }
     $part = "$dest.part"
     $candidates = @(
@@ -274,7 +325,14 @@ function Download-WithMirrors([string]$url, [string]$dest) {
         "https://ghproxy.net/$url",
         "https://gh-proxy.com/$url"
     )
-    $curl = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    # Prefer inbox System32\curl.exe over any user-writable PATH entry.
+    $sysCurl = Join-Path (Get-WindowsSystem32) "curl.exe"
+    $curlExe = if (Test-Path $sysCurl -PathType Leaf) {
+        $sysCurl
+    } else {
+        $cmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+        if ($cmd) { $cmd.Source } else { $null }
+    }
     foreach ($u in $candidates) {
         Write-Host "    Downloading: $u"
         try {
@@ -292,127 +350,29 @@ function Download-WithMirrors([string]$url, [string]$dest) {
                 } catch {}
                 if (-not $okHeader) { Remove-Item -Force -ErrorAction SilentlyContinue $part }
             }
-            if ($curl) {
-                & $curl.Source -L -C - --fail --connect-timeout 10 --speed-limit 20480 --speed-time 15 --max-time 600 --retry 1 --progress-bar -o $part $u
-                if ($LASTEXITCODE -eq 0 -and (Test-ValidZip $part)) {
+            if ($curlExe) {
+                & $curlExe -L -C - --fail --connect-timeout 10 --speed-limit 20480 --speed-time 15 --max-time 600 --retry 2 --retry-delay 2 --progress-bar -o $part $u
+                if ($LASTEXITCODE -eq 0 -and (Test-VerifiedArchive $part $expectedSha256)) {
                     Move-Item -Force $part $dest
+                    Write-Ok "SHA-256 verified: $(Split-Path -Leaf $dest)"
                     return $true
                 }
             } else {
                 Invoke-WebRequest -Uri $u -OutFile $part -UseBasicParsing -TimeoutSec 180
-                if (Test-ValidZip $part) {
+                if (Test-VerifiedArchive $part $expectedSha256) {
                     Move-Item -Force $part $dest
+                    Write-Ok "SHA-256 verified: $(Split-Path -Leaf $dest)"
                     return $true
                 }
             }
-            Write-WarnLine "Downloaded file failed ZIP integrity verification; trying next mirror..."
+            Write-WarnLine "Downloaded file failed ZIP/SHA-256 verification; discarding and trying next mirror..."
             Remove-Item -Force -ErrorAction SilentlyContinue $part
         } catch {
             Write-WarnLine "Download attempt failed: $($_.Exception.Message)"
+            Remove-Item -Force -ErrorAction SilentlyContinue $part
         }
     }
     return $false
-}
-
-function Pick-AssetsFromRelease($assets, [string]$kind, [string]$arch) {
-    $list = if ($assets -is [System.Array]) { $assets } elseif ($null -ne $assets) { @($assets) } else { @() }
-    if ($list.Count -eq 0) { return @() }
-    if ($arch -eq "arm64") {
-        $arm = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-arm64\.zip$" } | Select-Object -First 1
-        if (-not $arm) {
-            $arm = $list | Where-Object { $_.name -match "^llama-.*-bin-win-.*-arm64\.zip$" } | Select-Object -First 1
-        }
-        if ($arm) { return @($arm.browser_download_url) }
-        # Fall back to x64 CPU under Windows 11 Prism emulation if release omits arm64 build.
-        $cpuX64 = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-x64\.zip$" } | Select-Object -First 1
-        if ($cpuX64) { return @($cpuX64.browser_download_url) }
-        return @()
-    }
-    if ($kind -eq "cuda") {
-        # Prefer CUDA 12.4 x64 build + exact matching cudart runtime DLL pack.
-        $main = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-12\.4-x64\.zip$" } | Select-Object -First 1
-        if (-not $main) {
-            $main = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cuda-(\d+\.\d+)-x64\.zip$" } | Select-Object -First 1
-        }
-        if ($main) {
-            $urls = @($main.browser_download_url)
-            if ($main.name -match "bin-win-cuda-(\d+\.\d+)-x64\.zip$") {
-                $verEsc = [Regex]::Escape($Matches[1])
-                $cudart = $list | Where-Object { $_.name -match "^cudart-llama-bin-win-cuda-$verEsc-x64\.zip$" } | Select-Object -First 1
-                if ($cudart) { $urls += $cudart.browser_download_url }
-            }
-            return $urls
-        }
-        return @()
-    }
-    if ($kind -eq "vulkan") {
-        $vk = $list | Where-Object { $_.name -match "^llama-.*-bin-win-vulkan-x64\.zip$" } | Select-Object -First 1
-        if ($vk) { return @($vk.browser_download_url) }
-        return @()
-    }
-    $cpu = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-x64\.zip$" } | Select-Object -First 1
-    if ($cpu) { return @($cpu.browser_download_url) }
-    return @()
-}
-
-function Resolve-ReleaseTagFallback {
-    # Scan the releases page (official + China mirrors) for the newest `bNNNN` binary build tag.
-    $pages = @(
-        "https://github.com/ggml-org/llama.cpp/releases",
-        "https://ghfast.top/https://github.com/ggml-org/llama.cpp/releases",
-        "https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases"
-    )
-    foreach ($u in $pages) {
-        try {
-            $html = Invoke-WebRequest -Uri $u -Headers @{ "User-Agent" = "Freefall-Setup" } -UseBasicParsing -TimeoutSec 15
-            if ($html.Content -match "/releases/tag/(b\d{4,6})") {
-                return $Matches[1]
-            }
-        } catch {}
-    }
-    Write-WarnLine "GitHub release index unavailable; using pinned verified release tag $FALLBACK_LLAMA_TAG."
-    return $FALLBACK_LLAMA_TAG
-}
-
-function Resolve-LatestLlamaAssets([string]$kind, [string]$arch) {
-    # Query recent releases (not `/releases/latest`, which can point to a non-binary tag like v1.2.0).
-    # Note: In Windows PowerShell 5.1, `Invoke-RestMethod` emits JSON arrays as a single unenumerated object,
-    # so `@(Invoke-RestMethod ...)` would wrap it as a 1-element nested array. Check `-is [System.Array]` instead.
-    $apiUrl = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
-    try {
-        $rawReleases = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Freefall-Setup" } -TimeoutSec 20
-        $releases = if ($rawReleases -is [System.Array]) { $rawReleases } elseif ($null -ne $rawReleases) { @($rawReleases) } else { @() }
-        foreach ($rel in $releases) {
-            if ($rel.draft) { continue }
-            $picked = @(Pick-AssetsFromRelease $rel.assets $kind $arch)
-            if ($picked.Count -gt 0) {
-                Write-Ok "Resolved release $($rel.tag_name) ($($picked.Count) archive(s))"
-                return $picked
-            }
-        }
-        Write-WarnLine "No Windows binary assets found in recent GitHub API releases; falling back to build tag probe..."
-    } catch {
-        Write-WarnLine "GitHub API release query failed: $($_.Exception.Message)"
-    }
-
-    $tag = Resolve-ReleaseTagFallback
-    if ($tag) {
-        $base = "https://github.com/ggml-org/llama.cpp/releases/download/$tag"
-        if ($arch -eq "arm64") {
-            return @("$base/llama-$tag-bin-win-cpu-arm64.zip")
-        }
-        if ($kind -eq "cuda") {
-            return @(
-                "$base/llama-$tag-bin-win-cuda-12.4-x64.zip",
-                "$base/cudart-llama-bin-win-cuda-12.4-x64.zip"
-            )
-        }
-        if ($kind -eq "vulkan") {
-            return @("$base/llama-$tag-bin-win-vulkan-x64.zip")
-        }
-        return @("$base/llama-$tag-bin-win-cpu-x64.zip")
-    }
-    return @()
 }
 
 function Expand-ZipSafely([string]$zipPath, [string]$destDir) {
@@ -439,13 +399,17 @@ function Expand-ZipSafely([string]$zipPath, [string]$destDir) {
     }
 }
 
-function Install-FromArchives([string[]]$archives, [string]$installDir) {
+function Install-FromArchives($verifiedPairs, [string]$installDir) {
     $stage = Join-Path $installDir (".stage-" + $PID)
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     try {
-        foreach ($zip in $archives) {
-            Expand-ZipSafely $zip $stage
+        foreach ($item in @($verifiedPairs)) {
+            # Defense in depth: re-verify SHA-256 right before extraction.
+            if (-not (Test-VerifiedArchive $item.Path $item.Sha256)) {
+                throw "Refusing to extract unverified archive: $($item.Path)"
+            }
+            Expand-ZipSafely $item.Path $stage
         }
         $exe = Get-ChildItem -Path $stage -Filter "llama-server.exe" -Recurse -File | Select-Object -First 1
         if (-not $exe) {
@@ -465,31 +429,32 @@ function Install-FromArchives([string[]]$archives, [string]$installDir) {
 }
 
 function Try-InstallBackend([string]$kind, [string]$arch, [string]$dlDir, [string]$installDir) {
-    $archives = @(Find-LocalArchives $kind $arch)
-    if ($archives.Count -gt 0) {
-        Write-Step "Using verified pre-downloaded $kind archive(s)"
-        foreach ($a in $archives) { Write-Ok $a }
-    } else {
-        Write-Step "Resolving latest llama.cpp Windows release ($kind / $arch)"
-        $urls = @(Resolve-LatestLlamaAssets $kind $arch)
-        if ($urls.Count -eq 0) {
-            Write-WarnLine "No release assets resolved for backend '$kind'."
-            return @{ Ok = $false; DllMissing = $false }
-        }
-        foreach ($u in $urls) {
-            $name = Split-Path -Leaf ([Uri]$u).AbsolutePath
-            $dest = Join-Path $dlDir $name
-            if (-not (Download-WithMirrors $u $dest)) {
-                Write-WarnLine "Failed to download $name from GitHub and China mirrors."
-                return @{ Ok = $false; DllMissing = $false }
-            }
-            $archives += $dest
-        }
+    Write-Step "Preparing pinned llama.cpp $PINNED_LLAMA_TAG ($kind / $arch)"
+    $specs = @(Get-PinnedAssets $kind $arch)
+    if ($specs.Count -eq 0) {
+        Write-WarnLine "No pinned assets configured for backend '$kind/$arch'."
+        return @{ Ok = $false; DllMissing = $false }
     }
 
-    Write-Step "Extracting $kind runtime to $installDir"
+    $verifiedPairs = @()
+    foreach ($spec in $specs) {
+        $localHit = Find-VerifiedLocalArchive $spec.Name $spec.Sha256
+        if ($localHit) {
+            Write-Ok "Using SHA-256 verified local archive: $localHit"
+            $verifiedPairs += [PSCustomObject]@{ Path = $localHit; Sha256 = $spec.Sha256 }
+            continue
+        }
+        $dest = Join-Path $dlDir $spec.Name
+        if (-not (Download-WithMirrors $spec.Url $dest $spec.Sha256)) {
+            Write-WarnLine "Failed to download a SHA-256 verified copy of $($spec.Name) from GitHub and mirrors."
+            return @{ Ok = $false; DllMissing = $false }
+        }
+        $verifiedPairs += [PSCustomObject]@{ Path = $dest; Sha256 = $spec.Sha256 }
+    }
+
+    Write-Step "Extracting verified $kind runtime to $installDir"
     try {
-        Install-FromArchives $archives $installDir
+        Install-FromArchives $verifiedPairs $installDir
     } catch {
         Write-WarnLine "Extraction failed for $kind : $($_.Exception.Message)"
         return @{ Ok = $false; DllMissing = $false }
@@ -501,7 +466,7 @@ function Try-InstallBackend([string]$kind, [string]$arch, [string]$dlDir, [strin
 }
 
 Write-Host "============================================================" -ForegroundColor White
-Write-Host " Freefall Local Grounding Runtime Setup (llama.cpp)" -ForegroundColor White
+Write-Host " Freefall Local Grounding Runtime Setup (llama.cpp $PINNED_LLAMA_TAG)" -ForegroundColor White
 Write-Host " Target: $InstallDir" -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor White
 
@@ -553,7 +518,7 @@ if (-not $installedKind) {
         $vcUrl = if ($gpu.Arch -eq "arm64") { "https://aka.ms/vs/17/release/vc_redist.arm64.exe" } else { "https://aka.ms/vs/17/release/vc_redist.x64.exe" }
         Exit-WithPause 1 "llama-server.exe failed due to missing system DLLs (0xC0000135). Install Microsoft Visual C++ 2015-2022 Redistributable ($vcUrl) and retry."
     }
-    Exit-WithPause 1 "Could not install a working llama-server.exe after trying ($($fallbackChain -join ' -> ')). Check network/antivirus or place a llama-*-bin-win-*.zip in Downloads and retry."
+    Exit-WithPause 1 "Could not install a SHA-256 verified llama-server.exe ($PINNED_LLAMA_TAG) after trying ($($fallbackChain -join ' -> ')). Check network/antivirus or place the matching llama-$PINNED_LLAMA_TAG-bin-win-*.zip in Downloads and retry."
 }
 
 Write-Ok "Local grounding runtime ready ($installedKind): $(Join-Path $InstallDir 'llama-server.exe')"

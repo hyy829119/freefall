@@ -1825,7 +1825,7 @@ def interpreter_line(executable: str | None = None, prefix: str | None = None, b
     return f"brain python: {exe} (Python {platform.python_version()}, {origin})"
 
 
-def exit_with_app(stdin=None) -> None:
+def exit_with_app(stdin=None, on_eof=None) -> None:
     """Freefall.app keeps our stdin open; when the app goes away (even a crash
     or force quit) stdin closes and the brain it started exits with it, so a
     stale brain with old keys never outlives the app."""
@@ -1841,6 +1841,12 @@ def exit_with_app(stdin=None) -> None:
                 pass
         except (OSError, ValueError):
             pass
+        if on_eof is not None:
+            try:
+                on_eof()
+            except Exception:
+                pass
+            return
         # Like Ctrl+C, so serve's cleanup deletes the control endpoint: on
         # Windows SIGTERM is TerminateProcess and leaves control-<port>.json.
         _thread.interrupt_main()
@@ -1930,11 +1936,17 @@ def cmd_serve(args):
         )
 
     async def serve_while_the_app_is_there():
-        # Started with the loop running: its interrupt then cancels serve like
-        # Ctrl+C, never while asyncio.run is still building the loop.
+        # Started with the loop running: cancel the main task immediately on EOF
+        # (wakes POSIX kqueue/epoll selectors that _thread.interrupt_main alone
+        # does not interrupt) so serve's cleanup runs cleanly and exits 0.
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
         if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            exit_with_app()
-        await serve(args.host, args.port, cfg, on_ready=_announce_listening, owner_token=owner_token)
+            exit_with_app(on_eof=(lambda: loop.call_soon_threadsafe(task.cancel)) if task is not None else None)
+        try:
+            await serve(args.host, args.port, cfg, on_ready=_announce_listening, owner_token=owner_token)
+        except asyncio.CancelledError:
+            return
 
     # The watcher's interrupt is a KeyboardInterrupt that can land anywhere
     # below, the port-in-use handler included: the outer try catches it.

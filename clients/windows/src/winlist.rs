@@ -74,6 +74,12 @@ pub struct RawWindow {
     /// The window's own process image is ApplicationFrameHost.exe (read only
     /// for windows of FRAME_HOST_CLASS).
     pub frame_host: bool,
+    /// WS_EX_LAYERED or WS_EX_TRANSPARENT: may be see-through, so it never
+    /// counts as covering a password manager window behind it.
+    pub see_through: bool,
+    /// GetWindowDisplayAffinity is not WDA_NONE (or unreadable): excluded from
+    /// screen capture, so whatever is behind it remains visible in frames.
+    pub excluded_from_capture: bool,
 }
 
 /// The frame every Store (UWP) app is drawn in. It belongs to
@@ -197,6 +203,211 @@ pub fn window_infos(raws: &[RawWindow], start_time: &dyn Fn(u32) -> Option<u64>)
             ))
         })
         .collect()
+}
+
+/// Known desktop password manager executable stems (lowercase, without `.exe`).
+const PASSWORD_MANAGER_STEMS: &[&str] = &[
+    "1password",
+    "1password7",
+    "1password8",
+    "1password-gui",
+    "1password-browser-support",
+    "bitwarden",
+    "keepass",
+    "keepassxc",
+    "keepassx",
+    "dashlane",
+    "lastpass",
+    "proton pass",
+    "protonpass",
+    "enpass",
+    "nordpass",
+    "roboform",
+    "passeditor",
+    "keeper",
+    "keeperpasswordmanager",
+    "yubioath-desktop",
+    "yubico authenticator",
+    "authy desktop",
+    "ente_auth",
+    "credwiz",
+    "credentialuibroker",
+];
+
+/// Host executables that can host Windows's built-in Credential Manager window.
+const CREDENTIAL_MANAGER_HOSTS: &[&str] = &["explorer", "control", "rundll32", "mmc"];
+
+/// Upper bound on split strips per password manager window; exceeding it falls
+/// back to the bounding box of remaining strips (fail-closed, bounded memory).
+const MAX_EXPOSED_PIECES: usize = 64;
+
+fn image_stem(image_path: &str) -> String {
+    let base = image_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image_path)
+        .trim()
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Whether `image_path` is a Windows host process whose window title must be
+/// inspected to distinguish Credential Manager from ordinary windows.
+pub fn is_credential_manager_host(image_path: &str) -> bool {
+    let stem = image_stem(image_path);
+    !stem.is_empty() && CREDENTIAL_MANAGER_HOSTS.contains(&stem.as_str())
+}
+
+/// Whether a top-level window belongs to a desktop password manager or the
+/// Windows Credential Manager (matched by executable image name so browser tabs
+/// mentioning a password manager are never false-positively blacked out).
+pub fn is_password_manager(image_path: &str, title: &str) -> bool {
+    let stem = image_stem(image_path);
+    if stem.is_empty() {
+        return false;
+    }
+    if PASSWORD_MANAGER_STEMS.contains(&stem.as_str()) {
+        return true;
+    }
+    if CREDENTIAL_MANAGER_HOSTS.contains(&stem.as_str()) {
+        let low = title.trim().to_ascii_lowercase();
+        if low.contains("credential manager") || title.contains("凭据管理器") || title.contains("憑據管理員")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn bounding_box(rects: &[[f64; 4]]) -> [f64; 4] {
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for r in rects {
+        x0 = x0.min(r[0]);
+        y0 = y0.min(r[1]);
+        x1 = x1.max(r[0] + r[2]);
+        y1 = y1.max(r[1] + r[3]);
+    }
+    [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+}
+
+/// Subtract an opaque occluding rectangle `cover` (`[x, y, w, h]`) from `base`,
+/// returning 0..=4 non-empty exposed strips of `base`.
+fn subtract_rect(base: [f64; 4], cover: [f64; 4]) -> Vec<[f64; 4]> {
+    let (bx0, by0, bx1, by1) = (base[0], base[1], base[0] + base[2], base[1] + base[3]);
+    let (cx0, cy0, cx1, cy1) = (cover[0], cover[1], cover[0] + cover[2], cover[1] + cover[3]);
+    let ix0 = bx0.max(cx0);
+    let iy0 = by0.max(cy0);
+    let ix1 = bx1.min(cx1);
+    let iy1 = by1.min(cy1);
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return vec![base];
+    }
+    let mut out = Vec::with_capacity(4);
+    // Top strip
+    if iy0 > by0 {
+        out.push([bx0, by0, bx1 - bx0, iy0 - by0]);
+    }
+    // Bottom strip
+    if by1 > iy1 {
+        out.push([bx0, iy1, bx1 - bx0, by1 - iy1]);
+    }
+    // Left strip between iy0..iy1
+    if ix0 > bx0 {
+        out.push([bx0, iy0, ix0 - bx0, iy1 - iy0]);
+    }
+    // Right strip between iy0..iy1
+    if bx1 > ix1 {
+        out.push([ix1, iy0, bx1 - ix1, iy1 - iy0]);
+    }
+    out
+}
+
+/// Exposed screen rectangles (`[x, y, w, h]`) of on-screen password manager
+/// windows, subtracting opaque captured windows in front of them (topmost-first
+/// z-order). See-through (`WS_EX_LAYERED` / `WS_EX_TRANSPARENT`) and
+/// capture-excluded (`WDA_EXCLUDEFROMCAPTURE`) windows never count as covering a vault.
+pub fn password_manager_rects(
+    raws: &[RawWindow],
+    exe: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<[f64; 4]> {
+    let mut occluders: Vec<[f64; 4]> = Vec::new();
+    let mut masked: Vec<[f64; 4]> = Vec::new();
+    for w in raws {
+        if !w.on_screen() {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        let img = exe(pid).unwrap_or_default();
+        let rect = w.rect();
+        // Only query the window title (`GetWindowTextW`) for non-shell Credential
+        // Manager hosts; dedicated password managers match by executable alone.
+        let win_title = if !is_shell_window(&w.class) && is_credential_manager_host(&img) {
+            title(w.hwnd)
+        } else {
+            String::new()
+        };
+        if is_password_manager(&img, &win_title) {
+            let mut exposed = vec![rect];
+            for occ in &occluders {
+                let mut next = Vec::with_capacity(exposed.len());
+                for piece in exposed {
+                    next.extend(subtract_rect(piece, *occ));
+                }
+                if next.len() > MAX_EXPOSED_PIECES {
+                    // Fail closed to the bounding box of remaining exposed areas
+                    // rather than risking exponential fragmentation.
+                    exposed = vec![bounding_box(&next)];
+                    break;
+                }
+                exposed = next;
+                if exposed.is_empty() {
+                    break;
+                }
+            }
+            masked.extend(exposed);
+        }
+        if !w.see_through && !w.excluded_from_capture {
+            occluders.push(rect);
+        }
+    }
+    masked
+}
+
+/// Password manager screen rectangles for Private mode (direct per-window
+/// capture of `target_pid`): unrelated vaults floating over another bound app
+/// never appear in `target_pid`'s capture and must not punch holes in it, while
+/// if `target_pid` itself owns a vault or Credential Manager window, its full
+/// rect is masked regardless of occluders in front of it.
+pub fn password_manager_rects_for_pid(
+    raws: &[RawWindow],
+    target_pid: u32,
+    exe: &dyn Fn(u32) -> Option<String>,
+    title: &dyn Fn(isize) -> String,
+) -> Vec<[f64; 4]> {
+    let mut masked = Vec::new();
+    for w in raws {
+        if !w.on_screen() {
+            continue;
+        }
+        let (pid, _) = owner(w);
+        if pid != target_pid {
+            continue;
+        }
+        let img = exe(pid).unwrap_or_default();
+        let win_title = if !is_shell_window(&w.class) && is_credential_manager_host(&img) {
+            title(w.hwnd)
+        } else {
+            String::new()
+        };
+        if is_password_manager(&img, &win_title) {
+            masked.push(w.rect());
+        }
+    }
+    masked
 }
 
 /// The target's windows to capture in Private mode, bottom first (paint
@@ -1773,5 +1984,124 @@ mod open_window_tests {
             Some(401),
             "multiple windows of one app remain unambiguous"
         );
+    }
+
+    #[test]
+    fn password_manager_rects_masks_exposed_vaults_and_ignores_browsers_and_see_through_covers() {
+        let make = |hwnd: isize, pid: u32, bounds: [i32; 4]| RawWindow {
+            hwnd,
+            pid,
+            visible: true,
+            bounds,
+            ..Default::default()
+        };
+        let raws = vec![
+            // Topmost: Freefall's own capture-excluded overlay covering [0..400, 0..300] — must NOT uncover vault.
+            RawWindow {
+                excluded_from_capture: true,
+                ..make(1, 100, [0, 0, 400, 300])
+            },
+            // Transparent layered overlay covering [0..400, 0..300] — must NOT uncover vault.
+            RawWindow {
+                see_through: true,
+                ..make(2, 101, [0, 0, 400, 300])
+            },
+            // Opaque Chrome browser covering the left half [0..200, 0..300] (even with "1Password" in title!).
+            make(3, 102, [0, 0, 200, 300]),
+            // 1Password vault at [0..400, 0..300] -> only right half [200..400, 0..300] is exposed!
+            make(4, 103, [0, 0, 400, 300]),
+            // Windows Explorer showing Chinese Credential Manager at [500..800, 0..200].
+            make(5, 104, [500, 0, 800, 200]),
+            // Minimized Bitwarden vault — off screen, must not be masked.
+            RawWindow {
+                iconic: true,
+                ..make(6, 105, [0, 400, 300, 600])
+            },
+            // KeePassXC fully covered by Chrome [0..200, 0..300] -> 0 exposed strips.
+            make(7, 106, [10, 10, 150, 150]),
+        ];
+        let exe = |pid: u32| {
+            Some(
+                match pid {
+                    100 => r"C:\Program Files\Freefall\bin\freefall-app.exe",
+                    101 => r"C:\Windows\overlay.exe",
+                    102 => r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    103 => r"C:\fixture\1Password\1Password.exe",
+                    104 => r"C:\Windows\explorer.exe",
+                    105 => r"C:\Program Files\Bitwarden\Bitwarden.exe",
+                    _ => r"C:\Program Files\KeePassXC\KeePassXC.exe",
+                }
+                .to_string(),
+            )
+        };
+        let title_calls = std::cell::RefCell::new(Vec::<isize>::new());
+        let title = |hwnd: isize| {
+            title_calls.borrow_mut().push(hwnd);
+            match hwnd {
+                3 => "1Password docs - Google Chrome".into(),
+                5 => "控制面板 - 凭据管理器".into(),
+                _ => String::new(),
+            }
+        };
+
+        let rects = crate::winlist::password_manager_rects(&raws, &exe, &title);
+        assert_eq!(rects, vec![[200.0, 0.0, 200.0, 300.0], [500.0, 0.0, 300.0, 200.0]]);
+        // Only the Credential Manager host (explorer.exe, hwnd=5) should trigger a title lookup.
+        assert_eq!(*title_calls.borrow(), vec![5]);
+        assert!(crate::winlist::is_password_manager(
+            r"C:\Windows\System32\CredentialUIBroker.exe",
+            ""
+        ));
+        assert!(!crate::winlist::is_password_manager(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "Bitwarden Web Vault"
+        ));
+
+        // Private mode: unrelated vaults do not punch holes in Chrome (pid 102),
+        // while a directly bound vault (pid 103) is masked in full even under Chrome.
+        assert!(crate::winlist::password_manager_rects_for_pid(&raws, 102, &exe, &title).is_empty());
+        assert_eq!(
+            crate::winlist::password_manager_rects_for_pid(&raws, 103, &exe, &title),
+            vec![[0.0, 0.0, 400.0, 300.0]]
+        );
+        assert_eq!(
+            crate::winlist::password_manager_rects_for_pid(&raws, 104, &exe, &title),
+            vec![[500.0, 0.0, 300.0, 200.0]]
+        );
+    }
+
+    #[test]
+    fn password_manager_rects_caps_fragmentation_by_failing_closed_to_bounding_box() {
+        let mut raws = Vec::new();
+        // 80 tiny opaque windows punching holes across a vault exceeds MAX_EXPOSED_PIECES (64).
+        for i in 0..80 {
+            let x = (i % 10) * 80 + 15;
+            let y = (i / 10) * 60 + 15;
+            raws.push(RawWindow {
+                hwnd: i as isize + 1,
+                pid: 1,
+                visible: true,
+                bounds: [x, y, x + 20, y + 20],
+                ..Default::default()
+            });
+        }
+        raws.push(RawWindow {
+            hwnd: 999,
+            pid: 2,
+            visible: true,
+            bounds: [0, 0, 800, 500],
+            ..Default::default()
+        });
+        let exe = |pid: u32| {
+            Some(if pid == 2 {
+                r"C:\fixture\Bitwarden\Bitwarden.exe".into()
+            } else {
+                r"C:\Windows\notepad.exe".into()
+            })
+        };
+        let rects = crate::winlist::password_manager_rects(&raws, &exe, &|_| String::new());
+        assert!(!rects.is_empty());
+        assert!(rects.len() <= 64, "piece count must stay bounded: {}", rects.len());
+        assert_eq!(rects, vec![[0.0, 0.0, 800.0, 500.0]]);
     }
 }

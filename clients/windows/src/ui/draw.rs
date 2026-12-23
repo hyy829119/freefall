@@ -209,6 +209,8 @@ pub enum Hit {
     LiveToggle,
     DownloadUpdate,
     DismissUpdate,
+    RestartAsAdmin,
+    DismissUipiNotice,
     ConfirmApprove,
     ConfirmCancel,
     ConfirmBody,

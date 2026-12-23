@@ -387,6 +387,11 @@ pub struct Model {
     pub answer_note: Option<String>,
     pub notice: Option<String>,
     pub update_note: Option<String>,
+    /// True when this process runs elevated (as administrator).
+    pub running_as_admin: bool,
+    /// Actionable UIPI elevation notice shown when a target window runs elevated
+    /// while Freefall runs as a standard user (`asInvoker`).
+    pub uipi_note: Option<String>,
     pub confirm: Option<ConfirmPending>,
     /// Settings > Safety > Countdown cap in seconds (0 falls back to 10 s).
     pub confirm_countdown_s: f64,
@@ -409,6 +414,69 @@ pub struct Model {
     pub offer: Option<super::choice::Offer>,
     pub field_focused: bool,
     pub hover: Option<super::draw::Hit>,
+}
+
+/// Active 60 Hz frame cadence (~16 ms), gentle pointer-watch cadence (200 ms)
+/// when the companion has settled at a stationary pointer, and low-power 1 Hz
+/// watchdog cadence (1000 ms) when completely idle (M3).
+pub const TIMER_ACTIVE_MS: u32 = 16;
+pub const TIMER_COMPANION_REST_MS: u32 = 200;
+pub const TIMER_IDLE_MS: u32 = 1_000;
+
+/// Inputs to [`frame_timer_interval_ms`]: determines the GUI timer cadence so
+/// idle laptops do not wake 60 times a second when nothing is animating.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TimerDemand {
+    pub popover_visible: bool,
+    pub busy: bool,
+    pub confirm_open: bool,
+    pub voice_active: bool,
+    pub speaking: bool,
+    pub animating_overlay: bool,
+    pub companion_following: bool,
+    pub companion_settled: bool,
+}
+
+/// Choose the Win32 `SetTimer` interval in milliseconds for the current UI state.
+pub fn frame_timer_interval_ms(d: TimerDemand) -> u32 {
+    if d.popover_visible
+        || d.busy
+        || d.confirm_open
+        || d.voice_active
+        || d.speaking
+        || d.animating_overlay
+        || (d.companion_following && !d.companion_settled)
+    {
+        TIMER_ACTIVE_MS
+    } else if d.companion_following {
+        TIMER_COMPANION_REST_MS
+    } else {
+        TIMER_IDLE_MS
+    }
+}
+
+/// Strip an ASCII case-insensitive `uipi:` prefix from a UIPI notice.
+fn strip_uipi_prefix(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("uipi:") {
+        trimmed[5..].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// True when `text` reports a Windows UIPI elevation block where restarting
+/// Freefall as administrator for this session is the actionable remedy.
+pub fn is_uipi_elevation_message(text: &str) -> bool {
+    let low = text.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low.starts_with("uipi:") {
+        return true;
+    }
+    low.contains("runs as administrator")
+        && (low.contains("restart freefall as administrator") || low.contains("blocks input"))
 }
 
 impl Model {
@@ -739,6 +807,7 @@ impl Model {
                 self.local_live_errors = 0;
                 self.answer = None;
                 self.answer_note = None;
+                self.uipi_note = None;
                 self.confirm = None;
                 self.flight_target = None;
                 self.click_ripple_at = None;
@@ -890,9 +959,15 @@ impl Model {
             }
             SessionEvent::Said { text } => {
                 if !text.trim().is_empty() {
-                    self.answer = Some(text.clone());
-                    self.answer_is_problem = false;
-                    self.bubble = Some(Bubble::say(text, now));
+                    if !self.running_as_admin && is_uipi_elevation_message(&text) {
+                        let clean = strip_uipi_prefix(&text);
+                        self.uipi_note = Some(clean.clone());
+                        self.bubble = Some(Bubble::say(clean, now));
+                    } else {
+                        self.answer = Some(text.clone());
+                        self.answer_is_problem = false;
+                        self.bubble = Some(Bubble::say(text, now));
+                    }
                 }
             }
             SessionEvent::Confirm { summary, approved } => {
@@ -942,6 +1017,10 @@ impl Model {
                 }
                 if code == "insert" {
                     self.answer_note = Some(message);
+                } else if !self.running_as_admin && is_uipi_elevation_message(&message) {
+                    let clean = strip_uipi_prefix(&message);
+                    self.uipi_note = Some(clean.clone());
+                    self.set_buddy(BuddyState::Paused, &pill_words(&clean), now);
                 } else if self.busy() && matches!(code.as_str(), "audio" | "audio_empty" | "audio_busy") {
                     // Keep the active task's Now card and Buddy status intact when a stray voice tap fails.
                     self.notice = Some(message);
@@ -1043,9 +1122,15 @@ impl Model {
                     if stopped {
                         self.set_buddy(BuddyState::Idle, "", now);
                     } else if let Some(err) = error {
-                        self.answer = Some(problem_words(&err));
-                        self.answer_is_problem = true;
-                        self.set_buddy(BuddyState::Error, &pill_words(&problem_words(&err)), now);
+                        if !self.running_as_admin && is_uipi_elevation_message(&err) {
+                            let clean = strip_uipi_prefix(&err);
+                            self.uipi_note = Some(clean.clone());
+                            self.set_buddy(BuddyState::Paused, &pill_words(&clean), now);
+                        } else {
+                            self.answer = Some(problem_words(&err));
+                            self.answer_is_problem = true;
+                            self.set_buddy(BuddyState::Error, &pill_words(&problem_words(&err)), now);
+                        }
                     }
                     return;
                 };
@@ -1076,9 +1161,15 @@ impl Model {
                 if stopped {
                     self.set_buddy(BuddyState::Idle, "", now);
                 } else if let Some(err) = error {
-                    self.answer = Some(problem_words(&err));
-                    self.answer_is_problem = true;
-                    self.set_buddy(BuddyState::Error, &pill_words(&problem_words(&err)), now);
+                    if !self.running_as_admin && is_uipi_elevation_message(&err) {
+                        let clean = strip_uipi_prefix(&err);
+                        self.uipi_note = Some(clean.clone());
+                        self.set_buddy(BuddyState::Paused, &pill_words(&clean), now);
+                    } else {
+                        self.answer = Some(problem_words(&err));
+                        self.answer_is_problem = true;
+                        self.set_buddy(BuddyState::Error, &pill_words(&problem_words(&err)), now);
+                    }
                 } else {
                     self.set_buddy(BuddyState::Done, "Done", now);
                 }
@@ -2183,5 +2274,112 @@ mod tests {
         assert!(m.confirm.is_none());
         assert!(m.answer_note.is_none());
         assert_eq!(m.buddy, BuddyState::Idle);
+    }
+
+    #[test]
+    fn uipi_elevation_message_sets_actionable_uipi_note_only_when_not_admin() {
+        assert!(is_uipi_elevation_message(
+            "uipi: Taskmgr.exe runs as administrator and blocks input from standard Freefall"
+        ));
+        assert!(is_uipi_elevation_message(
+            "Taskmgr.exe runs as administrator and blocks input from standard Freefall; act on it yourself or restart Freefall as administrator"
+        ));
+        assert!(!is_uipi_elevation_message("Opened Notepad successfully."));
+
+        let mut std_user = Model::new("Ctrl+Space", true, Vec::new());
+        std_user.running_as_admin = false;
+        std_user.apply(
+            SessionEvent::Said {
+                text: "Taskmgr.exe runs as administrator and blocks input from standard Freefall; act on it yourself or restart Freefall as administrator".into(),
+            },
+            1.0,
+            100,
+        );
+        assert!(std_user.uipi_note.is_some());
+        assert!(
+            std_user.answer.is_none(),
+            "avoid duplicating the UIPI banner into the answer card"
+        );
+
+        // Submitting a new task clears the previous UIPI notice.
+        std_user.apply(
+            SessionEvent::Submitted {
+                text: "open notepad".into(),
+            },
+            2.0,
+            101,
+        );
+        assert!(std_user.uipi_note.is_none());
+
+        // Active task ending with an uppercase UIPI error also surfaces the banner without duplicating answer.
+        std_user.apply(
+            SessionEvent::Ended {
+                error: Some("UIPI: regedit.exe runs as administrator and blocks input".into()),
+                stopped: false,
+            },
+            2.5,
+            102,
+        );
+        assert_eq!(
+            std_user.uipi_note.as_deref(),
+            Some("regedit.exe runs as administrator and blocks input")
+        );
+        assert!(std_user.answer.is_none());
+
+        // When already running as administrator, never surface a restart-as-admin banner.
+        let mut admin = Model::new("Ctrl+Space", true, Vec::new());
+        admin.running_as_admin = true;
+        admin.apply(
+            SessionEvent::Said {
+                text: "Taskmgr.exe runs as administrator and blocks input from standard Freefall; act on it yourself or restart Freefall as administrator".into(),
+            },
+            1.0,
+            100,
+        );
+        assert!(admin.uipi_note.is_none());
+    }
+
+    #[test]
+    fn frame_timer_interval_drops_to_low_power_when_idle_and_promotes_when_active() {
+        let idle = TimerDemand::default();
+        assert_eq!(frame_timer_interval_ms(idle), TIMER_IDLE_MS);
+
+        // Settled companion following a stationary pointer runs at gentle 200 ms.
+        assert_eq!(
+            frame_timer_interval_ms(TimerDemand {
+                companion_following: true,
+                companion_settled: true,
+                ..idle
+            }),
+            TIMER_COMPANION_REST_MS
+        );
+        // Moving companion, visible popover, active task, voice, confirm, speech, or overlay -> 16 ms (60 Hz).
+        for active in [
+            TimerDemand {
+                companion_following: true,
+                companion_settled: false,
+                ..idle
+            },
+            TimerDemand {
+                popover_visible: true,
+                ..idle
+            },
+            TimerDemand { busy: true, ..idle },
+            TimerDemand {
+                confirm_open: true,
+                ..idle
+            },
+            TimerDemand {
+                voice_active: true,
+                ..idle
+            },
+            TimerDemand { speaking: true, ..idle },
+            TimerDemand {
+                animating_overlay: true,
+                ..idle
+            },
+        ] {
+            assert_eq!(frame_timer_interval_ms(active), TIMER_ACTIVE_MS, "{active:?}");
+        }
     }
 }

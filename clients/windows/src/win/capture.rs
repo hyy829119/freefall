@@ -1254,10 +1254,13 @@ impl WinCapture {
             (m.rect[2] - m.rect[0]).max(0) as u32,
             (m.rect[3] - m.rect[1]).max(0) as u32,
         ];
+        let before_pm = probe::password_manager_windows();
+        let mut effective_mask = plan.mask.clone();
+        effective_mask.extend(before_pm.iter().copied());
         let cache_key = GrabKey::Full {
             display,
             region: plan.region,
-            mask: plan.mask.clone(),
+            mask: effective_mask.clone(),
         };
         let mut checked_consent = false;
         loop {
@@ -1309,9 +1312,15 @@ impl WinCapture {
                                 .as_ref()
                                 .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".to_string())?;
                             let mut img = frame::crop_scaled(img, origin, expected_size, plan.region)?;
-                            frame::mask_scaled(&mut img, plan.region, &plan.mask);
+                            let after_pm = probe::password_manager_windows();
+                            let frame_mask = merge_masks(&effective_mask, &after_pm);
+                            frame::mask_scaled(&mut img, plan.region, &frame_mask);
                             let frame = encode(&self.jpeg, img, None, stream.captured_at)?;
-                            self.last.remember(cache_key, &frame);
+                            if before_pm == after_pm {
+                                self.last.remember(cache_key, &frame);
+                            } else {
+                                self.last.clear();
+                            }
                             return Ok(frame);
                         }
                         Err(why) if can_fallback => Transition::ToDxgi(why),
@@ -1349,9 +1358,15 @@ impl WinCapture {
                                     .as_ref()
                                     .ok_or_else(|| "capture: DXGI Desktop Duplication sent no frame".to_string())?;
                                 let mut img = frame::crop(img, origin, plan.region)?;
-                                frame::mask(&mut img, plan.region, &plan.mask);
+                                let after_pm = probe::password_manager_windows();
+                                let frame_mask = merge_masks(&effective_mask, &after_pm);
+                                frame::mask(&mut img, plan.region, &frame_mask);
                                 let frame = encode(&self.jpeg, img, None, stream.captured_at)?;
-                                self.last.remember(cache_key, &frame);
+                                if before_pm == after_pm {
+                                    self.last.remember(cache_key, &frame);
+                                } else {
+                                    self.last.clear();
+                                }
                                 return Ok(frame);
                             }
                             Err(DuplError::AccessLost) if attempt == 0 => {
@@ -1379,7 +1394,9 @@ impl WinCapture {
                 Grabber::Gdi => {
                     let img = gdi_capture(m.rect)?;
                     let mut img = frame::crop(&img, origin, plan.region)?;
-                    frame::mask(&mut img, plan.region, &plan.mask);
+                    let after_pm = probe::password_manager_windows();
+                    let frame_mask = merge_masks(&effective_mask, &after_pm);
+                    frame::mask(&mut img, plan.region, &frame_mask);
                     self.last.clear();
                     return encode(&self.jpeg, img, None, None);
                 }
@@ -1445,6 +1462,16 @@ impl WinCapture {
             .ok_or_else(|| "capture: Windows.Graphics.Capture sent no frame".to_string())?;
         Ok((img, changed))
     }
+}
+
+fn merge_masks(base: &[[f64; 4]], extra: &[[f64; 4]]) -> Vec<[f64; 4]> {
+    let mut out = base.to_vec();
+    for rect in extra {
+        if !out.contains(rect) {
+            out.push(*rect);
+        }
+    }
+    out
 }
 
 fn encode(jpeg: &Jpeg, img: Bgra, owner: Option<TargetBinding>, captured_at: Option<Instant>) -> Result<Frame, String> {
@@ -1594,10 +1621,12 @@ impl WinCapture {
             }
         }
         frame::private_capture_error(layers_meta.len(), skipped_invalid_arg, last_invalid_arg)?;
+        let mut effective_mask = plan.mask.clone();
+        effective_mask.extend(probe::password_manager_windows_for_pid(target.pid));
         let key = GrabKey::Private {
             target,
             region: plan.region,
-            mask: plan.mask.clone(),
+            mask: effective_mask.clone(),
             layers: layers_meta.clone(),
         };
         if let Some(frame) = last.reuse(&key, changed) {
@@ -1622,7 +1651,7 @@ impl WinCapture {
             .filter_map(|(hwnd, _, _)| streams.get(hwnd).and_then(|s| s.captured_at))
             .max();
         let mut img = frame::composite(plan.region, &layers);
-        frame::mask(&mut img, plan.region, &plan.mask);
+        frame::mask(&mut img, plan.region, &effective_mask);
         let frame = encode(jpeg, img, Some(target), captured_at)?;
         last.remember(key, &frame);
         Ok(frame)

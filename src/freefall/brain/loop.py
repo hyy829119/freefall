@@ -3551,7 +3551,7 @@ class Brain:
                     self.interrupted.clear()
                     self._interrupt_reasons.clear()
                     return (
-                        "stopped",
+                        "timeout",
                         "the user took over",
                         "the run's time limit passed while waiting for the user to be idle",
                     )
@@ -3720,6 +3720,11 @@ class Brain:
         self._burst_turns = 0
         self._burst_actions.clear()
         self._escalate_reason = None
+
+        if trigger == "done_verify" and report.parse_failed:
+            # Model did not produce valid System 2 JSON on completion check: fall back
+            # cleanly to step_done verification instead of looping until max_turns.
+            return "error"
 
         if decision.task_completed:
             plan_txt = decision.next_action_plan.strip()
@@ -4004,7 +4009,15 @@ class Brain:
                     result.status, result.summary = "unverified", summary
                     result.error = "model said done but its last action changed nothing on screen (no turns left)"
                     break
-                if self._reflect_enabled() and not self.cfg.dry_run:
+                has_post_actions = bool(self._burst_actions or self._last_mutating_cmd is not None or self.confirmed)
+                explicit_reflect = (self.cfg.post_reflect or "").strip().lower() in (
+                    "smart",
+                    "always",
+                    "on",
+                    "true",
+                    "1",
+                )
+                if self._reflect_enabled() and not self.cfg.dry_run and (has_post_actions or explicit_reflect):
                     outcome = await self._run_post_reflection(
                         turn=turn,
                         trigger="done_verify",

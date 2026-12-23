@@ -394,11 +394,10 @@ def _download_one_resumable(
                         cl = resp.headers.get("Content-Length", "")
                         total_hint = int(cl) if cl.isdigit() else rf.size
 
-                    mode = "ab" if append else "wb"
                     written = existing
                     since_flush = 0
                     last_flush = time.monotonic()
-                    with resume.open(mode) as fh:
+                    with resume.open("ab") if append else resume.open("wb") as fh:
                         for chunk in resp.iter_bytes(CHUNK):
                             if not chunk:
                                 continue

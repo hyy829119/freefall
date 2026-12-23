@@ -14,8 +14,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetParent, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetParent,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -39,6 +40,21 @@ fn open(pid: u32) -> Option<Process> {
     // SAFETY: query access plus SYNCHRONIZE (to tell a live process from an
     // exited one); the handle is owned by Process.
     unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }
+        .ok()
+        .map(Process)
+}
+
+/// Open a process with `PROCESS_QUERY_LIMITED_INFORMATION` only (no
+/// `PROCESS_SYNCHRONIZE`), which succeeds across elevation boundaries so a
+/// standard-user (`asInvoker`) Freefall can still identify elevated password
+/// managers (`CredentialUIBroker.exe`, elevated KeePass/1Password) and read
+/// process image paths.
+fn open_query_only(pid: u32) -> Option<Process> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: read-only limited query access; the handle is owned by Process.
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
         .ok()
         .map(Process)
 }
@@ -72,9 +88,9 @@ pub fn memo_start_time() -> impl Fn(u32) -> Option<u64> {
     winlist::memo_by_pid(start_time)
 }
 
-/// Full image path of a process (for `--private NAME`).
+/// Full image path of a process (for `--private NAME` and password-manager masking).
 pub fn image_path(pid: u32) -> Option<String> {
-    let p = open(pid)?;
+    let p = open_query_only(pid)?;
     let mut buf = vec![0u16; 1024];
     let mut len = buf.len() as u32;
     // SAFETY: buf holds len u16s; len is updated to the written length.
@@ -86,7 +102,7 @@ pub fn image_path(pid: u32) -> Option<String> {
 /// cannot be read. Windows keeps a non-elevated process from reading an
 /// elevated app's UI Automation tree or sending it input (#893).
 pub fn elevated(pid: u32) -> Option<bool> {
-    let p = open(pid)?;
+    let p = open_query_only(pid)?;
     let mut token = HANDLE::default();
     // SAFETY: a process handle we own; the token handle is closed below.
     unsafe { OpenProcessToken(p.0, TOKEN_QUERY, &mut token) }.ok()?;
@@ -240,6 +256,18 @@ fn frame_host(pid: u32, class: &str) -> bool {
 fn raw_window(h: HWND) -> RawWindow {
     // SAFETY: read-only queries on a window handle; a stale handle fails harmlessly.
     unsafe {
+        let visible = IsWindowVisible(h).as_bool();
+        let class = class_name(h);
+        let pid = pid_of(h);
+        if !visible {
+            return RawWindow {
+                hwnd: h.0 as isize,
+                pid,
+                class,
+                visible: false,
+                ..Default::default()
+            };
+        }
         let mut cloaked = 0u32;
         let cloaked =
             DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4).is_ok() && cloaked != 0;
@@ -255,21 +283,35 @@ fn raw_window(h: HWND) -> RawWindow {
             let _ = GetWindowRect(h, &mut r);
         }
         let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-        let class = class_name(h);
-        let pid = pid_of(h);
         RawWindow {
             hwnd: h.0 as isize,
             pid,
             hosted: hosted(h, &class),
             frame_host: frame_host(pid, &class),
             class,
-            visible: IsWindowVisible(h).as_bool(),
+            visible,
             cloaked,
             iconic: IsIconic(h).as_bool(),
             tool: ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0,
             bounds: [r.left, r.top, r.right, r.bottom],
+            see_through: ex & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) != 0,
+            excluded_from_capture: {
+                let mut affinity = 0u32;
+                // Unreadable affinity counts as excluded: never assume it hides a vault.
+                GetWindowDisplayAffinity(h, &mut affinity).is_err() || affinity != 0
+            },
         }
     }
+}
+
+fn window_text(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: fills local UTF-16 buffer; returns character count without NUL.
+    let n = unsafe { GetWindowTextW(h, &mut buf) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])
 }
 
 /// Visible top-level windows with their app instance, topmost first.
@@ -278,6 +320,24 @@ pub fn windows() -> Vec<(isize, WindowInfo)> {
     // process again for every window it owns.
     let start_times = memo_start_time();
     winlist::window_infos(&raw_windows(), &start_times)
+}
+
+/// Exposed screen rectangles (`[x, y, w, h]`) of on-screen password manager
+/// windows to black out before encoding captured full-screen frames.
+pub fn password_manager_windows() -> Vec<[f64; 4]> {
+    let cache = std::cell::RefCell::new(std::collections::HashMap::<u32, Option<String>>::new());
+    let exe = |pid: u32| cache.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
+    let title = |raw_hwnd: isize| window_text(hwnd(raw_hwnd));
+    winlist::password_manager_rects(&raw_windows(), &exe, &title)
+}
+
+/// Password manager screen rectangles for Private mode (direct per-window
+/// capture of `target_pid`).
+pub fn password_manager_windows_for_pid(target_pid: u32) -> Vec<[f64; 4]> {
+    let cache = std::cell::RefCell::new(std::collections::HashMap::<u32, Option<String>>::new());
+    let exe = |pid: u32| cache.borrow_mut().entry(pid).or_insert_with(|| image_path(pid)).clone();
+    let title = |raw_hwnd: isize| window_text(hwnd(raw_hwnd));
+    winlist::password_manager_rects_for_pid(&raw_windows(), target_pid, &exe, &title)
 }
 
 /// The real process probe for the frame guard.

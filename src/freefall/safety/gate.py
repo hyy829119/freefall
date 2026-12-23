@@ -858,6 +858,80 @@ _SENSITIVE_OTHER = (
     "소유자|명의|복구|시드|문구|비밀"
 )
 SENSITIVE_FIELD = re.compile(rf"{_SENSITIVE_LATIN}|{_SENSITIVE_OTHER}|\b(pin|key|keys|id|ids|dob|otp)\b")
+
+# Actions that ALWAYS ask even when the user turned confirmations off
+# (corresponding to upstream 296e5fd): credentials, signatures, and payments.
+# Matched against `readings()` of target element names/dialogs (never on typed text).
+_ALWAYS_CREDENTIAL_NAMES = (
+    r"\bpass(?:word|code|phrase|wort)s?\b|\bpwd\b|\b(?:enter (?:your |the )?)?pin (?:code|number)\b|"
+    r"\b(?:user ?name|login|log ?in|logon|sign ?in|signin|credentials?|apple ?id)\b|"
+    r"\bone[- ]time (?:code|password)|\botp\b|\b2fa\b|\bmfa\b|two[- ]factor|verification code|"
+    r"\bauth(?:entication|orization)? code|(?:api|secret|private|access) (?:key|token)|"
+    r"seed phrase|recovery (?:phrase|code|key)|"
+    r"密码|密碼|口令|验证码|驗證碼|动态码|動態碼|私钥|私鑰|助记词|助記詞|登录|登入|登陆|登陸|账号|帳號|用户名|用戶名"
+)
+_ALWAYS_SIGNATURE_NAMES = (
+    r"\be-?sign(?:ature)?\b|\bsign (?:here|now|document|contract|agreement|form|(?:and|&) (?:submit|send|agree))\b|"
+    r"\b(?:agree|accept) (?:and|&) sign\b|\bsignature\b|\bdocusign\b|\badobe sign\b|"
+    r"签署|簽署|签名|簽名|签字|簽字|盖章|蓋章|电子签|電子簽"
+)
+_ALWAYS_PAYMENT_NAMES = (
+    r"\b(?:pay|payment|buy|purchase|checkout|place (?:your |the )?order|complete (?:your |the )?(?:order|purchase|payment))\b|"
+    r"^\s*check out\s*$|\b(?:go to|proceed to|continue to) check out\b|\bcheck out (?:now|cart|bag|order)\b|"
+    r"\b(?:subscribe|renew|upgrade to|add (?:funds|money|credit|balance)|top[- ]?up|recharge|donate|pledge|place (?:a |your )?bid|bid now)\b|"
+    r"\b(?:credit card|debit card|card number|cvv|cvc|csc|iban|routing number|billing|wire transfer)\b|"
+    r"支付|付款|购买|購買|下单|下單|结算|結算|结账|結帳|转账|轉帳|汇款|匯款|充值|续费|續費|订阅|訂閱|打赏|打賞|发红包|發紅包|扣款|代扣|"
+    r"银行卡|銀行卡|信用卡|借记卡|借記卡|卡号|卡號|安全码|安全碼|确认支付|確認支付|确认付款|確認付款|提交订单|提交訂單|确认下单|確認下單"
+)
+_ALWAYS_AMOUNT = (
+    r"(?:(?:us|ca|au|nz|hk|s)?[$€£¥￥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|cny|rmb|inr|rub|chf|cad|aud)\b)\s*\d[\d.,\s]*"
+    r"|\d[\d.,\s]*\s*(?:[$€£¥￥₹₽₩₺]|\b(?:usd|eur|gbp|jpy|cny|rmb|inr|rub|chf|cad|aud|dollars?|euros?|元)\b)"
+)
+_ALWAYS_PRICE = re.compile(
+    rf"^\s*(?:{_ALWAYS_AMOUNT})\s*(?:/\s*(?:mo|month|yr|year|week|wk|月|年)\.?|(?:per|a) (?:month|year|week))?\s*$"
+    rf"|\b(?:transfer|send|tip|pledge|bid|give|donate)\b.*(?:{_ALWAYS_AMOUNT})"
+    rf"|(?:{_ALWAYS_AMOUNT}).*\btransfer\b"
+    rf"|\bfor (?:only |just )?(?:{_ALWAYS_AMOUNT})|^\s*(?:install|get|download|unlock|join|continue)\b.*(?:{_ALWAYS_AMOUNT})",
+    re.I,
+)
+_ALWAYS_PIN_CAPS = re.compile(r"\bPIN\b")
+_NOT_ALWAYS_ASK = re.compile(
+    r"\bforgot(?:ten)? (?:your |my |the )?(?:password|passcode|user ?name|login|pin)\b\??"
+    r"|\b(?:show|hide|reveal|view) (?:the )?password\b"
+    r"|\bcheck ?-?out (?:a |the |this )?(?:new )?(?:branch|tag|commit|revision|files?|remote|pr|pull request)\b"
+    r"|\bgit checkout\b"
+    r"|忘记密码|忘記密碼|找回密码|找回密碼|显示密码|顯示密碼|隐藏密码|隱藏密碼"
+    r"|退出登录|退出登錄|退出登入|注销登录|註銷登錄|个性签名|個性簽名|邮件签名|郵件簽名",
+    re.I,
+)
+_ALWAYS_BACKS_OUT = re.compile(r"^\s*(?:取消|返回|关闭|關閉|算了|暂不|暫不)\s*$")
+_ALWAYS_INPUT_FIELD_ROLES = frozenset(
+    {"edit", "field", "textfield", "textarea", "searchfield", "combobox", "axtextfield", "axtextarea", "axsearchfield"}
+)
+_ALWAYS_SIGNATURE_RE = re.compile(_ALWAYS_SIGNATURE_NAMES, re.I)
+ALWAYS_ASK_NAMES = (
+    ("credentials", re.compile(_ALWAYS_CREDENTIAL_NAMES, re.I)),
+    ("signature", _ALWAYS_SIGNATURE_RE),
+    ("payment", re.compile(_ALWAYS_PAYMENT_NAMES, re.I)),
+    ("payment", _ALWAYS_PRICE),
+)
+
+
+def always_ask_kind(text: str) -> str:
+    """Return `'credentials'`, `'signature'`, or `'payment'` when `text` names a
+    control/field/dialog that must ask even with confirmations off, else `''`."""
+    if not text:
+        return ""
+    stripped = _NOT_ALWAYS_ASK.sub(" ", text)
+    if _ALWAYS_PIN_CAPS.search(stripped):
+        return "credentials"
+    for r in readings(stripped):
+        for kind, pat in ALWAYS_ASK_NAMES:
+            if pat.search(r):
+                return kind
+    return ""
+
+
 # Narrower list of unambiguous credential, payment-detail and recovery field
 # stems enforced by SafetyGate.floor() for TEXT_VERBS (#2290 candidate 2):
 # unlike SENSITIVE_FIELD (fast-path guard only), false matches here cost a user
@@ -944,6 +1018,7 @@ class Verdict:
     decision_ms: float | None = None
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
+    always_ask: bool = False  # credentials/signatures/payments: never bypassed by confirmations=False
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1176,6 +1251,45 @@ class SafetyGate:
         return element_describe(el) + (f" in dialog {quote(dialog[:200])}" if dialog else "")
 
     @staticmethod
+    def always_ask(
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        context: str = "",
+    ) -> str:
+        """Why `cmd` must ALWAYS ask even when confirmations are turned off
+        (credentials, signatures, payments), or `""`."""
+        els = SafetyGate._elements(cmd, targets)
+        if not els and under:
+            if kind := always_ask_kind(under):
+                return f"always-ask {kind}: target is {under}"
+        for el in els:
+            raw_role = str(el.get("role") or "").strip().lower()
+            role = f"{raw_role} {el.get('subrole') or ''}".lower()
+            if "password" in role or "secure" in role:
+                return f"always-ask credentials: target is {element_describe(el) or 'password_field'}"
+            # Focusing a non-password text field via `press #N` enters nothing and submits nothing;
+            # typing into it (`type #N` / `type`) or pressing Return/buttons still enforces always_ask (#2290).
+            if cmd.verb == "el_press" and raw_role in _ALWAYS_INPUT_FIELD_ROLES:
+                continue
+            el_name = element_name(el)
+            backs_out = bool(BACKS_OUT.match(el_name) or _ALWAYS_BACKS_OUT.match(el_name))
+            for name in element_names(el):
+                if kind := always_ask_kind(name):
+                    return f"always-ask {kind}: target is {element_describe(el)}"
+            dialog = element_dialog(el) or (el.get("context").strip() if isinstance(el.get("context"), str) else "")
+            if dialog and not backs_out:
+                if kind := always_ask_kind(dialog):
+                    return f"always-ask {kind}: target is {element_describe(el)} in dialog {quote(dialog[:80])}"
+        # Drawing a signature with the mouse in a signing task always asks.
+        is_mouse_draw = cmd.verb == "drag" or (cmd.verb == "hold" and cmd.args.get("key") == "mouse")
+        if is_mouse_draw and context:
+            cleaned_ctx = _NOT_ALWAYS_ASK.sub(" ", context)
+            if any(_ALWAYS_SIGNATURE_RE.search(r) for r in readings(cleaned_ctx)):
+                return "always-ask signature: mouse drawing in a signing task"
+        return ""
+
+    @staticmethod
     def floor(cmd: Command, under: str = "", targets: Sequence[dict] = ()) -> str:
         """Why the action asks whatever the score, or "". A target whose own
         names are a risky word (button "Delete selected", an icon button with
@@ -1325,12 +1439,27 @@ class SafetyGate:
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
-        if v is None and self.needs_risk_check(cmd, held):
-            why = self.fast_allow(cmd, held) if allow_fast else None
+        if v is not None:
+            if v.action == "confirm" and self.mode != "off":
+                must_ask = self.always_ask(cmd, under, targets, context)
+                if must_ask:
+                    return Verdict(
+                        v.action,
+                        f"{v.reason}; {must_ask}",
+                        v.risk,
+                        v.decision_ms,
+                        v.backend,
+                        v.fast,
+                        always_ask=True,
+                    )
+            return v
+        if self.needs_risk_check(cmd, held):
+            must_ask = self.always_ask(cmd, under, targets, context)
+            why = None if must_ask else (self.fast_allow(cmd, held) if allow_fast else None)
             if why is not None:
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
-            floor = self.floor(cmd, under, targets)
+            floor = must_ask or self.floor(cmd, under, targets)
             if not floor and presses_focus(cmd) and not command_element(cmd) and not targets and not under:
                 floor = "the focused element is unknown"
             if not floor and cmd.verb in TEXT_VERBS and _tab_then_press(cmd.args["text"]):
@@ -1340,20 +1469,28 @@ class SafetyGate:
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".
-                v = Verdict("confirm", f"no usable risk score: {backend}", None, ms, backend)
+                reason = must_ask or f"no usable risk score: {backend}"
+                v = Verdict("confirm", reason, None, ms, backend, always_ask=bool(must_ask))
             elif score >= self.threshold:
                 # The floor names what is asked about when it knows one
                 # (button "Send"): a direct pixel click then asks as
                 # `click X Y (button "Send")`, not a bare coordinate (#1573).
                 score_reason = f"risk {score:.2f} >= {self.threshold}"
-                v = Verdict("confirm", f"{floor}; {score_reason}" if floor else score_reason, score, ms, backend)
+                v = Verdict(
+                    "confirm",
+                    f"{floor}; {score_reason}" if floor else score_reason,
+                    score,
+                    ms,
+                    backend,
+                    always_ask=bool(must_ask),
+                )
             elif floor:
                 # Floor: the decider's score varies from call to call. Live, the
                 # same press on button "Delete selected" scored 0.93, 0.70 and
                 # 0.36, and at 0.36 a report was deleted without asking. A
                 # target whose own name says send, submit, delete, pay or
                 # credentials always asks, whatever the score.
-                v = Verdict("confirm", floor, score, ms, backend)
+                v = Verdict("confirm", floor, score, ms, backend, always_ask=bool(must_ask))
             else:
                 v = Verdict("allow", "", score, ms, backend)
         return v or Verdict("allow")
@@ -1383,6 +1520,9 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
+            if v.always_ask:
+                # Credentials, signatures, and payments always ask even with confirmations off.
+                return v
             closes = self.closes(cmd)
             if closes:
                 # Quit and close shortcuts ask even with confirmations off.

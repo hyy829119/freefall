@@ -1042,6 +1042,13 @@ const ZH: &[(&str, &str)] = &[
     ),
     ("History\u{2026}", "历史记录\u{2026}"),
     ("Settings\u{2026}", "设置\u{2026}"),
+    ("Restart as administrator", "以管理员身份重启"),
+    ("Running as administrator", "正在以管理员身份运行"),
+    ("Administrator restart was canceled.", "已取消以管理员身份重启。"),
+    (
+        "Could not restart Freefall as administrator.",
+        "无法以管理员身份重启 Freefall。",
+    ),
     ("Quit Freefall", "退出 Freefall"),
     ("Freefall companion", "Freefall 伙伴"),
     (

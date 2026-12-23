@@ -138,11 +138,17 @@ def proxy_passwords() -> list[str]:
     from urllib.parse import unquote, urlsplit
 
     try:
-        proxies = urllib.request.getproxies()
+        urls = list(urllib.request.getproxies().values())
     except Exception:
-        return []
+        urls = []
+    # Also scan every *_PROXY / *_proxy env var directly so a container's lowercase
+    # `https_proxy` never shadows an uppercase `HTTPS_PROXY` password (or vice versa).
+    for k, v in os.environ.items():
+        low = k.lower()
+        if v and low.endswith("_proxy") and low != "no_proxy":
+            urls.append(v)
     out: set[str] = set()
-    for url in proxies.values():
+    for url in urls:
         try:
             password = urlsplit(url if "://" in url else f"//{url}").password
         except ValueError:

@@ -129,19 +129,180 @@ impl LocalAction {
 }
 
 pub fn is_shell_executable(program: &str) -> bool {
-    let trimmed = program.trim();
+    let trimmed = program.trim().trim_matches(|c: char| matches!(c, '"' | '\'')).trim();
     if trimmed.is_empty() {
         return false;
     }
-    let base = trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(trimmed)
+    let last_seg = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    // Strip NTFS Alternate Data Streams (`cmd.exe::$DATA`) and Windows trailing
+    // dots/spaces (`cmd.exe.`) that Win32 path normalization ignores.
+    let no_ads = last_seg.split(':').next().unwrap_or(last_seg);
+    let base = no_ads
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
         .to_ascii_lowercase();
+    if base.is_empty() {
+        return false;
+    }
+    // Script, package, and installer file extensions always require explicit confirmation.
+    if [
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".mts",
+        ".wsf",
+        ".hta",
+        ".py",
+        ".pyw",
+        ".rb",
+        ".pl",
+        ".php",
+        ".sh",
+        ".command",
+        ".msi",
+        ".msp",
+        ".msix",
+        ".appx",
+        ".msc",
+        ".cpl",
+        ".inf",
+        ".reg",
+        ".jar",
+        ".jnlp",
+        ".lnk",
+        ".url",
+        ".pif",
+        ".scr",
+        ".com",
+        ".appref-ms",
+    ]
+    .iter()
+    .any(|ext| base.ends_with(ext))
+    {
+        return true;
+    }
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
+    if stem.starts_with("python3.") || stem.starts_with("pythonw3.") {
+        return true;
+    }
     matches!(
         stem,
-        "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "zsh" | "fish" | "wsl" | "wscript" | "cscript" | "mshta"
+        // Shells & script hosts
+        "cmd"
+            | "powershell"
+            | "powershell_ise"
+            | "pwsh"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "wsl"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "scriptrunner"
+            | "presentationhost"
+            // Windows LOLBins & system administration utilities (M4)
+            | "rundll32"
+            | "regsvr32"
+            | "msiexec"
+            | "certutil"
+            | "bitsadmin"
+            | "schtasks"
+            | "at"
+            | "wmic"
+            | "forfiles"
+            | "pcalua"
+            | "conhost"
+            | "wt"
+            | "reg"
+            | "sc"
+            | "net"
+            | "net1"
+            | "diskpart"
+            | "bcdedit"
+            | "takeown"
+            | "icacls"
+            | "cacls"
+            | "attrib"
+            | "robocopy"
+            | "xcopy"
+            | "cmdkey"
+            | "cmstp"
+            | "installutil"
+            | "msbuild"
+            | "hh"
+            | "odbcconf"
+            | "mavinject"
+            | "verclsid"
+            | "control"
+            | "vssadmin"
+            | "wbadmin"
+            | "wevtutil"
+            | "pnputil"
+            | "dism"
+            | "fsutil"
+            | "taskkill"
+            | "shutdown"
+            | "format"
+            | "esentutl"
+            | "expand"
+            | "extrac32"
+            | "makecab"
+            // Network & remote execution tools
+            | "ssh"
+            | "scp"
+            | "sftp"
+            | "curl"
+            | "wget"
+            | "tar"
+            | "ftp"
+            | "tftp"
+            // Language runtimes, interpreters & package managers capable of arbitrary code execution
+            | "python"
+            | "python3"
+            | "pythonw"
+            | "py"
+            | "node"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "rscript"
+            | "java"
+            | "javaw"
+            | "dotnet"
+            | "go"
+            | "cargo"
+            | "git"
+            | "npm"
+            | "npx"
+            | "pnpm"
+            | "yarn"
+            | "pip"
+            | "pip3"
+            | "uv"
+            | "uvx"
+            | "winget"
+            | "choco"
+            | "scoop"
     )
 }
 
@@ -291,7 +452,7 @@ impl LocalActionStore {
                 program: "explorer.exe".into(),
                 args: vec!["shell:Downloads".into()],
                 cwd: None,
-                confirm: false,
+                confirm: true,
                 timeout_ms: 4_000,
             },
             LocalAction {
@@ -301,7 +462,7 @@ impl LocalActionStore {
                 program: "notepad.exe".into(),
                 args: Vec::new(),
                 cwd: None,
-                confirm: false,
+                confirm: true,
                 timeout_ms: 4_000,
             },
             LocalAction {
@@ -311,7 +472,7 @@ impl LocalActionStore {
                 program: "calc.exe".into(),
                 args: Vec::new(),
                 cwd: None,
-                confirm: false,
+                confirm: true,
                 timeout_ms: 4_000,
             },
         ]
@@ -323,10 +484,15 @@ pub fn redact_output(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_OUTPUT_CHARS));
     for line in raw.lines() {
         let mut cleaned = String::with_capacity(line.len());
+        let mut next_is_bearer_secret = false;
         for word in line.split_inclusive(char::is_whitespace) {
             let trimmed = word.trim();
             let suffix = &word[trimmed.len()..];
-            if looks_like_secret_token(trimmed) {
+            let redact = (next_is_bearer_secret && trimmed.len() >= 8) || looks_like_secret_token(trimmed);
+            next_is_bearer_secret = trimmed
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'))
+                .eq_ignore_ascii_case("bearer");
+            if redact {
                 cleaned.push_str("[REDACTED]");
                 cleaned.push_str(suffix);
             } else {
@@ -363,7 +529,7 @@ fn looks_like_secret_token(token: &str) -> bool {
         "github_pat_",
         "xoxb-",
         "xoxp-",
-        "Bearer ",
+        "eyJ",
     ];
     if PREFIXES.iter().any(|p| t.starts_with(p)) {
         return true;
@@ -530,6 +696,49 @@ mod tests {
             timeout_ms: 4_000,
         };
         assert!(bad.validate().is_err());
+
+        // M4: LOLBins, interpreters, and script extensions force confirmation even when confirm=false,
+        // including Windows path-normalization tricks (quotes, trailing dots, NTFS ADS).
+        for dangerous in [
+            "rundll32.exe",
+            "regsvr32",
+            "msiexec.exe",
+            "certutil.exe",
+            "bitsadmin.exe",
+            "schtasks.exe",
+            "msbuild.exe",
+            "cmstp.exe",
+            "curl.exe",
+            "git.exe",
+            r"C:\Python313\python.exe",
+            r"C:\Python313\python3.13.exe",
+            "node.exe",
+            r"C:\scripts\deploy.bat",
+            r"C:\scripts\run.ps1",
+            "cmd.exe.",
+            "\"powershell.exe\"",
+            "cmd.exe::$DATA",
+        ] {
+            let act = LocalAction {
+                id: "danger".into(),
+                label: "Danger".into(),
+                triggers: vec![],
+                program: dangerous.into(),
+                args: vec![],
+                cwd: None,
+                confirm: false,
+                timeout_ms: 4_000,
+            };
+            assert!(act.is_shell_program(), "expected high-risk program: {dangerous}");
+            assert!(act.effective_confirm(), "must force confirm: {dangerous}");
+            assert!(act.sanitized().confirm, "sanitized must force confirm: {dangerous}");
+        }
+
+        // Omitting `confirm` in JSON defaults to confirm=true (ask first unless explicitly trusted).
+        let parsed: LocalAction =
+            serde_json::from_str(r#"{"id":"open-np","label":"Notepad","program":"notepad.exe"}"#).unwrap();
+        assert!(parsed.confirm && parsed.effective_confirm());
+        assert!(LocalActionStore::starter_templates().iter().all(|a| a.confirm));
     }
 
     #[test]
@@ -563,10 +772,11 @@ mod tests {
 
     #[test]
     fn redact_output_strips_api_keys_and_key_value_secrets() {
-        let raw = "status=ok token=supersecret12345 key=sk-1234567890abcdef12345678 done";
+        let raw = "status=ok token=supersecret12345 key=sk-1234567890abcdef12345678 Authorization: Bearer mySecretToken999 done";
         let safe = redact_output(raw);
         assert!(!safe.contains("supersecret12345"));
         assert!(!safe.contains("sk-1234567890abcdef12345678"));
+        assert!(!safe.contains("mySecretToken999"));
         assert!(safe.contains("[REDACTED]"));
         assert!(safe.contains("status=ok"));
     }

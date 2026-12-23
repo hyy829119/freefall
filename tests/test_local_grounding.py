@@ -528,22 +528,47 @@ def test_round2_provider_recovers_once_after_llama_server_crash(tmp_path: Path, 
 
 
 def test_round3_setup_llama_server_script_hardening_invariants():
+    import re
+
     script = Path("scripts/setup-llama-server.ps1").read_text(encoding="utf-8")
-    assert "Test-ValidZip" in script
-    assert "Expand-ZipSafely" in script
-    assert "Refusing unsafe ZIP entry" in script
-    assert "cudart-llama-bin-win-cuda-" in script
-    assert "Test-LlamaServerReady" in script
-    assert "Stop-InstalledLlamaServer" in script
-    assert "Clear-InstalledBinaries" in script
-    assert "Test-HasVulkanRuntime" in script
-    assert "Test-HasVcRuntime" in script
-    assert "551.61" in script
-    assert "releases?per_page=15" in script
-    assert "Resolve-ReleaseTagFallback" in script
-    assert "FALLBACK_LLAMA_TAG" in script
-    assert "--list-devices" in script
-    assert '"cuda", "vulkan", "cpu"' in script
     code_only = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
-    assert "@(Invoke-RestMethod" not in code_only
-    assert "-is [System.Array]" in code_only
+    assert "Test-ValidZip" in code_only
+    assert "Test-ArchiveSha256" in code_only
+    assert "Get-FileHash -Path $path -Algorithm SHA256" in code_only
+    assert "Expand-ZipSafely" in code_only
+    assert "Refusing unsafe ZIP entry" in code_only
+    assert "Refusing to extract unverified archive" in code_only
+    assert "cudart-llama-bin-win-cuda-12.4-x64.zip" in code_only
+    assert "Test-LlamaServerReady" in code_only
+    assert "Stop-InstalledLlamaServer" in code_only
+    assert "Clear-InstalledBinaries" in code_only
+    assert "Test-HasVulkanRuntime" in code_only
+    assert "Test-HasVcRuntime" in code_only
+    assert "551.61" in code_only
+    assert "--list-devices" in code_only
+    assert '"cuda", "vulkan", "cpu"' in code_only
+    # Supply-chain invariant (H3): pinned tag + exact 64-hex SHA-256 for every asset,
+    # never resolving arbitrary unverified releases from the GitHub API or mirrors.
+    assert "$PINNED_LLAMA_TAG =" in code_only
+    assert "$PINNED_ASSET_SHA256 = @{" in code_only
+    assert "api.github.com" not in code_only
+    assert "Invoke-RestMethod" not in code_only
+    pinned = re.findall(r'"([A-Za-z0-9._-]+\.zip)"\s*=\s*"([0-9a-f]{64})"', code_only)
+    pinned_map = dict(pinned)
+    for required in (
+        "llama-b13655-bin-win-cuda-12.4-x64.zip",
+        "cudart-llama-bin-win-cuda-12.4-x64.zip",
+        "llama-b13655-bin-win-vulkan-x64.zip",
+        "llama-b13655-bin-win-vulkan-arm64.zip",
+        "llama-b13655-bin-win-cpu-x64.zip",
+        "llama-b13655-bin-win-cpu-arm64.zip",
+    ):
+        assert required in pinned_map, f"missing pinned SHA-256 for {required}"
+
+    # H2 + L2 guard: Windows GUI setup launchers must never walk parent folders for
+    # `.ps1` scripts and must hold a FILE_SHARE_READ lock on materialized embedded scripts.
+    sys_rs = Path("clients/windows/src/win/gui/system.rs").read_text(encoding="utf-8")
+    assert "ancestors()" not in sys_rs
+    assert "FILE_SHARE_READ" in sys_rs
+    assert "FILE_FLAG_OPEN_REPARSE_POINT" in sys_rs
+    assert "trusted_windows_dir" in sys_rs

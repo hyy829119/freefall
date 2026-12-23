@@ -1678,8 +1678,10 @@ impl App {
             self.play_test_reply(Some("Found one result: Jev Lindqvist."));
         }
         // The permissions page follows what is switched on in Windows
-        // Settings meanwhile, about once a second (as on macOS).
-        if self.frames % 30 == 0 {
+        // Settings meanwhile, about once a second (clock-based so adaptive
+        // idle timer cadence never stretches the poll interval).
+        if now - self.last_perm_poll >= 1.0 {
+            self.last_perm_poll = now;
             for (i, pg) in self.pages.iter().enumerate() {
                 if pg.kind == PageKind::Onboarding && pg.setup.flow.step == Step::Permissions && !changed.contains(&i) {
                     changed.push(i);
