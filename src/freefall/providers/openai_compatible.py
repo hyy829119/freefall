@@ -74,6 +74,7 @@ class OpenAICompatibleProvider:
         self._drop_reasoning = False
         self._drop_reasoning_effort = False
         self._drop_enable_thinking = False
+        self._drop_chat_template_kwargs = False
         self.model = model
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
@@ -107,6 +108,8 @@ class OpenAICompatibleProvider:
                         p["think"] = effort != "none"
                     elif hybrid_qwen and effort.lower() == "none":
                         p["enable_thinking"] = False
+                    if self.vendor == "vllm" and not self._drop_chat_template_kwargs:
+                        p["chat_template_kwargs"] = {"enable_thinking": effort.lower() != "none"}
                 elif self.think_off:
                     if not self._drop_reasoning_effort:
                         p.update(OLLAMA_THINK_OFF)
@@ -131,7 +134,7 @@ class OpenAICompatibleProvider:
 
     @staticmethod
     def _has_reasoning_fields(payload: dict) -> bool:
-        return any(k in payload for k in ("reasoning_effort", "think", "enable_thinking"))
+        return any(k in payload for k in ("reasoning_effort", "think", "enable_thinking", "chat_template_kwargs"))
 
     @staticmethod
     def _is_reasoning_rejection(exc: ProviderError) -> bool:
@@ -143,6 +146,7 @@ class OpenAICompatibleProvider:
             for tok in (
                 "reasoning",
                 "enable_thinking",
+                "chat_template_kwargs",
                 "think",
                 "unknown field",
                 "unknown parameter",
@@ -157,6 +161,35 @@ class OpenAICompatibleProvider:
                 "无效参数",
             )
         )
+
+    async def detect_max_model_len(self, *, transport=None) -> int | None:
+        """Best-effort query of `/models` for server-reported `max_model_len` (vLLM/SGLang)."""
+        if not self.base_url:
+            return None
+        try:
+            import httpx
+
+            host = urlsplit(self.base_url).hostname
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(2.0, connect=0.5),
+                trust_env=not _is_loopback(host),
+                transport=transport,
+            ) as client:
+                resp = await client.get(f"{self.base_url.rstrip('/')}/models", headers=self.headers())
+            if resp.status_code >= 400:
+                return None
+            items = resp.json().get("data") or []
+            for item in items:
+                if isinstance(item, dict) and item.get("id") == self.model:
+                    val = item.get("max_model_len")
+                    if isinstance(val, int) and val > 0:
+                        return val
+            for item in items:
+                if isinstance(item, dict) and isinstance(item.get("max_model_len"), int) and item["max_model_len"] > 0:
+                    return int(item["max_model_len"])
+        except Exception:
+            return None
+        return None
 
     async def stream(
         self,
@@ -195,7 +228,7 @@ class OpenAICompatibleProvider:
                         delta = choice.get("delta") or {}
                         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                         if isinstance(reasoning, str) and reasoning:
-                            self.timing.reasoning_chars += len(reasoning)
+                            self.timing.record_reasoning(reasoning)
                         text = delta.get("content")
                         if text:
                             yielded = True
@@ -205,6 +238,11 @@ class OpenAICompatibleProvider:
                     if isinstance(usage, dict):
                         self.timing.input_tokens = usage.get("prompt_tokens")
                         self.timing.output_tokens = usage.get("completion_tokens")
+                        prompt_details = usage.get("prompt_tokens_details")
+                        if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
+                            self.timing.cached_tokens = prompt_details["cached_tokens"]
+                        elif isinstance(usage.get("prompt_cache_hit_tokens"), int):
+                            self.timing.cached_tokens = usage["prompt_cache_hit_tokens"]
                         details = usage.get("completion_tokens_details")
                         if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
                             self.timing.reasoning_tokens = details["reasoning_tokens"]
@@ -217,13 +255,16 @@ class OpenAICompatibleProvider:
                     and self._has_reasoning_fields(body)
                     and self._is_reasoning_rejection(exc)
                 ):
-                    # Drop only the specifically rejected reasoning field when both
-                    # `reasoning_effort` and `enable_thinking` were sent, so e.g. DashScope
-                    # rejecting `reasoning_effort` still keeps `enable_thinking=False`.
+                    # Drop only the specifically rejected reasoning field when multiple
+                    # reasoning knobs were sent, so e.g. DashScope rejecting
+                    # `reasoning_effort` still keeps `enable_thinking=False`.
                     low = str(exc).lower()
                     has_effort = "reasoning_effort" in body
                     has_enable = "enable_thinking" in body
-                    if has_effort and has_enable and "enable_thinking" in low and "reasoning" not in low:
+                    has_ctk = "chat_template_kwargs" in body
+                    if has_ctk and "chat_template_kwargs" in low:
+                        self._drop_chat_template_kwargs = True
+                    elif has_effort and has_enable and "enable_thinking" in low and "reasoning" not in low:
                         self._drop_enable_thinking = True
                     elif has_effort and has_enable and "reasoning" in low and "enable_thinking" not in low:
                         self._drop_reasoning_effort = True

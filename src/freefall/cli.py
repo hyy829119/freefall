@@ -937,7 +937,15 @@ async def _run_async(args, cfg: Config) -> int:
             reasoning_effort_high=getattr(cfg, "reasoning_effort_high", "medium"),
             turn_history=getattr(cfg, "turn_history", 4),
             compare_prev_frame=getattr(cfg, "compare_prev_frame", True),
+            single_frame_crosshair=getattr(cfg, "single_frame_crosshair", True),
             state_diff=getattr(cfg, "state_diff", True),
+            post_reflect=getattr(cfg, "post_reflect", "auto"),
+            reflect_effort=getattr(cfg, "reflect_effort", "low"),
+            reflect_max_tokens=getattr(cfg, "reflect_max_tokens", 2048),
+            fast_burst_max_turns=getattr(cfg, "fast_burst_max_turns", 8),
+            rolling_memory=getattr(cfg, "rolling_memory", True),
+            memory_max_tokens=getattr(cfg, "memory_max_tokens", 32768),
+            reasoning_rescue=getattr(cfg, "reasoning_rescue", True),
         ),
     )
 

@@ -238,8 +238,10 @@ class StreamTiming:
     done_at: float | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
     reasoning_tokens: int | None = None
     reasoning_chars: int = 0
+    reasoning_tail: str = ""
     # True when the reply stopped at the output token limit mid-line: the
     # parser's leftover buffer is a different command from what the model
     # meant, so the brain drops it instead of flushing.
@@ -274,6 +276,14 @@ class StreamTiming:
     def mark_token(self) -> None:
         if self.first_token_at is None:
             self.first_token_at = time.monotonic()
+
+    def record_reasoning(self, chunk: str, *, max_tail: int = 2_500) -> None:
+        """Accumulate reasoning length and keep the last `max_tail` chars for empty-reply rescue."""
+        if not chunk:
+            return
+        self.reasoning_chars += len(chunk)
+        combined = self.reasoning_tail + chunk
+        self.reasoning_tail = combined[-max_tail:] if len(combined) > max_tail else combined
 
     def mark_done(self) -> None:
         self.done_at = time.monotonic()

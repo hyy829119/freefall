@@ -140,7 +140,15 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "ocr_assist",
         "turn_history",
         "compare_prev_frame",
+        "single_frame_crosshair",
         "state_diff",
+        "post_reflect",
+        "reflect_effort",
+        "reflect_max_tokens",
+        "fast_burst_max_turns",
+        "rolling_memory",
+        "memory_max_tokens",
+        "reasoning_rescue",
     }
 )
 
@@ -276,9 +284,24 @@ class Config:
     # Attach the previous turn's pre-action screenshot (Image 1) alongside the current
     # screen (Image 2) when frames_per_turn == 1 and a mutating turn changed the screen.
     compare_prev_frame: bool = True
+    # Draw the last click's red crosshair directly onto the single current post-action
+    # frame instead of uploading 2 full-resolution images per turn (~45% fewer vision tokens).
+    single_frame_crosshair: bool = True
     # Include a compact, privacy-safe structured state diff (frontmost app, windows,
     # tabs/layers/controls, masked-frame OCR text delta, changed region) on turns 2+.
     state_diff: bool = True
+    # Same-model System 2 post-action low-thinking reflector & milestone planner:
+    # "auto" (live non-guide sessions on real providers), "smart", "always", or "off".
+    post_reflect: str = "auto"
+    reflect_effort: str = "low"
+    reflect_max_tokens: int = 2048
+    fast_burst_max_turns: int = 8
+    # Append-only KV-cache-friendly rolling context with 90%->50% hysteresis block compaction.
+    rolling_memory: bool = True
+    memory_max_tokens: int = 32768
+    # Automatically rescue command lines / JSON with thinking disabled when a reasoning
+    # model exhausts max_tokens inside <think> without emitting final content.
+    reasoning_rescue: bool = True
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
     # Windows built-in WinRT OCR grounding: supplements sparse UIA element tables
