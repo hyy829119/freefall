@@ -6,6 +6,7 @@ rem No program of its own: cmd.exe runs this, and the bundled Python
 rem (python.exe -I -B) runs the brain and the prompt loop (avoiding cmd.exe's
 rem 1023-character set /p console limit, public #1292 / #1326 / #1066).
 setlocal EnableExtensions DisableDelayedExpansion
+set "ERRORLEVEL="
 title Freefall
 set "HERE=%~dp0"
 set "CLIENT=%HERE%bin\freefall-windows.exe"
@@ -19,7 +20,13 @@ rem Is a brain answering? --fake: fake backends, so the check installs no
 rem input hooks and captures nothing from the screen; without --text it only
 rem connects, and exits 0 when the brain answers.
 "%CLIENT%" --fake >nul 2>&1
-if not errorlevel 1 goto ready
+set "CODE=%errorlevel%"
+if "%CODE%"=="0" goto ready
+rem 1073751882, -1073740760 (0xC0000428 STATUS_INVALID_IMAGE_HASH) and 4551
+rem (ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION): Smart App Control / WDAC (#1826).
+if "%CODE%"=="1073751882" goto smart_app_control
+if "%CODE%"=="-1073740760" goto smart_app_control
+if "%CODE%"=="4551" goto smart_app_control
 rem No brain answers: start one when its launcher and bundled Python are
 rem present (the prompt loop also requires the bundled Python at :ready).
 set "MISSING=%HERE%freefall-brain.cmd"
@@ -52,6 +59,16 @@ echo   netstat -ano ^| findstr :8765
 echo in a terminal: the last number is its process ID in Task Manager. If
 echo nothing is listed, see whether Windows reserves the port:
 echo   netsh interface ipv4 show excludedportrange protocol=tcp
+goto stop
+
+:smart_app_control
+echo Freefall cannot start: Windows Application Control / Smart App Control
+echo blocked this unsigned preview executable (exit code %CODE%):
+echo   "%CLIENT%"
+echo Reinstalling Freefall will not fix this, and Smart App Control has no
+echo per-app override.
+echo Check Event Viewer ^> Applications and Services Logs ^> Microsoft ^>
+echo Windows ^> CodeIntegrity ^> Operational (Events 3077 / 3033).
 goto stop
 
 :missing

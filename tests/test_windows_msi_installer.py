@@ -228,8 +228,12 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     # Start the brain only when no brain answers the connection check. The
     # check runs on fake backends: no input hooks, no screen frame, and no
     # sharing notice the user would never see (output goes to nul).
-    assert '"%CLIENT%" --fake >nul 2>&1\nif not errorlevel 1 goto ready' in body
+    assert '"%CLIENT%" --fake >nul 2>&1\nset "CODE=%errorlevel%"\nif "%CODE%"=="0" goto ready' in body
     assert '"%CLIENT%" --fake >nul 2>&1 && goto ready' in body
+    # Smart App Control / WDAC block codes get a clear explanation (#1826).
+    for sac_code in ("1073751882", "-1073740760", "4551"):
+        assert f'if "%CODE%"=="{sac_code}" goto smart_app_control' in body, sac_code
+    assert "Smart App Control" in START and "CodeIntegrity" in START
     probes = re.findall(r'"%CLIENT%"[^\n]*>nul', body)
     assert len(probes) == 2 and all("--fake" in p for p in probes), probes
     # Says plainly, before anything, that the Windows preview does not act yet.
@@ -244,6 +248,11 @@ def test_the_launcher_starts_the_brain_once_and_runs_tasks_in_dry_run():
     # Port 8765 bind check runs before launching a second brain (#1869).
     assert 'if "%HELD%"=="0" goto port_taken' in body
     assert "--mode" not in body, "the Start menu entry runs in the client's default mode, dry-run"
+    # Public #1826: explain Smart App Control / Code Integrity blocks instead of suggesting reinstall.
+    for code in ("1073751882", "-1073740760", "4551"):
+        assert f'if "%CODE%"=="{code}" goto smart_app_control' in body
+    assert "Smart App Control" in START and "CodeIntegrity" in START and "3077" in START
+    assert "Reinstalling Freefall will not" in START
 
 
 _FAKE_CLIENT = (
@@ -721,6 +730,10 @@ def test_the_launcher_stops_when_something_else_holds_the_brain_port(tmp_path):
     assert code == 0 and probes == 3 and started and "port 8765, the brain's port" not in out, out
     code, out, probes, started = run([], 1, port)
     assert code == 1 and probes == 61 and started and "within a minute" in out, out
+    for sac_code in (1073751882, -1073740760, 4551):
+        code, out, probes, started = run([sac_code], 1, port)
+        assert code == 1 and probes == 1 and not started, out
+        assert f"exit code {sac_code}" in out and "Smart App Control" in out and "CodeIntegrity" in out, out
 
 
 def test_ci_and_release_install_check_and_remove_the_msi():
