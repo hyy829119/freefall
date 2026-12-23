@@ -74,3 +74,23 @@ def test_local_servers_sends_bearer_auth_when_ollama_api_key_is_set(monkeypatch)
     assert seen_headers[11434] == f"Bearer {token}"
     assert seen_headers[1234] is None and seen_headers[8000] is None
     assert status_with_key["ollama"] == f"reachable at {cfg.base_url('ollama')} (1 models)"
+
+
+def test_local_servers_splits_connect_and_read_timeout(monkeypatch):
+    seen_timeouts: list[httpx.Timeout] = []
+    real_client = httpx.AsyncClient
+
+    class SpyClient(real_client):
+        def __init__(self, *args, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", SpyClient)
+    asyncio.run(
+        _local_servers(Config(), transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []})))
+    )
+    assert len(seen_timeouts) == 2
+    for timeout in seen_timeouts:
+        assert isinstance(timeout, httpx.Timeout)
+        assert timeout.connect == 0.5
+        assert timeout.read == 5.0
