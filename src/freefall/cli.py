@@ -248,9 +248,12 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
 
     out = []
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
+    # Keep connect fast (0.5 s) so closed ports do not stall doctor, while allowing
+    # up to 5 s to read large model catalogs (e.g. Ollama with hundreds of models, #1838).
+    probe_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
-        httpx.AsyncClient(timeout=0.5, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=0.5, transport=transport) as remote_c,
+        httpx.AsyncClient(timeout=probe_timeout, trust_env=False, transport=transport) as local_c,
+        httpx.AsyncClient(timeout=probe_timeout, transport=transport) as remote_c,
     ):
         # Probe the well-known local servers AND the configured provider's
         # server: an oMLX/LM Studio box on a custom port (e.g. :8095) was

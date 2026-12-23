@@ -46,3 +46,23 @@ def test_local_servers_loopback_does_not_hit_proxy(monkeypatch):
     )
     assert seen_trust_env == [False, True]
     assert all(not msg.startswith("reachable") for msg in status.values())
+
+
+def test_local_servers_splits_connect_and_read_timeout(monkeypatch):
+    seen_timeouts: list[httpx.Timeout] = []
+    real_client = httpx.AsyncClient
+
+    class SpyClient(real_client):
+        def __init__(self, *args, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", SpyClient)
+    asyncio.run(
+        _local_servers(Config(), transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"data": []})))
+    )
+    assert len(seen_timeouts) == 2
+    for timeout in seen_timeouts:
+        assert isinstance(timeout, httpx.Timeout)
+        assert timeout.connect == 0.5
+        assert timeout.read == 5.0
