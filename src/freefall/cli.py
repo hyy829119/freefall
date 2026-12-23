@@ -986,6 +986,7 @@ async def _run_async(args, cfg: Config) -> int:
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
+    from .act.win_focus import read_windows_focus
 
     brain = Brain(
         provider=provider,
@@ -1003,6 +1004,7 @@ async def _run_async(args, cfg: Config) -> int:
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
+        focus_reader=read_windows_focus if sys.platform == "win32" else None,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,

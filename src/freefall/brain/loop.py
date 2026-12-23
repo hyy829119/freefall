@@ -584,8 +584,10 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        focus_reader: Callable[[], dict | None] | None = None,
     ):
         self.provider = provider
+        self._focus_reader = focus_reader
         # (reason, brain time the hold was reported) while the client holds
         # screen frames, else None (server/session.py). No turn plans on, and
         # no done is judged from, a frame that arrived before the hold.
@@ -1086,8 +1088,8 @@ class Brain:
 
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
-        (client.state `ax_focus`), as an element dict; None here."""
-        return None
+        (client.state `ax_focus`), or from a local focus probe (Windows CLI)."""
+        return self._focus_reader() if self._focus_reader is not None else None
 
     def _note_focus_moved(self) -> None:
         """A line that may have moved keyboard focus just ran: older focus
