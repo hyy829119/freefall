@@ -319,6 +319,8 @@ def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | 
             argv,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL,
             env=child_env(argv[0]),

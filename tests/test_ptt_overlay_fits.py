@@ -8,6 +8,7 @@ whole hint in at most 40 characters, and the longer reason goes to brain.log.
 
 import asyncio
 import socket
+from pathlib import Path
 
 import httpx
 import pytest
@@ -25,7 +26,7 @@ LIMIT = 40  # app/Sources/FreefallCore/CompanionNotice.swift: limit
 
 
 def test_overlay_limit_matches_the_app():
-    swift = open("app/Sources/FreefallCore/CompanionNotice.swift").read()
+    swift = Path("app/Sources/FreefallCore/CompanionNotice.swift").read_text(encoding="utf-8")
     assert f"public static let limit = {LIMIT}" in swift
     assert OVERLAY_CHARS == LIMIT
 

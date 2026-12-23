@@ -89,16 +89,16 @@ def test_vision_model_prefers_the_local_default_then_a_vision_name():
 
 
 def test_the_app_uses_the_same_static_defaults_and_hints():
-    launch = BRAIN_LAUNCH.read_text()
+    launch = BRAIN_LAUNCH.read_text(encoding="utf-8")
     for vendor, model in first_model.STATIC_DEFAULTS:
         assert re.search(rf'vendor: "{vendor}".*?\n\s*defaultModel: "{re.escape(model)}"', launch), vendor
-    swift = MODEL_CHOICE.read_text()
+    swift = MODEL_CHOICE.read_text(encoding="utf-8")
     hints = re.search(r"static let visionHints = \[(.*?)\]", swift, re.S).group(1)
     assert tuple(re.findall(r'"([^"]+)"', hints)) == first_model.VISION_HINTS
 
 
 def test_the_app_bundle_carries_the_picks_file():
-    bundle = (ROOT / "app/scripts/bundle.sh").read_text()
+    bundle = (ROOT / "app/scripts/bundle.sh").read_text(encoding="utf-8")
     assert "../src/freefall/model_picks.json" in bundle
 
 

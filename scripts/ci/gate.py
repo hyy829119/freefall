@@ -36,7 +36,7 @@ PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?==([A-Za-z0-9.+!-]+
 
 def pyproject_pins() -> tuple[list[str], list[str]]:
     """(problems, `name==version` lines) for every requirement in pyproject.toml."""
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     reqs = list(data["project"].get("dependencies", []))
     for extra in data["project"].get("optional-dependencies", {}).values():
         reqs += extra
@@ -59,7 +59,7 @@ def pins(out: Path | None) -> list[str]:
     problems, lines = pyproject_pins()
     if out and not problems:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)))
+        out.write_text("".join(line + "\n" for line in sorted(lines, key=str.lower)), encoding="utf-8")
     return problems
 
 
@@ -91,7 +91,7 @@ def file_pins(rel: str) -> dict[str, str]:
         lines = pyproject_pins()[1]
     else:
         path = ROOT / rel
-        lines = path.read_text().splitlines() if path.is_file() else []
+        lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
     found = {}
     for line in lines:
         m = LOCK_PIN.match(line.strip())
@@ -163,9 +163,9 @@ def check_advisories(pip_audit: str) -> list[str]:
         return []
     req = ROOT / ".scratch" / "ci" / "audit-ignores.txt"
     req.parent.mkdir(parents=True, exist_ok=True)
-    req.write_text("".join(f"{p}=={v}\n" for p, v in sorted(set(AUDIT_IGNORES.values()))))
+    req.write_text("".join(f"{p}=={v}\n" for p, v in sorted(set(AUDIT_IGNORES.values()))), encoding="utf-8")
     cmd = [pip_audit, "--progress-spinner", "off", "--no-deps", "--disable-pip", "--format", "json", "-r", str(req)]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode not in (0, 1):  # 1: vulnerabilities found, which is expected here
         return [f"pip-audit exited {res.returncode}: {res.stderr.strip()[-300:]}"]
     try:
@@ -176,7 +176,7 @@ def check_advisories(pip_audit: str) -> list[str]:
 
 
 def audit_ignores(pip_audit: str | None) -> list[str]:
-    problems = audit_ignore_problems((ROOT / "Makefile").read_text())
+    problems = audit_ignore_problems((ROOT / "Makefile").read_text(encoding="utf-8"))
     if pip_audit and not problems:
         problems += check_advisories(pip_audit)
     return problems
@@ -260,7 +260,7 @@ READ_ONLY = re.compile(r"^permissions:\s*(\{\s*\}|read-all)?\s*$")
 
 def workflow_problems(path: Path) -> list[str]:
     rel = path.relative_to(ROOT)
-    lines = path.read_text().splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     problems = []
     top_perms: list[str] | None = None
     jobs: dict[str, list[str]] = {}

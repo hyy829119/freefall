@@ -182,7 +182,7 @@ def _valid_cached_model(row: Any) -> bool:
 
 def _read_cache(path: Path) -> tuple[float, list[Model]] | None:
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data["models"], list) or not all(_valid_cached_model(row) for row in data["models"]):
             return None
         models = [Model(**{k: m[k] for k in ("id", "name", "vision", "tools", "context")}) for m in data["models"]]
