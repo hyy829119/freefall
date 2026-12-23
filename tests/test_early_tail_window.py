@@ -74,7 +74,9 @@ def test_a_snapshot_after_the_tail_does_not_retranscribe_it():
         rate = 24000
         stt = CountingSTT()
         e = EarlyTranscriber(stt, rate)
-        pcm = sine(300, rate) + SILENCE * int(rate * 0.27) + sine(10, rate)
+        # First 30 ms window boundary reaching `e.pause_ms` (210 ms for 200 ms default, 270 ms for 250 ms).
+        pause_boundary_s = (((e.pause_ms + 29) // 30) * 30) / 1000.0
+        pcm = sine(300, rate) + SILENCE * int(rate * pause_boundary_s) + sine(10, rate)
         step = rate * 20 // 1000 * 2
         audio = bytearray()
         for i in range(0, len(pcm), step):
