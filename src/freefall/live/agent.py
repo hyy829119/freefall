@@ -15,6 +15,7 @@ the screen; its function calls become Freefall line commands.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import sys
@@ -326,12 +327,20 @@ class LiveAgent:
 
     async def close(self) -> None:
         self.closed = True
-        self.cancel_tools()
+        cancelled_tools = self.cancel_tools()
         # A provider disconnect initiates shutdown from the event loop task itself.
         others = [t for t in self.loops if t is not asyncio.current_task()]
         for t in others:
             t.cancel()
-        await asyncio.gather(*others, return_exceptions=True)
+        wait_tasks = [*others, *cancelled_tools]
+        if wait_tasks:
+            # Bounded: cancelled tool cleanup unwinds before live_stop returns
+            # (releasing Session.acting) without hanging stop.
+            done, _ = await asyncio.wait(wait_tasks, timeout=2.0)
+            for t in done:
+                if not t.cancelled():
+                    with contextlib.suppress(Exception):
+                        t.exception()
         await self.backend.close()
 
     def cancel_tools(self) -> list[asyncio.Task]:
@@ -739,16 +748,25 @@ class LiveAgent:
             out = await self.s.live_act(ready)
             if any(act_denied(o) for o in out):
                 self.denials += 1
-        failed = any(o.startswith("busy") or "denied" in o or "error" in o or "not drawn" in o for o in out)
+        failed = any(
+            o.startswith("busy") or act_failed(o) or (_trailing_group(o) or "").startswith("not drawn") for o in out
+        )
         return {"ok": not failed, "done": out}
 
     async def tool_check(self, question: str = "") -> dict:
+        if isinstance(getattr(self.s, "frames_held", None), tuple):
+            return {"ok": False, "error": self.s.held_message()}
         if self.last_act_t is not None:
             # look at a frame taken after the last action
             await self.s.ring.wait_for(lambda f: f.t > self.last_act_t + 0.15, timeout=1.2)
+            if isinstance(getattr(self.s, "frames_held", None), tuple):
+                return {"ok": False, "error": self.s.held_message()}
         frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
+        hold = getattr(self.s, "frame_hold", None)
+        if callable(hold) and isinstance(hold(frame), tuple):
+            return {"ok": False, "error": self.s.held_message()}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):
             answers = await self.decider.decide([q], images=[frame])

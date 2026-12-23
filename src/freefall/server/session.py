@@ -322,6 +322,8 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        self._live_starting = False
+        self._live_closing = 0
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -536,6 +538,10 @@ class Session:
                 raise ValueError("invalid PCM16")
             self.live.feed_audio(payload)
             return
+        if kind == 2 and (self._live_starting or self._live_closing > 0):
+            # Drop audio chunks sent while a Live backend is connecting or closing so they
+            # never accumulate into push-to-talk `self.audio` or trigger EarlyTranscriber.
+            return
         if kind == 2:
             if len(payload) % 2:
                 self.drop_audio()
@@ -654,6 +660,8 @@ class Session:
 
     async def listen(self, pcm, early=None, transcript: str | None = None):
         try:
+            if self.live is not None or self._live_starting:
+                return
             failure = None
             text = transcript
             if text is None and early is not None:
@@ -662,9 +670,13 @@ class Session:
                 text = await early.take()
                 if text is not None and self.telemetry:
                     self.telemetry.event("stt_early", wait_ms=round(early.stats.wait_ms, 1))
+            if self.live is not None or self._live_starting:
+                return
             if text is None:
                 # Silence is never transcribed (nor sent to a cloud speech service).
                 text = await self.transcribe(pcm) if heard_speech(pcm, 24000) else ""
+            if self.live is not None or self._live_starting:
+                return
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
@@ -793,7 +805,10 @@ class Session:
                 # were released (instant commands).
                 self.request_pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
-                self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early))
+                task = asyncio.create_task(self.listen(bytes(self.audio), early))
+                if early is not None:
+                    task.add_done_callback(lambda _, e=early: e.cancel())
+                self.transcription = task
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -1458,96 +1473,127 @@ class Session:
     async def live_start(self, provider=None, speak=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
-        if self.live is not None or self.guard_tripped():
+        if self.live is not None or self._live_starting or self.guard_tripped():
             return
+        self._live_starting = True
+        # Cancel any in-flight push-to-talk transcription so a stale clip cannot
+        # start a planner task, trigger stop(), or emit audio errors after Live begins.
+        if self.transcription is not None and not self.transcription.done():
+            self.transcription.cancel()
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
-        cfg = self.cfg
-        if provider is not None and not isinstance(provider, str):
-            raise ValueError("invalid live provider")
-        spec = provider or cfg.live_provider
-        # The app that started the brain sends the user's Live choice; any
-        # other client picks only what the brain's config allows (#957/#958).
-        if provider and not self.owner:
-            try:
-                spec = egress.check("live provider", provider, cfg)
-            except ValueError as exc:
-                log(f"refused live.start: {exc}")
-                await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
-                raise LiveStartError(str(exc)) from None
-        if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
-            # Live streams the microphone to its model; "voice stays on this
-            # Mac" (stt = whisper-local) rules that out, so refuse in code.
-            # A speech model the brain runs itself does too, with that switch
-            # off: name the model then (#1237).
-            why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
-            await self.emit(
-                "live.state",
-                on=False,
-                provider=spec,
-                error=f"{why}: Live mode would stream your voice to its model",
-            )
-            raise ValueError("live mode is off while voice stays on this Mac")
-        # The chosen model first, then the same company's fallbacks (a model
-        # out of quota or not served yet). A client other than the app gets a
-        # fallback only when the brain's config allows it too.
-        candidates = [spec]
-        for alt in fallbacks(spec):
-            if not self.owner:
+        start_id = self.live_starts
+        try:
+            cfg = self.cfg
+            if provider is not None and not isinstance(provider, str):
+                raise ValueError("invalid live provider")
+            spec = provider or cfg.live_provider
+            # The app that started the brain sends the user's Live choice; any
+            # other client picks only what the brain's config allows (#957/#958).
+            if provider and not self.owner:
                 try:
-                    egress.check("live provider", alt, cfg)
-                except ValueError:
-                    continue
-            candidates.append(alt)
-        first_reason = ""
-        for n, candidate in enumerate(candidates):
-            backend = None
-            try:
-                backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
-                grounder = None
-                if cfg.grounder:
+                    spec = egress.check("live provider", provider, cfg)
+                except ValueError as exc:
+                    log(f"refused live.start: {exc}")
+                    await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
+                    raise LiveStartError(str(exc)) from None
+            if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
+                # Live streams the microphone to its model; "voice stays on this
+                # Mac" (stt = whisper-local) rules that out, so refuse in code.
+                # A speech model the brain runs itself does too, with that switch
+                # off: name the model then (#1237).
+                why = f"{cfg.stt} is in use on this Mac" if is_local(cfg.stt) else "Voice stays on this Mac is on"
+                await self.emit(
+                    "live.state",
+                    on=False,
+                    provider=spec,
+                    error=f"{why}: Live mode would stream your voice to its model",
+                )
+                raise ValueError("live mode is off while voice stays on this Mac")
+            # The chosen model first, then the same company's fallbacks (a model
+            # out of quota or not served yet). A client other than the app gets a
+            # fallback only when the brain's config allows it too.
+            candidates = [spec]
+            for alt in fallbacks(spec):
+                if not self.owner:
                     try:
-                        grounder = ProviderGrounder(cfg.grounder, cfg)
-                    except Exception:
-                        grounder = None
-                ax = self.ax_query if "ax.query" in self.capabilities else None
-                decider = get_decider(cfg.decider, cfg)
-                elements = self.elements if self.target_app and not self.local else None
-                resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
-                agent = LiveAgent(self, backend, resolver, decider, speak=speak)
-                await agent.start()
-                break
-            except Exception as exc:
-                # Say why (no key, a dead proxy) instead of a bare "cannot start".
-                # redact() scrubs URL credentials and the proxy passwords in use.
-                reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
-                first_reason = first_reason or reason
-                print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
-                if backend is not None:
-                    with suppress(Exception):  # keep the original startup error
-                        await backend.close()
-                if n + 1 < len(candidates):
-                    continue
-                name = redact(spec)
-                await self.emit("live.state", on=False, provider=name, error=first_reason)
-                raise LiveStartError(first_reason) from None
-        if n:
-            log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
-        self.live = agent
-        self.drop_audio()
-        self.audio_overflow = False
-        await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
-        # Listening tells clients to drop pending commands and release held input.
-        if not self.turn_busy():
-            await self.label("Listening")
+                        egress.check("live provider", alt, cfg)
+                    except ValueError:
+                        continue
+                candidates.append(alt)
+            first_reason = ""
+            for n, candidate in enumerate(candidates):
+                backend = None
+                try:
+                    backend = make_backend(candidate, cfg, silence_ms=cfg.live_silence_ms)
+                    grounder = None
+                    if cfg.grounder:
+                        try:
+                            grounder = ProviderGrounder(cfg.grounder, cfg)
+                        except Exception:
+                            grounder = None
+                    ax = self.ax_query if "ax.query" in self.capabilities else None
+                    decider = get_decider(cfg.decider, cfg)
+                    elements = self.elements if self.target_app and not self.local else None
+                    resolver = Resolver(
+                        ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring
+                    )
+                    agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                    await agent.start()
+                    break
+                except Exception as exc:
+                    # Say why (no key, a dead proxy) instead of a bare "cannot start".
+                    # redact() scrubs URL credentials and the proxy passwords in use.
+                    reason = " ".join(redact(f"{type(exc).__name__}: {exc}").split())[:300]
+                    first_reason = first_reason or reason
+                    print(f"Live startup failed ({redact(candidate)}): {reason}", file=sys.stderr, flush=True)
+                    if backend is not None:
+                        with suppress(Exception):  # keep the original startup error
+                            await backend.close()
+                    if n + 1 < len(candidates):
+                        continue
+                    name = redact(spec)
+                    await self.emit("live.state", on=False, provider=name, error=first_reason)
+                    raise LiveStartError(first_reason) from None
+            if self.live_starts != start_id or self.guard_tripped():
+                self.drop_audio()
+                self.audio_overflow = False
+                with suppress(Exception):
+                    await agent.close()
+                return
+            if n:
+                log(f"Live: {redact(spec)} did not connect; using {backend.name} (same company)")
+            self.live = agent
+            self.drop_audio()
+            self.audio_overflow = False
+            await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
+            # Listening tells clients to drop pending commands and release held input.
+            if not self.turn_busy():
+                await self.label("Listening")
+        except BaseException:
+            self.drop_audio()
+            self.audio_overflow = False
+            raise
+        finally:
+            self._live_starting = False
 
     async def live_stop(self, notify=True, *, disconnected=False):
         agent, self.live = self.live, None
+        self.drop_audio()
+        self.audio_overflow = False
         if agent is None:
+            if self._live_starting:
+                self.live_starts += 1
             return
         starts = self.live_starts
+        self._live_closing += 1
         try:
             await agent.close()
         finally:
+            self._live_closing -= 1
+            # Clear any trailing binary audio chunks that arrived while `agent.close()` awaited.
+            if self.live is None and not self._live_starting:
+                self.drop_audio()
+                self.audio_overflow = False
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.

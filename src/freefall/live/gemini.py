@@ -167,8 +167,12 @@ class GeminiLiveBackend:
                         if not isinstance(part, dict) or part.get("thought"):
                             continue
                         inline = part.get("inlineData")
-                        if isinstance(inline, dict) and inline.get("data"):
-                            yield LiveEvent("audio_out", audio=base64.b64decode(inline["data"]))
+                        if isinstance(inline, dict) and isinstance(inline.get("data"), str) and inline["data"]:
+                            try:
+                                audio = base64.b64decode(inline["data"])
+                            except (ValueError, TypeError):
+                                continue
+                            yield LiveEvent("audio_out", audio=audio)
                         if part.get("text") and not interrupted:
                             yield LiveEvent("transcript_out", text=part["text"])
                 out = sc.get("outputTranscription")

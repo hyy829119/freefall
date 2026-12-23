@@ -82,6 +82,9 @@ class OpenAIRealtimeBackend:
         self.frames_sent = 0
         self.reconnects = 0
         self._last_audio = 0
+        self._response_active = False
+        self._pending_response_create = False
+        self._pending_tools: set[str] = set()
 
     def url(self) -> str:
         return self.base_url.replace("https://", "wss://", 1) + "/realtime?" + urlencode({"model": self.model})
@@ -121,16 +124,24 @@ class OpenAIRealtimeBackend:
             proxy=ws_proxy(url),
         )
         self._ws = await self._cm.__aenter__()
-        await self._send(self.session_update(system, tools))
+        try:
+            await self._send(self.session_update(system, tools))
+        except BaseException:
+            await self.close()
+            raise
         self._images.clear()
         self._crops_since_full = 0
+        self._response_active = False
+        self._pending_response_create = False
+        self._pending_tools.clear()
         self.prefers_crops = False  # no full screen in the new conversation yet
 
     async def _send(self, payload: dict) -> None:
-        if self._ws is None:
-            raise ProviderError("Realtime WebSocket is not connected")
         async with self._lock:
-            await self._ws.send(json.dumps(payload))
+            ws = self._ws
+            if ws is None:
+                raise ProviderError("Realtime WebSocket is not connected")
+            await ws.send(json.dumps(payload))
 
     async def send_audio(self, pcm: bytes, rate: int) -> None:
         from .base import resample_pcm16
@@ -170,6 +181,14 @@ class OpenAIRealtimeBackend:
         self.frames_sent += 1
         return True
 
+    async def _respond(self) -> None:
+        if self._response_active or self._pending_tools:
+            self._pending_response_create = True
+            return
+        self._pending_response_create = False
+        self._response_active = True
+        await self._send({"type": "response.create"})
+
     async def send_text(self, text: str) -> None:
         await self._send(
             {
@@ -177,7 +196,7 @@ class OpenAIRealtimeBackend:
                 "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
             }
         )
-        await self._send({"type": "response.create"})
+        await self._respond()
 
     async def send_tool_result(self, call_id: str, name: str, result: dict) -> None:
         await self._send(
@@ -186,25 +205,49 @@ class OpenAIRealtimeBackend:
                 "item": {"type": "function_call_output", "call_id": call_id, "output": json.dumps(result)},
             }
         )
-        await self._send({"type": "response.create"})
+        self._pending_tools.discard(call_id)
+        if result.get("cancelled") is not True:
+            await self._respond()
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         while True:
+            ws = self._ws
+            if ws is None:
+                yield LiveEvent("closed")
+                return
             try:
-                ev = json.loads(await self._ws.recv())
+                raw = await ws.recv()
             except ConnectionClosed as exc:
                 yield LiveEvent("error", text=f"closed ({exc.code})")
                 yield LiveEvent("closed")
                 return
+            try:
+                ev = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(ev, dict):
+                continue
             kind = ev.get("type", "")
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
-                yield LiveEvent("transcript_out", text=ev.get("delta", ""))
+            if kind == "response.created":
+                self._response_active = True
+            elif kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
+                delta = ev.get("delta")
+                yield LiveEvent("transcript_out", text=delta if isinstance(delta, str) else "")
             elif kind == "response.output_audio.delta":
-                yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
+                raw_audio = ev.get("delta")
+                if not isinstance(raw_audio, str):
+                    continue
+                try:
+                    audio = base64.b64decode(raw_audio)
+                except (ValueError, TypeError):
+                    continue
+                yield LiveEvent("audio_out", audio=audio)
             elif kind == "conversation.item.input_audio_transcription.delta":
-                yield LiveEvent("transcript_in", text=ev.get("delta", ""))
+                delta = ev.get("delta")
+                yield LiveEvent("transcript_in", text=delta if isinstance(delta, str) else "")
             elif kind == "conversation.item.input_audio_transcription.completed":
-                yield LiveEvent("transcript_in", text=ev.get("transcript", ""), final=True)
+                transcript = ev.get("transcript")
+                yield LiveEvent("transcript_in", text=transcript if isinstance(transcript, str) else "", final=True)
             elif kind == "input_audio_buffer.speech_started":
                 yield LiveEvent("activity", active=True)
             elif kind == "input_audio_buffer.speech_stopped":
@@ -212,26 +255,49 @@ class OpenAIRealtimeBackend:
             elif kind == self.function_call_event:
                 if kind == "response.output_item.done":
                     # The argument stream can end even when the call is interrupted.
-                    ev = ev.get("item") or {}
+                    item = ev.get("item")
+                    if not isinstance(item, dict):
+                        continue
+                    ev = item
                     if ev.get("type") != "function_call" or ev.get("status") != "completed":
                         continue
-                try:
-                    args = json.loads(ev.get("arguments") or "{}")
-                except ValueError:
-                    args = {"_raw": ev.get("arguments")}
-                yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
+                raw_args = ev.get("arguments")
+                if isinstance(raw_args, dict):
+                    args = raw_args
+                else:
+                    try:
+                        args = json.loads(raw_args or "{}")
+                    except (ValueError, TypeError):
+                        args = {"_raw": raw_args}
+                if not isinstance(args, dict):
+                    args = {"_raw": args}
+                call_id = str(ev.get("call_id") or "")
+                if call_id:
+                    self._pending_tools.add(call_id)
+                name = ev.get("name")
+                yield LiveEvent("tool_call", call_id=call_id, name=name if isinstance(name, str) else "", args=args)
             elif kind == "response.done":
-                resp = ev.get("response") or {}
+                self._response_active = False
+                resp = ev.get("response")
+                if not isinstance(resp, dict):
+                    resp = {}
                 if resp.get("status") == "cancelled":
                     yield LiveEvent("interrupted")
                 if resp.get("usage"):
                     yield LiveEvent("usage", usage=usage_from(resp["usage"]))
                 yield LiveEvent("turn_complete")
+                if self._pending_response_create and not self._pending_tools:
+                    await self._respond()
             elif kind == "error":
-                err = ev.get("error") or {}
+                self._response_active = False
+                raw_err = ev.get("error")
+                err = raw_err if isinstance(raw_err, dict) else {"message": str(raw_err) if raw_err else "error"}
                 yield LiveEvent("error", text=str(err.get("code") or err.get("message") or "error"))
 
     async def close(self) -> None:
+        self._response_active = False
+        self._pending_response_create = False
+        self._pending_tools.clear()
         cm, self._cm, self._ws = self._cm, None, None
         if cm is not None:
             try:

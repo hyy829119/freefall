@@ -137,6 +137,21 @@ def is_stop(text: str) -> bool:
     s = _TRAIL.sub("", _LEAD.sub("", s)).strip()
     if s in _STOP_WORDS:
         return True
-    # "stop, stop" / "arrête arrête"
+    # Repeated stop words ("stop, stop", "arrête arrête", "停停停", "停止停止")
+    # must always trigger the emergency stop.
     parts = s.split()
-    return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+    if len(parts) >= 2 and len(set(parts)) == 1 and parts[0] in _STOP_WORDS:
+        return True
+    if len(s) >= 2 and len(set(s)) == 1 and s[0] in _STOP_WORDS:
+        return True
+    compact = s.replace(" ", "")
+    if len(compact) >= 4:
+        for w in _STOP_WORDS:
+            if (
+                len(w) >= 2
+                and len(compact) > len(w)
+                and len(compact) % len(w) == 0
+                and compact == w * (len(compact) // len(w))
+            ):
+                return True
+    return False
