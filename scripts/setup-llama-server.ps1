@@ -315,7 +315,7 @@ function Download-WithMirrors([string]$url, [string]$dest) {
 }
 
 function Pick-AssetsFromRelease($assets, [string]$kind, [string]$arch) {
-    $list = @($assets)
+    $list = if ($assets -is [System.Array]) { $assets } elseif ($null -ne $assets) { @($assets) } else { @() }
     if ($list.Count -eq 0) { return @() }
     if ($arch -eq "arm64") {
         $arm = $list | Where-Object { $_.name -match "^llama-.*-bin-win-cpu-arm64\.zip$" } | Select-Object -First 1
@@ -376,9 +376,12 @@ function Resolve-ReleaseTagFallback {
 
 function Resolve-LatestLlamaAssets([string]$kind, [string]$arch) {
     # Query recent releases (not `/releases/latest`, which can point to a non-binary tag like v1.2.0).
+    # Note: In Windows PowerShell 5.1, `Invoke-RestMethod` emits JSON arrays as a single unenumerated object,
+    # so `@(Invoke-RestMethod ...)` would wrap it as a 1-element nested array. Check `-is [System.Array]` instead.
     $apiUrl = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15"
     try {
-        $releases = @(Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Freefall-Setup" } -TimeoutSec 20)
+        $rawReleases = Invoke-RestMethod -Uri $apiUrl -Headers @{ "User-Agent" = "Freefall-Setup" } -TimeoutSec 20
+        $releases = if ($rawReleases -is [System.Array]) { $rawReleases } elseif ($null -ne $rawReleases) { @($rawReleases) } else { @() }
         foreach ($rel in $releases) {
             if ($rel.draft) { continue }
             $picked = @(Pick-AssetsFromRelease $rel.assets $kind $arch)
@@ -395,6 +398,9 @@ function Resolve-LatestLlamaAssets([string]$kind, [string]$arch) {
     $tag = Resolve-ReleaseTagFallback
     if ($tag) {
         $base = "https://github.com/ggml-org/llama.cpp/releases/download/$tag"
+        if ($arch -eq "arm64") {
+            return @("$base/llama-$tag-bin-win-cpu-arm64.zip")
+        }
         if ($kind -eq "cuda") {
             return @(
                 "$base/llama-$tag-bin-win-cuda-12.4-x64.zip",

@@ -544,3 +544,6 @@ def test_round3_setup_llama_server_script_hardening_invariants():
     assert "FALLBACK_LLAMA_TAG" in script
     assert "--list-devices" in script
     assert '"cuda", "vulkan", "cpu"' in script
+    code_only = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
+    assert "@(Invoke-RestMethod" not in code_only
+    assert "-is [System.Array]" in code_only
