@@ -426,6 +426,13 @@ impl App {
                 keys.push(("__wake_phrase".into(), self.settings.wake_phrase.trim().into()));
             }
         }
+        let grounding = self.settings.grounding_model.trim();
+        if !grounding.is_empty() {
+            keys.push(("__grounding_model".into(), grounding.to_string()));
+            if self.settings.grounding_refine {
+                keys.push(("__grounding_refine".into(), "1".into()));
+            }
+        }
         brain::fingerprint(&brain::spec(&self.settings.provider, &self.settings.model), &keys)
     }
 
@@ -578,6 +585,17 @@ impl App {
         } else {
             cmd.env_remove("FREEFALL_WAKE_WORD");
             cmd.env_remove("FREEFALL_WAKE_PHRASE");
+        }
+        let grounding = self.settings.grounding_model.trim();
+        if grounding.is_empty() {
+            cmd.env_remove("FREEFALL_POINTER");
+            cmd.env_remove("FREEFALL_POINTER_REFINE");
+        } else {
+            cmd.env("FREEFALL_POINTER", format!("grounding:local:{grounding}"));
+            cmd.env(
+                "FREEFALL_POINTER_REFINE",
+                if self.settings.grounding_refine { "1" } else { "0" },
+            );
         }
         if let Some(dir) = python.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
             // A checkout's root, so a relative config path works as from a terminal.
@@ -2431,6 +2449,14 @@ impl App {
                 self.settings.adaptive_reasoning = !self.settings.adaptive_reasoning;
                 self.store.save_settings(&self.settings);
                 self.brain_settings_changed();
+                return;
+            }
+            Setting::GroundingRefine => {
+                self.settings.grounding_refine = !self.settings.grounding_refine;
+                self.store.save_settings(&self.settings);
+                if !self.settings.grounding_model.trim().is_empty() {
+                    self.brain_settings_changed();
+                }
                 return;
             }
             Setting::VoiceSttAllowHttp => {

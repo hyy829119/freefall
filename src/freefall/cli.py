@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 from contextlib import aclosing
 from pathlib import Path
@@ -559,20 +560,35 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
 
     vendor, _ = split_spec(cfg.pointer)
     if vendor == "grounding":
+        from .point import local_grounding
+
         try:
             target = grounding_spec(cfg.pointer, cfg)
         except PointerError as exc:
             return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
+        tv, tm = split_spec(target)
+        space = cfg.pointer_grounding_space
+        refine = ", coarse-to-fine crop refine on" if cfg.pointer_grounding_refine else ""
+        if tv == "local":
+            if not local_grounding.installed(tm):
+                return (
+                    f"NOT INSTALLED: local grounding model {tm}",
+                    f"Download {tm} in Settings > Models or run `freefall grounding-model install {tm}`.",
+                )
+            if not local_grounding.runtime_available():
+                return (
+                    f"NEEDS RUNTIME: {tm} weights ready, llama-server missing",
+                    "Click Auto setup in Settings > Models, or install llama.cpp and set FREEFALL_LLAMA_SERVER.",
+                )
+            return f"grounding ok, local:{tm} (space={space}{refine}). Runs on 127.0.0.1 via llama-server.", None
         key_vendor = _key_vendor(target)
         if key_vendor is not None and cfg.api_key(key_vendor) is None:
             env = (cfg.key_envs.get(key_vendor) or [KEY_ENV_FOR.get(key_vendor, f"{key_vendor.upper()}_API_KEY")])[0]
             return (
                 f"MISCONFIGURED: {target} needs {env}",
                 f"The grounding pointer {target} needs {env}, or switch to a local grounding server "
-                "(for example FREEFALL_POINTER=grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B).",
+                "(for example FREEFALL_POINTER=grounding:local:holo3.1:4b).",
             )
-        space = cfg.pointer_grounding_space
-        refine = ", coarse-to-fine crop refine on" if cfg.pointer_grounding_refine else ""
         return f"grounding ok, {target} (space={space}{refine}). Sends frames only on `point` calls.", None
 
     try:
@@ -1544,6 +1560,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="include isolated Qwen3-ASR model/runtime status even when the brain Python lacks local-stt wheels",
     )
     speech.set_defaults(func=cmd_speech_model)
+    from .point import local_grounding as _local_grounding
+
+    grounding = sub.add_parser(
+        "grounding-model", help="on-device GUI grounding models: download, import, check or remove"
+    )
+    grounding.add_argument("action", choices=["install", "import", "status", "remove"])
+    grounding.add_argument(
+        "model",
+        nargs="?",
+        default=_local_grounding.DEFAULT,
+        choices=[*_local_grounding.MODELS, *_local_grounding.ALIASES],
+    )
+    grounding.add_argument(
+        "--from",
+        dest="source",
+        metavar="PATH",
+        help="local folder containing a .gguf model and mmproj .gguf (for `import`)",
+    )
+    grounding.set_defaults(func=cmd_grounding_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -1836,17 +1871,57 @@ def cmd_serve(args):
             cfg.stt, on_problem=lambda why: print(f"note: push to talk will not work yet. {why}", flush=True)
         )
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
-        from .point import PointerError, pointer_url
+        from .point import PointerError, grounding_spec, local_grounding, pointer_url
 
-        try:
-            print(
-                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(used only by clients with a target app)",
-                flush=True,
-            )
-        except PointerError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+        pv, _ = split_spec(cfg.pointer)
+        if pv == "grounding":
+            try:
+                target = grounding_spec(cfg.pointer, cfg)
+                tv, tm = split_spec(target)
+                if tv == "local":
+                    if not local_grounding.installed(tm):
+                        print(
+                            f"note: local grounding model {tm} is not downloaded yet; continuing with main model.",
+                            flush=True,
+                        )
+                    elif not local_grounding.runtime_available():
+                        print(
+                            f"note: llama-server runtime missing for {tm}; continuing with main model.",
+                            flush=True,
+                        )
+                    else:
+                        print(f"pointer lane: grounding:local:{tm} (preloading llama-server in background)", flush=True)
+
+                        def _preload_grounding(model_id: str) -> None:
+                            try:
+                                url = local_grounding.ensure_server_running(model_id)
+                                print(f"pointer lane: local grounding {model_id} ready at {url}", flush=True)
+                            except Exception as exc:
+                                print(
+                                    f"note: local grounding {model_id} failed to preload ({exc}); main model stays active.",
+                                    flush=True,
+                                )
+
+                        threading.Thread(
+                            target=_preload_grounding,
+                            args=(tm,),
+                            name="grounding-preload",
+                            daemon=True,
+                        ).start()
+                else:
+                    print(f"pointer lane: grounding:{target}", flush=True)
+            except PointerError as exc:
+                print(f"note: pointer lane disabled ({exc}); continuing with main model.", flush=True)
+        else:
+            try:
+                print(
+                    f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
+                    "(used only by clients with a target app)",
+                    flush=True,
+                )
+            except PointerError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
 
     def _announce_listening():
         print(
@@ -1882,11 +1957,79 @@ def cmd_serve(args):
     finally:
         local_speech.unload()
         try:
+            from .point import local_grounding
+
+            local_grounding.stop_server()
+        except Exception:
+            pass
+        try:
             from .capture import ocr_win
 
             ocr_win.unload()
         except Exception:
             pass
+
+
+def cmd_grounding_model(args):
+    """Short status/progress protocol read by the Windows/macOS app for local GUI grounding models."""
+    import signal
+
+    from .point import local_grounding
+
+    if args.action == "status":
+        for model_spec in local_grounding.MODELS:
+            ready = local_grounding.installed(model_spec)
+            print(model_spec, "ready" if ready else "missing", flush=True)
+            if not ready:
+                frac = local_grounding.partial_progress(model_spec)
+                if frac > 0.0:
+                    print(f"partial {model_spec} {max(0.01, frac):.2f}", flush=True)
+        print(
+            "llama-runtime",
+            "ready" if local_grounding.runtime_available() else "missing",
+            flush=True,
+        )
+        return 0
+
+    spec = local_grounding.canonical_spec(args.model)
+    if args.action == "remove":
+        try:
+            local_grounding.remove(spec)
+        except local_grounding.LocalGroundingError as exc:
+            print(f"error {exc}", flush=True)
+            return 1
+        print("missing", flush=True)
+        return 0
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+        if hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, lambda *_: sys.exit(143))
+
+    shown = -1
+
+    def progress(p: float) -> None:
+        nonlocal shown
+        if int(p * 100) > shown:
+            shown = int(p * 100)
+            print(f"progress {p:.2f}", flush=True)
+
+    try:
+        if args.action == "import":
+            if not getattr(args, "source", None):
+                raise local_grounding.LocalGroundingError("Provide --from PATH with a folder containing .gguf files.")
+            local_grounding.import_model(spec, args.source, progress=progress)
+        else:
+            local_grounding.install(spec, progress=progress)
+    except local_grounding.LocalGroundingError as exc:
+        print(f"error {exc}", flush=True)
+        if args.action == "install":
+            frac = local_grounding.partial_progress(spec)
+            if frac > 0.0:
+                print(f"partial {spec} {max(0.01, frac):.2f}", flush=True)
+        return 1
+    print("ready", flush=True)
+    return 0
 
 
 def cmd_speech_model(args):

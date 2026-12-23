@@ -9,6 +9,7 @@ Each line goes through the safety gate and the client like any other.
     pointer = "dexter"                                    dexter-server at FREEFALL_DEXTER_URL
     pointer = "dexter:ws://host:8765/ws"                  dexter-server at that URL
     pointer = "grounding"                                 vision grounder from config `grounder`
+    pointer = "grounding:local:holo3.1:4b"                on-device GGUF model via managed llama-server
     pointer = "grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B"  dedicated GUI grounding provider
 """
 
@@ -72,8 +73,9 @@ def pointer_url(spec: str, cfg: Config) -> str:
 
 
 def grounding_spec(spec: str, cfg: Config) -> str:
-    """Resolve and validate a `grounding` or `grounding:<vendor:model>` pointer spec."""
+    """Resolve and validate a `grounding`, `grounding:local:<id>`, or `grounding:<vendor:model>` spec."""
     from ..providers import VENDORS
+    from . import local_grounding
 
     vendor, rest = split_spec(spec)
     if vendor != "grounding":
@@ -82,9 +84,15 @@ def grounding_spec(spec: str, cfg: Config) -> str:
     if not target:
         raise PointerError(
             "pointer grounding needs a provider spec (for example "
-            "FREEFALL_POINTER=grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B, or set grounder in config)"
+            "FREEFALL_POINTER=grounding:local:holo3.1:4b or grounding:vllm:ByteDance-Seed/UI-TARS-1.5-7B)"
         )
     target_vendor, target_model = split_spec(target)
+    if target_vendor == "local":
+        try:
+            canon = local_grounding.canonical_spec(target_model or local_grounding.DEFAULT)
+        except local_grounding.LocalGroundingError as exc:
+            raise PointerError(str(exc)) from exc
+        return f"local:{canon}"
     if VENDORS.get(target_vendor) is None:
         raise PointerError(f"unknown provider vendor {target_vendor!r}; known: {', '.join(sorted(VENDORS))}")
     if not target_model and target_vendor not in ("fake", "chatgpt", "codex"):
@@ -115,12 +123,27 @@ def get_pointer(spec: str, cfg: Config) -> Pointer | None:
     vendor, _ = split_spec(spec)
     if vendor == "grounding":
         from ..providers import get_provider
+        from . import local_grounding
 
         target = grounding_spec(spec, cfg)
-        try:
-            provider = get_provider(target, cfg)
-        except Exception as exc:
-            raise PointerError(str(exc)) from exc
+        target_vendor, target_model = split_spec(target)
+        if target_vendor == "local":
+            if not local_grounding.installed(target_model):
+                raise PointerError(
+                    f"local grounding model {target_model!r} is not downloaded yet "
+                    f"(run `freefall grounding-model install {target_model}` or download in Settings > Models)"
+                )
+            if not local_grounding.runtime_available():
+                raise PointerError(
+                    "llama-server runtime is not installed yet (click Auto setup in Settings > Models "
+                    "or set FREEFALL_LLAMA_SERVER)"
+                )
+            provider = local_grounding.LocalGroundingProvider(target_model, cfg)
+        else:
+            try:
+                provider = get_provider(target, cfg)
+            except Exception as exc:
+                raise PointerError(str(exc)) from exc
         return GroundingPointer(
             provider,
             spec=target,

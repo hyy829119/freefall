@@ -1110,15 +1110,27 @@ class Session:
         """The pointer lane.
 
         Dexter only accepts Private-mode target-app capture; grounding vision
-        models work in both Private mode and full-screen sessions.
+        models work in both Private mode and full-screen sessions. If an
+        optional local grounding model is missing weights or runtime, degrade
+        cleanly to the main planner model instead of blocking the session.
         """
         if not self.cfg.pointer or self.cfg.pointer.strip().lower() in ("off", "none"):
             return None
-        from ..point import get_pointer, pointer_requires_private
+        from ..point import PointerError, get_pointer, pointer_requires_private
 
         if pointer_requires_private(self.cfg.pointer) and not self.private_capture:
             return None
-        return get_pointer(self.cfg.pointer, self.cfg)
+        try:
+            return get_pointer(self.cfg.pointer, self.cfg)
+        except PointerError as exc:
+            if self.cfg.pointer.strip().lower().startswith("grounding:local:"):
+                print(
+                    f"grounding_pointer: unavailable ({exc}); continuing with main planner model",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return None
+            raise
 
     def brain(self, provider=None, decider=None, planning=False, model=None, mode=None):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).

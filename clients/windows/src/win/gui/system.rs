@@ -166,6 +166,35 @@ pub fn qwen_asr_setup_script(exe: &Path) -> Option<PathBuf> {
     Some(target)
 }
 
+const LLAMA_SETUP_SCRIPT: &str = include_str!("../../../../../scripts/setup-llama-server.ps1");
+
+/// Locate `scripts\setup-llama-server.ps1` beside the install or repo checkout, or
+/// materialize the embedded copy into `%APPDATA%\Freefall\setup-llama-server.ps1`.
+pub fn llama_setup_script(exe: &Path) -> Option<PathBuf> {
+    if let Some(dir) = exe.parent()
+        && let Some(found) = dir
+            .ancestors()
+            .take(6)
+            .map(|d| d.join("scripts").join("setup-llama-server.ps1"))
+            .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let target = dir.join("setup-llama-server.ps1");
+    let tmp = dir.join(format!("setup-llama-server.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, LLAMA_SETUP_SCRIPT).ok()?;
+    if std::fs::rename(&tmp, &target).is_err() {
+        let _ = std::fs::remove_file(&target);
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return None;
+        }
+    }
+    Some(target)
+}
+
 /// The brain's own config file (`~/.config/freefall/config.toml`), where a
 /// custom base URL for a model can be set.
 pub fn brain_config_text() -> Option<String> {

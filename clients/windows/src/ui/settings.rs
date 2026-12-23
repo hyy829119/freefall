@@ -5,6 +5,7 @@
 use super::app_notes;
 use super::brain::{self, ChatGptSignIn, LOCAL_SPEECH_MODELS};
 use super::draw::{Align, FieldId, Glyph, Hit, Input, Measure, Op, Paint, Rect, Scene, Setting};
+use super::grounding_models::{GroundingInstall, GroundingModelState, LOCAL_GROUNDING_MODELS, grounding_model_label};
 use super::keycheck::Draft;
 use super::memory::MemoryContents;
 use super::model::{self, Model, Status};
@@ -27,6 +28,7 @@ pub struct Facts<'a> {
     pub brain_note: Option<&'a str>,
     pub chatgpt: &'a ChatGptSignIn,
     pub speech: &'a SpeechInstall,
+    pub grounding: &'a GroundingInstall,
     pub memory: &'a MemoryContents,
     pub app_notes: &'a app_notes::Answer,
     pub app_notes_error: Option<&'a str>,
@@ -1556,6 +1558,138 @@ pub fn layout(settings: &Settings, model: &Model, facts: &Facts, v: &View, p: &P
                     Trailing::Switch(settings.adaptive_reasoning, Some(Setting::AdaptiveReasoning)),
                 );
             });
+            section!("Visual grounding model (optional)", {
+                let active_grounding = settings.grounding_model.trim();
+                let active_label = grounding_model_label(active_grounding);
+                let active_note = if active_grounding.is_empty() {
+                    "Optional and off by default: your main model plans and clicks on its own with zero extra VRAM."
+                } else {
+                    "Local llama-server starts on demand to refine click/drag coordinates; falls back to the main model if unavailable."
+                };
+                let active_trailing = if active_grounding.is_empty() {
+                    Trailing::Text(active_label)
+                } else {
+                    Trailing::Controls(vec![
+                        Ctl::Status {
+                            text: active_label,
+                            dot: p.landed,
+                        },
+                        Ctl::Button {
+                            text: "Turn off",
+                            hit: Hit::DisableGroundingModel,
+                            enabled: true,
+                        },
+                    ])
+                };
+                f.row("Active grounder", Some(active_note), active_trailing);
+                f.row(
+                    "High-res crop refinement",
+                    Some("Runs a second zoomed pass on small buttons when a local grounding model is active."),
+                    Trailing::Switch(settings.grounding_refine, Some(Setting::GroundingRefine)),
+                );
+                let (rt_note, rt_trailing) = if facts.grounding.setup_running {
+                    (
+                        "Downloading prebuilt llama.cpp (llama-server) in a PowerShell window (GitHub first, China mirror fallback).",
+                        Trailing::Controls(vec![Ctl::Status {
+                            text: "Setting up\u{2026}",
+                            dot: p.hold,
+                        }]),
+                    )
+                } else if facts.grounding.runtime_ready == Some(true) {
+                    (
+                        "Local llama-server runtime detected (loopback 127.0.0.1 only, starts only when a grounding model is enabled).",
+                        Trailing::Controls(vec![Ctl::Status {
+                            text: "Ready",
+                            dot: p.landed,
+                        }]),
+                    )
+                } else if facts.grounding.runtime_ready == Some(false) {
+                    (
+                        facts.grounding.setup_error.as_deref().unwrap_or(
+                            "Required only if you enable a local grounding model. Auto-detects NVIDIA CUDA or Vulkan/CPU.",
+                        ),
+                        Trailing::Controls(vec![Ctl::Button {
+                            text: "Auto setup",
+                            hit: Hit::SetupLlamaRuntime,
+                            enabled: true,
+                        }]),
+                    )
+                } else {
+                    (
+                        "Optional local GGUF runner (llama.cpp) for visual grounding models.",
+                        Trailing::Text("Checking\u{2026}"),
+                    )
+                };
+                f.row("Local grounding runtime (llama.cpp)", Some(rt_note), rt_trailing);
+                for (idx, gm) in LOCAL_GROUNDING_MODELS.iter().enumerate() {
+                    let st = facts.grounding.state(gm.id);
+                    let partial_pct = facts.grounding.partial_progress(gm.id);
+                    let active = active_grounding.eq_ignore_ascii_case(gm.id);
+                    let note = match &st {
+                        GroundingModelState::Downloading(pct) => {
+                            format!("{} \u{00B7} Downloading {}%", gm.size, (pct * 100.0).round() as u32)
+                        }
+                        GroundingModelState::Importing(pct) => {
+                            format!("{} \u{00B7} Importing {}%", gm.size, (pct * 100.0).round() as u32)
+                        }
+                        GroundingModelState::Missing if partial_pct.is_some() => {
+                            let pct = partial_pct.unwrap_or(0.0);
+                            format!(
+                                "{} \u{00B7} Paused at {}% (resumable)",
+                                gm.size,
+                                (pct * 100.0).round() as u32
+                            )
+                        }
+                        GroundingModelState::Failed(msg) => format!("{} \u{00B7} {}", gm.size, msg),
+                        _ => format!("{} \u{00B7} {}", gm.size, gm.note),
+                    };
+                    let trailing = match st {
+                        GroundingModelState::Ready => {
+                            let mut ctls = Vec::new();
+                            if active {
+                                ctls.push(Ctl::Status {
+                                    text: "Active",
+                                    dot: p.landed,
+                                });
+                            } else {
+                                ctls.push(Ctl::Button {
+                                    text: "Use",
+                                    hit: Hit::UseGroundingModel(idx),
+                                    enabled: !facts.grounding.is_busy(),
+                                });
+                            }
+                            ctls.push(Ctl::Button {
+                                text: "Remove",
+                                hit: Hit::RemoveGroundingModel(idx),
+                                enabled: !facts.grounding.is_busy(),
+                            });
+                            Trailing::Controls(ctls)
+                        }
+                        GroundingModelState::Downloading(_) | GroundingModelState::Importing(_) => {
+                            Trailing::Button("Cancel", Hit::CancelGroundingDownload)
+                        }
+                        GroundingModelState::Checking => Trailing::Text("Checking\u{2026}"),
+                        GroundingModelState::Missing | GroundingModelState::Failed(_) => Trailing::Controls(vec![
+                            Ctl::Button {
+                                text: if partial_pct.is_some() { "Resume" } else { "Download" },
+                                hit: Hit::DownloadGroundingModel(idx),
+                                enabled: !facts.grounding.is_busy() && !facts.grounding.no_brain,
+                            },
+                            Ctl::Button {
+                                text: "Import",
+                                hit: Hit::ImportGroundingModel(idx),
+                                enabled: !facts.grounding.is_busy() && !facts.grounding.no_brain,
+                            },
+                        ]),
+                    };
+                    f.row(gm.name, Some(&note), trailing);
+                }
+            });
+            f.y -= 8.0;
+            f.note(
+                "Completely optional: without a grounding model, Freefall runs normally using your main model. Downloads support resume, try Hugging Face first and fall back to a China mirror automatically.",
+            );
+            f.y += 12.0;
         }
         // 3: Safety
         3 => {
@@ -1918,6 +2052,7 @@ mod tests {
     fn facts() -> Facts<'static> {
         static CG: ChatGptSignIn = ChatGptSignIn::Unchecked;
         static SP: std::sync::OnceLock<SpeechInstall> = std::sync::OnceLock::new();
+        static GR: std::sync::OnceLock<GroundingInstall> = std::sync::OnceLock::new();
         static MEM: std::sync::OnceLock<MemoryContents> = std::sync::OnceLock::new();
         static AN: std::sync::OnceLock<app_notes::Answer> = std::sync::OnceLock::new();
         static MT: MicTestState = MicTestState::Idle;
@@ -1929,6 +2064,7 @@ mod tests {
             brain_note: None,
             chatgpt: &CG,
             speech: SP.get_or_init(SpeechInstall::new),
+            grounding: GR.get_or_init(GroundingInstall::new),
             memory: MEM.get_or_init(MemoryContents::default),
             app_notes: AN.get_or_init(app_notes::Answer::default),
             app_notes_error: None,
@@ -2683,7 +2819,7 @@ mod tests {
         assert!(sv_bot.hits.iter().any(|(_, h)| *h == Hit::AddVocab));
         assert!(sv_bot.hits.iter().any(|(_, h)| *h == Hit::RemoveVocab(0)));
 
-        // Tab 2 (Models): Reasoning effort popup + Adaptive reasoning switch.
+        // Tab 2 (Models): Reasoning effort popup + Adaptive reasoning switch + optional visual grounding models.
         let sm_top = layout(
             &st,
             &m,
@@ -2696,25 +2832,27 @@ mod tests {
             &Palette::light(),
             &Estimate,
         );
-        let sm_bot = layout(
-            &st,
-            &m,
-            &facts(),
-            &View {
-                tab: 2,
-                scroll: (sm_top.content_height - HEIGHT).max(0.0),
-                ..View::default()
-            },
-            &Palette::light(),
-            &Estimate,
-        );
-        assert!(sm_bot.hits.iter().any(|(_, h)| *h == Hit::PickReasoningEffort));
-        assert!(
-            sm_bot
-                .hits
-                .iter()
-                .any(|(_, h)| *h == Hit::Toggle(Setting::AdaptiveReasoning))
-        );
+        let mut models_hits = Vec::new();
+        let mut my = 0.0_f32;
+        while my <= sm_top.content_height {
+            let s = layout(
+                &st,
+                &m,
+                &facts(),
+                &View {
+                    tab: 2,
+                    scroll: my,
+                    ..View::default()
+                },
+                &Palette::light(),
+                &Estimate,
+            );
+            models_hits.extend(s.hits.into_iter().map(|(_, h)| h));
+            my += HEIGHT * 0.5;
+        }
+        assert!(models_hits.contains(&Hit::PickReasoningEffort));
+        assert!(models_hits.contains(&Hit::Toggle(Setting::AdaptiveReasoning)));
+        assert!(models_hits.contains(&Hit::Toggle(Setting::GroundingRefine)));
 
         // Tab 1 (Voice -> On-device speech models): Allow local Live voice switch (default off).
         let mut found_local_live = false;
@@ -2895,5 +3033,93 @@ mod tests {
         );
         assert!(s_about.hits.iter().any(|(_, h)| *h == Hit::RunDoctor));
         assert!(s_about.hits.iter().any(|(_, h)| *h == Hit::ExportDiagnostics));
+    }
+
+    #[test]
+    fn models_tab_exposes_optional_visual_grounding_models_and_controls() {
+        let m = Model::new("Ctrl+Space", true, Vec::new());
+        let mut g = GroundingInstall::new();
+        g.feed_status("holo3.1:4b ready");
+        g.feed_status("ui-tars:1.5-7b missing");
+        g.feed_status("partial ui-tars:1.5-7b 0.42");
+        g.feed_status("openskydive:9b missing");
+        g.feed_status("llama-runtime missing");
+        g.finish_refresh(true);
+        let f = Facts {
+            grounding: &g,
+            ..facts()
+        };
+
+        // Default: grounding_model is empty ("Off (planner only)"), no Turn off button.
+        let def = Settings::default();
+        assert!(def.grounding_model.is_empty());
+        assert!(!def.grounding_refine);
+        let probe = layout(
+            &def,
+            &m,
+            &f,
+            &View {
+                tab: 2,
+                ..View::default()
+            },
+            &Palette::light(),
+            &Estimate,
+        );
+        let mut all_hits = Vec::new();
+        let mut all_texts = Vec::new();
+        let mut y = 0.0_f32;
+        while y <= probe.content_height {
+            let s = layout(
+                &def,
+                &m,
+                &f,
+                &View {
+                    tab: 2,
+                    scroll: y,
+                    ..View::default()
+                },
+                &Palette::light(),
+                &Estimate,
+            );
+            all_hits.extend(s.hits.iter().map(|(_, h)| *h));
+            all_texts.extend(s.texts().into_iter().map(str::to_string));
+            y += HEIGHT * 0.5;
+        }
+        assert!(all_texts.iter().any(|t| t == "Visual grounding model (optional)"));
+        assert!(all_texts.iter().any(|t| t == "Off (planner only)"));
+        assert!(all_hits.contains(&Hit::SetupLlamaRuntime));
+        assert!(all_hits.contains(&Hit::UseGroundingModel(0)));
+        assert!(all_hits.contains(&Hit::RemoveGroundingModel(0)));
+        assert!(all_hits.contains(&Hit::DownloadGroundingModel(1)));
+        assert!(all_hits.contains(&Hit::ImportGroundingModel(1)));
+        assert!(all_hits.contains(&Hit::DownloadGroundingModel(2)));
+        assert!(!all_hits.contains(&Hit::DisableGroundingModel));
+        assert!(all_texts.iter().any(|t| t.contains("Paused at 42% (resumable)")));
+
+        // When enabled, shows Turn off button and marks active model.
+        let active = Settings {
+            grounding_model: "holo3.1:4b".into(),
+            ..def
+        };
+        let mut active_hits = Vec::new();
+        let mut y2 = 0.0_f32;
+        while y2 <= probe.content_height {
+            let s = layout(
+                &active,
+                &m,
+                &f,
+                &View {
+                    tab: 2,
+                    scroll: y2,
+                    ..View::default()
+                },
+                &Palette::light(),
+                &Estimate,
+            );
+            active_hits.extend(s.hits.iter().map(|(_, h)| *h));
+            y2 += HEIGHT * 0.5;
+        }
+        assert!(active_hits.contains(&Hit::DisableGroundingModel));
+        assert!(!active_hits.contains(&Hit::UseGroundingModel(0)));
     }
 }

@@ -2093,6 +2093,76 @@ const ZH: &[(&str, &str)] = &[
     ("empty", "未检测到语音"),
     ("hallucination", "静音幻觉"),
     ("repetition", "重复复读"),
+    // Optional local visual grounding models (Settings > Models)
+    ("Visual grounding model (optional)", "本机视觉定位模型（可选）"),
+    ("Active grounder", "当前定位模型"),
+    ("Off (planner only)", "已关闭（仅使用主模型）"),
+    ("Turn off", "关闭"),
+    (
+        "Optional and off by default: your main model plans and clicks on its own with zero extra VRAM.",
+        "完全可选且默认关闭：不配置时仅由主模型独立完成规划与点击，零额外显存占用。",
+    ),
+    (
+        "Local llama-server starts on demand to refine click/drag coordinates; falls back to the main model if unavailable.",
+        "由本地大脑按需拉起本机 llama-server 精修点击与拖拽坐标；若权重或运行时缺失则自动回退到主模型。",
+    ),
+    ("High-res crop refinement", "高分辨率局部裁切二次精修"),
+    (
+        "Runs a second zoomed pass on small buttons when a local grounding model is active.",
+        "启用本机视觉定位模型时，对小按钮自动追加一次局部放大精修。",
+    ),
+    ("Local grounding runtime (llama.cpp)", "本机视觉定位运行时（llama.cpp）"),
+    (
+        "Downloading prebuilt llama.cpp (llama-server) in a PowerShell window (GitHub first, China mirror fallback).",
+        "正在 PowerShell 窗口中下载预编译 llama.cpp（llama-server，优先 GitHub，失败自动切换国内镜像兜底）。",
+    ),
+    (
+        "Local llama-server runtime detected (loopback 127.0.0.1 only, starts only when a grounding model is enabled).",
+        "已检测到本机 llama-server 运行时（仅监听 127.0.0.1，仅在启用定位模型时启动）。",
+    ),
+    (
+        "Required only if you enable a local grounding model. Auto-detects NVIDIA CUDA or Vulkan/CPU.",
+        "仅在启用本机视觉定位模型时需要；自动识别 NVIDIA CUDA 或 Vulkan/CPU 预编译包。",
+    ),
+    (
+        "Optional local GGUF runner (llama.cpp) for visual grounding models.",
+        "面向本机 GGUF 视觉定位模型的可选推理引擎（llama.cpp）。",
+    ),
+    (
+        "Compact 4B GUI grounder; fits 8 GB GPUs alongside local Qwen3-ASR.",
+        "轻量 4B 桌面定位模型；8 GB 显存可与本机 Qwen3-ASR 并行。",
+    ),
+    (
+        "High-accuracy 7B desktop click grounding model (~6.5 GB VRAM).",
+        "高精度 7B 桌面视觉定位模型（约占 6.5 GB 显存）。",
+    ),
+    (
+        "9B open desktop motor/grounding model (best on 8–12 GB+ GPUs).",
+        "9B 开源桌面执行/定位模型（建议 8–12 GB 及以上显存）。",
+    ),
+    (
+        "Completely optional: without a grounding model, Freefall runs normally using your main model. Downloads support resume, try Hugging Face first and fall back to a China mirror automatically.",
+        "完全可选：不配置定位模型时 Freefall 仍由主模型正常运行。下载支持断点续传，优先 Hugging Face 官方源，失败自动切换国内镜像兜底。",
+    ),
+    (
+        "Could not check local grounding models.",
+        "无法检查本机视觉定位模型状态。",
+    ),
+    ("llama-server setup failed.", "llama-server 运行时配置失败。"),
+    ("Choose grounding model folder", "选择本地视觉定位模型文件夹"),
+    ("Could not remove the grounding model.", "无法删除该视觉定位模型。"),
+    (
+        "Could not prepare the llama-server setup script.",
+        "无法准备 llama-server 自动配置脚本。",
+    ),
+    (
+        "llama-server runtime setup did not finish.",
+        "llama-server 运行时配置未完成，请重试。",
+    ),
+    (
+        "Could not launch PowerShell for llama-server setup.",
+        "无法启动 PowerShell 执行 llama-server 配置脚本。",
+    ),
 ];
 
 #[cfg(test)]

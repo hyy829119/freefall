@@ -30,6 +30,7 @@ use super::{
 use crate::ui::app_notes;
 use crate::ui::brain::{self, LOCAL_SPEECH_MODELS};
 use crate::ui::draw::{FieldId, Hit};
+use crate::ui::grounding_models::LOCAL_GROUNDING_MODELS;
 use crate::ui::model::SessionEvent;
 use crate::ui::speech_models::CLOUD_VOICES;
 use crate::ui::store::{
@@ -72,6 +73,34 @@ pub(super) enum BgMsg {
         restart_brain: bool,
     },
     QwenSetupEnded {
+        ok: bool,
+        error: Option<String>,
+    },
+    GroundingStatus {
+        epoch: u64,
+        line: String,
+    },
+    GroundingStatusDone {
+        epoch: u64,
+        ok: bool,
+    },
+    GroundingInstallLine {
+        job_id: u64,
+        line: String,
+    },
+    GroundingInstallEnded {
+        job_id: u64,
+    },
+    GroundingImportPicked {
+        idx: usize,
+        path: Option<std::path::PathBuf>,
+    },
+    GroundingRemoved {
+        id: String,
+        error: Option<String>,
+        restart_brain: bool,
+    },
+    LlamaSetupEnded {
         ok: bool,
         error: Option<String>,
     },
@@ -1608,6 +1637,283 @@ impl App {
         });
     }
 
+    // ---- Optional Local Visual Grounding Models (GGUF + llama-server) ----
+
+    pub(super) fn refresh_grounding_models(&mut self) {
+        self.grounding_install.begin_refresh();
+        self.grounding_status_gen = self.grounding_status_gen.wrapping_add(1);
+        let epoch = self.grounding_status_gen;
+        let Some((py, flags)) = self.brain_python() else {
+            self.grounding_install.mark_no_brain();
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        let hwnd = self.popover.0 as isize;
+        std::thread::spawn(move || {
+            let out = Command::new(&py)
+                .args(&flags)
+                .args(["-m", "freefall.cli", "grounding-model", "status"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let ok = match out {
+                Ok(o) => {
+                    let success = o.status.success();
+                    for line in String::from_utf8_lossy(&o.stdout).lines() {
+                        let _ = tx.send(BgMsg::GroundingStatus {
+                            epoch,
+                            line: line.to_string(),
+                        });
+                    }
+                    success
+                }
+                Err(_) => false,
+            };
+            let _ = tx.send(BgMsg::GroundingStatusDone { epoch, ok });
+            // SAFETY: wakes UI thread on our own window.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    pub(super) fn install_grounding_model(&mut self, idx: usize) {
+        let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx) else {
+            return;
+        };
+        if !self.grounding_install.begin_download(gm.id) {
+            return;
+        }
+        let id = gm.id.to_string();
+        self.spawn_grounding_worker(vec![
+            "-m".into(),
+            "freefall.cli".into(),
+            "grounding-model".into(),
+            "install".into(),
+            id,
+        ]);
+    }
+
+    pub(super) fn pick_grounding_model_import(&mut self, page_idx: usize, idx: usize) {
+        let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx) else {
+            return;
+        };
+        if self.grounding_picking || !self.grounding_install.can_install(gm.id) {
+            return;
+        }
+        self.grounding_picking = true;
+        let owner_raw = self.pages.get(page_idx).map(|p| p.hwnd).unwrap_or(self.popover).0 as isize;
+        let popover_raw = self.popover.0 as isize;
+        let title = crate::ui::i18n::tr("Choose grounding model folder").into_owned();
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let path = system::pick_folder(HWND(owner_raw as *mut _), &title);
+            let _ = tx.send(BgMsg::GroundingImportPicked { idx, path });
+            // SAFETY: wakes UI thread on our own window.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(popover_raw as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn start_grounding_import(&mut self, idx: usize, source: std::path::PathBuf) {
+        let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx) else {
+            return;
+        };
+        if !self.grounding_install.begin_import(gm.id) {
+            return;
+        }
+        let id = gm.id.to_string();
+        self.spawn_grounding_worker(vec![
+            "-m".into(),
+            "freefall.cli".into(),
+            "grounding-model".into(),
+            "import".into(),
+            id,
+            "--from".into(),
+            source.to_string_lossy().into_owned(),
+        ]);
+    }
+
+    fn spawn_grounding_worker(&mut self, args: Vec<String>) {
+        let Some((py, flags)) = self.brain_python() else {
+            self.grounding_install.cancel();
+            return;
+        };
+        self.grounding_job_id = self.grounding_job_id.wrapping_add(1);
+        let job_id = self.grounding_job_id;
+        let tx = self.bg_tx.clone();
+        let hwnd = self.popover.0 as isize;
+        let child = Command::new(&py)
+            .args(&flags)
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        match child {
+            Ok(mut ch) => {
+                let stdout = ch.stdout.take();
+                self.grounding_child = Some(ch);
+                std::thread::spawn(move || {
+                    if let Some(out) = stdout {
+                        let mut reader = BufReader::new(out);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader.read_until(b'\n', &mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    let line = String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string();
+                                    let _ = tx.send(BgMsg::GroundingInstallLine { job_id, line });
+                                    // SAFETY: wakes UI thread on our own window.
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(hwnd as *mut _)),
+                                            WM_APP_EVENT,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = tx.send(BgMsg::GroundingInstallEnded { job_id });
+                    // SAFETY: wakes UI thread on our own window.
+                    unsafe {
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+                    }
+                });
+            }
+            Err(_) => {
+                self.grounding_install.cancel();
+            }
+        }
+    }
+
+    pub(super) fn cancel_grounding_download(&mut self) {
+        self.grounding_job_id = self.grounding_job_id.wrapping_add(1);
+        if let Some(mut ch) = self.grounding_child.take() {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+        self.grounding_install.cancel();
+        self.refresh_grounding_models();
+    }
+
+    pub(super) fn remove_grounding_model(&mut self, idx: usize) {
+        let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx) else {
+            return;
+        };
+        if !self.grounding_install.begin_remove(gm.id) {
+            return;
+        }
+        let Some((py, flags)) = self.brain_python() else {
+            self.grounding_install
+                .remove_failed(gm.id, "Freefall brain runtime not found.".into());
+            return;
+        };
+        let id = gm.id.to_string();
+        let mut restart_brain = false;
+        if self.settings.grounding_model.trim().eq_ignore_ascii_case(&id) {
+            self.settings.grounding_model.clear();
+            self.store.save_settings(&self.settings);
+            if self.brain.is_some() {
+                // Stop the brain (and its child llama-server) before deleting GGUF weights on Windows.
+                self.reset_session();
+                self.stop_brain();
+                restart_brain = true;
+            }
+        }
+        let tx = self.bg_tx.clone();
+        let hwnd = self.popover.0 as isize;
+        std::thread::spawn(move || {
+            let res = Command::new(&py)
+                .args(&flags)
+                .args(["-m", "freefall.cli", "grounding-model", "remove", &id])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let error = match res {
+                Ok(o) if o.status.success() => None,
+                Ok(o) => {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    let msg = stdout
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("error "))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Could not remove the grounding model.")
+                        .to_string();
+                    Some(msg)
+                }
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = tx.send(BgMsg::GroundingRemoved {
+                id,
+                error,
+                restart_brain,
+            });
+            // SAFETY: wakes UI thread on our own window.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    pub(super) fn setup_llama_runtime(&mut self) {
+        if !self.grounding_install.begin_setup() {
+            return;
+        }
+        let script = std::env::current_exe()
+            .ok()
+            .and_then(|e| system::llama_setup_script(&e));
+        let Some(script) = script else {
+            self.grounding_install
+                .finish_setup(false, Some("Could not prepare the llama-server setup script.".into()));
+            return;
+        };
+        let tx = self.bg_tx.clone();
+        let hwnd = self.popover.0 as isize;
+        std::thread::spawn(move || {
+            let ps_exe = std::env::var_os("SystemRoot")
+                .map(|r| {
+                    std::path::PathBuf::from(r)
+                        .join("System32")
+                        .join("WindowsPowerShell")
+                        .join("v1.0")
+                        .join("powershell.exe")
+                })
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+            let mut cmd = Command::new(&ps_exe);
+            cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(&script)
+                .creation_flags(CREATE_NEW_CONSOLE);
+            for account in brain::key_accounts() {
+                cmd.env_remove(account);
+            }
+            cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
+                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
+                .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
+                .env_remove("FREEFALL_APP_KEYS")
+                .env_remove("HF_TOKEN")
+                .env_remove("HUGGING_FACE_HUB_TOKEN");
+            let (ok, error) = match cmd.status() {
+                Ok(st) if st.success() => (true, None),
+                Ok(_) => (false, Some("llama-server runtime setup did not finish.".into())),
+                Err(_) => (
+                    false,
+                    Some("Could not launch PowerShell for llama-server setup.".into()),
+                ),
+            };
+            let _ = tx.send(BgMsg::LlamaSetupEnded { ok, error });
+            // SAFETY: wakes UI thread on our own window.
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
     pub(super) fn refresh_app_notes(&mut self) {
         self.run_notes_cli(app_notes::list_args());
     }
@@ -1815,6 +2121,72 @@ impl App {
                         self.brain_settings_changed();
                     }
                 }
+                BgMsg::GroundingStatus { epoch, line } => {
+                    if epoch == self.grounding_status_gen {
+                        self.grounding_install.feed_status(&line);
+                    }
+                }
+                BgMsg::GroundingStatusDone { epoch, ok } => {
+                    if epoch == self.grounding_status_gen {
+                        self.grounding_install.finish_refresh(ok);
+                    }
+                }
+                BgMsg::GroundingInstallLine { job_id, line } => {
+                    if job_id == self.grounding_job_id {
+                        self.grounding_install.feed_install(&line);
+                    }
+                }
+                BgMsg::GroundingInstallEnded { job_id } => {
+                    if job_id != self.grounding_job_id {
+                        continue;
+                    }
+                    if let Some(mut ch) = self.grounding_child.take() {
+                        let _ = ch.wait();
+                    }
+                    if let Some(ready_id) = self.grounding_install.ended() {
+                        let was_same = self.settings.grounding_model.trim().eq_ignore_ascii_case(&ready_id);
+                        self.settings.grounding_model = ready_id;
+                        self.store.save_settings(&self.settings);
+                        if was_same && self.brain.is_some() {
+                            self.brain_fingerprint = None;
+                        }
+                        self.brain_settings_changed();
+                    }
+                }
+                BgMsg::GroundingImportPicked { idx, path } => {
+                    self.grounding_picking = false;
+                    if let Some(dir) = path {
+                        self.start_grounding_import(idx, dir);
+                    }
+                }
+                BgMsg::GroundingRemoved {
+                    id,
+                    error,
+                    restart_brain,
+                } => {
+                    if let Some(msg) = error {
+                        self.grounding_install.remove_failed(&id, msg);
+                        self.refresh_grounding_models();
+                    } else {
+                        self.grounding_install.removed(&id);
+                    }
+                    if restart_brain {
+                        self.brain_failed = false;
+                        self.brain_why = None;
+                        self.model.brain_note = None;
+                        if self.settings.start_brain {
+                            self.check_brain();
+                        }
+                    }
+                }
+                BgMsg::LlamaSetupEnded { ok, error } => {
+                    self.grounding_install.finish_setup(ok, error);
+                    self.refresh_grounding_models();
+                    if ok && !self.settings.grounding_model.trim().is_empty() && self.brain.is_some() {
+                        self.brain_fingerprint = None;
+                        self.brain_settings_changed();
+                    }
+                }
                 BgMsg::MicTestDone { epoch, state } => {
                     if epoch == self.mic_test_gen {
                         self.mic_test = state;
@@ -1929,6 +2301,27 @@ impl App {
                     self.brain_settings_changed();
                 }
             }
+            Hit::DisableGroundingModel => {
+                if !self.settings.grounding_model.trim().is_empty() {
+                    self.settings.grounding_model.clear();
+                    self.store.save_settings(&self.settings);
+                    self.brain_settings_changed();
+                }
+            }
+            Hit::DownloadGroundingModel(idx) => self.install_grounding_model(idx),
+            Hit::ImportGroundingModel(idx) => self.pick_grounding_model_import(i, idx),
+            Hit::UseGroundingModel(idx) => {
+                if let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx)
+                    && !self.grounding_install.is_removing(gm.id)
+                {
+                    self.settings.grounding_model = gm.id.to_string();
+                    self.store.save_settings(&self.settings);
+                    self.brain_settings_changed();
+                }
+            }
+            Hit::CancelGroundingDownload => self.cancel_grounding_download(),
+            Hit::RemoveGroundingModel(idx) => self.remove_grounding_model(idx),
+            Hit::SetupLlamaRuntime => self.setup_llama_runtime(),
             Hit::MicTestToggle => self.toggle_mic_test(),
             Hit::MicTestUseVocab => self.use_mic_test_in_vocab(i),
             Hit::AddVocab => self.add_vocab_entry(i),
@@ -2273,6 +2666,7 @@ impl App {
                     if self.chatgpt_sign_in == brain::ChatGptSignIn::Unchecked {
                         self.check_chatgpt_plan();
                     }
+                    self.refresh_grounding_models();
                 } else if t == 5 {
                     self.refresh_app_notes();
                 }
@@ -2285,6 +2679,7 @@ impl App {
     pub(super) fn on_page_opened(&mut self, kind: PageKind) {
         if kind == PageKind::Settings {
             self.refresh_speech_models();
+            self.refresh_grounding_models();
             self.refresh_vocab();
             self.refresh_app_notes();
             self.local_actions = crate::ui::local_actions::LocalActionStore::load(

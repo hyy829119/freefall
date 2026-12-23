@@ -575,6 +575,13 @@ pub struct Settings {
     pub reasoning_effort: ReasoningEffort,
     /// Adaptive reasoning: fast by default, escalates on risky/confirmed turns.
     pub adaptive_reasoning: bool,
+    /// Optional local GUI visual grounding model id (`holo3.1:4b`, `ui-tars:1.5-7b`,
+    /// `openskydive:9b`). Empty = Off (planner model alone, zero VRAM/download).
+    #[serde(default)]
+    pub grounding_model: String,
+    /// Optional 2-stage high-res crop refinement when a grounding model is enabled.
+    #[serde(default)]
+    pub grounding_refine: bool,
 }
 
 impl Default for Settings {
@@ -643,6 +650,8 @@ impl Default for Settings {
             ocr_assist: true,
             reasoning_effort: ReasoningEffort::Auto,
             adaptive_reasoning: false,
+            grounding_model: String::new(),
+            grounding_refine: false,
         }
     }
 }

@@ -11,6 +11,7 @@ pub mod disclosure;
 pub mod doctor;
 pub mod draw;
 pub mod draw_board;
+pub mod grounding_models;
 pub mod history;
 pub mod i18n;
 pub mod keycheck;

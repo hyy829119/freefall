@@ -59,6 +59,7 @@ use crate::ui::brain::ChatGptSignIn;
 use crate::ui::companion;
 use crate::ui::draw::{Hit, Scene};
 use crate::ui::draw_board::DrawBoard;
+use crate::ui::grounding_models::GroundingInstall;
 use crate::ui::i18n::{self, tr};
 use crate::ui::memory::MemoryStore;
 use crate::ui::model::{Model, SessionEvent, Status};
@@ -257,6 +258,11 @@ struct App {
     speech_picking: bool,
     speech_job_id: u64,
     speech_status_gen: u64,
+    grounding_install: GroundingInstall,
+    grounding_child: Option<Child>,
+    grounding_picking: bool,
+    grounding_job_id: u64,
+    grounding_status_gen: u64,
     memory: MemoryStore,
     app_notes: app_notes::Answer,
     app_notes_error: Option<String>,
@@ -555,6 +561,11 @@ unsafe fn setup() -> Result<(), String> {
             speech_picking: false,
             speech_job_id: 0,
             speech_status_gen: 0,
+            grounding_install: GroundingInstall::new(),
+            grounding_child: None,
+            grounding_picking: false,
+            grounding_job_id: 0,
+            grounding_status_gen: 0,
             memory,
             app_notes: app_notes::Answer::default(),
             app_notes_error: None,
@@ -1858,6 +1869,7 @@ impl App {
             brain_note: note.as_deref(),
             chatgpt: &self.chatgpt_sign_in,
             speech: &self.speech_install,
+            grounding: &self.grounding_install,
             memory: &self.memory.contents,
             app_notes: &self.app_notes,
             app_notes_error: self.app_notes_error.as_deref(),
@@ -2035,6 +2047,7 @@ impl App {
                 self.pages[i].settings.key_account = idx;
                 self.pages[i].settings.draft.clear();
             }
+            self.refresh_grounding_models();
             self.layout_page(i);
         }
     }
@@ -2267,6 +2280,7 @@ impl App {
         self.speaker.shutdown();
         self.voice_player.shutdown();
         self.cancel_speech_download();
+        self.cancel_grounding_download();
         self.draw_overlay = None;
         self.unregister_shortcuts();
         for i in 0..self.pages.len() {

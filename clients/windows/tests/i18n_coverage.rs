@@ -33,6 +33,10 @@ const NOT_UI: &[&str] = &[
     "Whisper Turbo",
     "Qwen3-ASR 0.6B",
     "Qwen3-ASR 1.7B",
+    // On-device visual grounding models' own names.
+    "Holo-3.1 4B (Q4_K_M)",
+    "UI-TARS-1.5 7B (Q4_K_M)",
+    "OpenSkydive 9B (Q4_K_M)",
     // Key names shown as they are printed on the keyboard.
     "Esc Esc",
     "Key {vk}",
@@ -90,6 +94,11 @@ const NAMES: &[&str] = &[
     "Ollama",
     "Microsoft",
     "SAPI",
+    "GGUF",
+    "VRAM",
+    "CUDA",
+    "Vulkan",
+    "GitHub",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {

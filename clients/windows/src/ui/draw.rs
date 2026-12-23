@@ -265,8 +265,15 @@ pub enum Hit {
     CancelSpeechDownload,
     RemoveSpeechModel(usize),
     SetupQwenAsrRuntime,
-    /// Settings > Models: reasoning effort popup.
+    /// Settings > Models: reasoning effort popup & optional local grounding models.
     PickReasoningEffort,
+    DisableGroundingModel,
+    DownloadGroundingModel(usize),
+    ImportGroundingModel(usize),
+    UseGroundingModel(usize),
+    CancelGroundingDownload,
+    RemoveGroundingModel(usize),
+    SetupLlamaRuntime,
     /// Settings > Shortcuts
     RecordShortcut(u8),
     ClearShortcut(u8),
@@ -367,6 +374,7 @@ pub enum Setting {
     EchoCancel,
     OcrAssist,
     AdaptiveReasoning,
+    GroundingRefine,
 }
 
 /// Text sizes, from DirectWrite on Windows and an estimate in tests.
