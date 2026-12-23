@@ -262,9 +262,10 @@ impl WinCapture {
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
             .ok()
             .map(|_| session);
+        let consent = super::consent_status("graphicsCaptureProgrammatic");
         let supported =
             GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
-        if let Some(why) = frame::capture_unavailable(session, supported) {
+        if let Some(why) = frame::capture_unavailable_with_consent(session, consent, supported, target.is_some()) {
             return Err(why);
         }
         let monitors = monitors();
@@ -302,6 +303,15 @@ impl WinCapture {
         self.monitors = fresh;
     }
 
+    fn runtime_error(&self, err: String) -> String {
+        if frame::is_access_denied_error(&err)
+            && let Err(denial) = super::consent_status("graphicsCaptureProgrammatic")
+        {
+            return denial.capture_message().into();
+        }
+        frame::annotate_wgc_runtime_error(err, self.target.is_some())
+    }
+
     fn monitor_stream(&mut self, display: u32) -> Result<(&Bgra, [i32; 4]), String> {
         self.refresh_layout();
         let m = *self
@@ -311,24 +321,44 @@ impl WinCapture {
         let key = -(display as isize);
         if !self.streams.contains_key(&key) {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+            let item: GraphicsCaptureItem = unsafe { Self::interop()?.CreateForMonitor(m.handle) }
+                .map_err(err("monitor item"))
+                .map_err(|e| self.runtime_error(e))?;
+            let stream = Stream::open(&self.d3d, item).map_err(|e| self.runtime_error(e))?;
+            self.streams.insert(key, stream);
         }
         let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        let private = self.target.is_some();
+        let img = self.streams.get_mut(&key).unwrap().latest(d3d).map_err(|e| {
+            if frame::is_access_denied_error(&e)
+                && let Err(denial) = super::consent_status("graphicsCaptureProgrammatic")
+            {
+                return denial.capture_message().into();
+            }
+            frame::annotate_wgc_runtime_error(e, private)
+        })?;
         Ok((img, m.rect))
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
-            let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
+            let item: GraphicsCaptureItem = unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }
+                .map_err(err("window item"))
+                .map_err(|e| self.runtime_error(e))?;
+            let stream = Stream::open(&self.d3d, item).map_err(|e| self.runtime_error(e))?;
+            self.streams.insert(hwnd, stream);
         }
         let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        let private = self.target.is_some();
+        self.streams.get_mut(&hwnd).unwrap().latest(d3d).map_err(|e| {
+            if frame::is_access_denied_error(&e)
+                && let Err(denial) = super::consent_status("graphicsCaptureProgrammatic")
+            {
+                return denial.capture_message().into();
+            }
+            frame::annotate_wgc_runtime_error(e, private)
+        })
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
