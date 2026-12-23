@@ -135,6 +135,8 @@ struct TopBar {
     surface: Option<Surface>,
     scene: Scene,
     hover: Option<Hit>,
+    /// Mouse-down hit on the top bar; `WM_LBUTTONUP` fires only if it matches `pressed`.
+    pressed: Option<Hit>,
     origin: (i32, i32),
     scale: f32,
     work: RECT,
@@ -142,6 +144,8 @@ struct TopBar {
     visible: bool,
     dirty: bool,
     last_sig: u64,
+    /// App-clock deadline until which the display switcher pill shows a confirmation border.
+    display_flash_until: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -550,6 +554,7 @@ unsafe fn setup() -> Result<(), String> {
                 surface: None,
                 scene: Scene::default(),
                 hover: None,
+                pressed: None,
                 origin: (0, 0),
                 scale: 1.0,
                 work: RECT::default(),
@@ -557,6 +562,7 @@ unsafe fn setup() -> Result<(), String> {
                 visible: false,
                 dirty: true,
                 last_sig: 0,
+                display_flash_until: 0.0,
             },
             edit_brush: HBRUSH::default(),
             edit_font: HFONT::default(),
@@ -1074,7 +1080,14 @@ impl App {
                 let w = (popover::WIDTH * scale).ceil() as i32;
                 let h = (self.scene.height * scale).ceil() as i32;
                 if r.right - r.left != w || r.bottom - r.top != h {
-                    let y = self.anchor_bottom.map(|b| b - h).unwrap_or(r.top);
+                    let y = match self.anchor_bottom {
+                        Some(b) => b - h,
+                        None => {
+                            let (work, _) = system::monitor_at(POINT { x: r.left, y: r.top });
+                            let gap = (8.0 * scale).ceil() as i32;
+                            r.top.clamp(work.top + gap, (work.bottom - h - gap).max(work.top + gap))
+                        }
+                    };
                     let _ = SetWindowPos(self.popover, None, r.left, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
@@ -1866,10 +1879,12 @@ impl App {
     }
 
     fn tick_top_bar(&mut self, now: f64) {
-        if !self.settings.show_top_bar {
+        let onboarding_active = !self.settings.onboarded || self.pages.iter().any(|p| p.kind == PageKind::Onboarding);
+        if !self.settings.show_top_bar || onboarding_active {
             if self.top_bar.visible {
                 self.top_bar.visible = false;
                 self.top_bar.hover = None;
+                self.top_bar.pressed = None;
                 // SAFETY: hiding our own floating window.
                 unsafe {
                     let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
@@ -1877,14 +1892,14 @@ impl App {
             }
             return;
         }
-        if self.top_bar.dirty || !self.top_bar.visible || self.frames % 60 == 0 {
+        if self.top_bar.dirty || !self.top_bar.visible || self.frames % 120 == 0 {
             let (work, scale, count) = self.resolve_top_bar_monitor();
             self.top_bar.work = work;
             self.top_bar.scale = scale;
             self.top_bar.monitor_count = count;
         }
-        // Clear hover cleanly as soon as the pointer moves outside the bar.
-        if self.top_bar.hover.is_some() {
+        // Clear hover (and stale press) cleanly as soon as the pointer moves outside the bar.
+        if self.top_bar.hover.is_some() || self.top_bar.pressed.is_some() {
             let mut cur = POINT::default();
             // SAFETY: plain cursor query.
             unsafe {
@@ -1896,10 +1911,14 @@ impl App {
             let cur_hit = self.top_bar.scene.hit(lx, ly);
             if cur_hit != self.top_bar.hover {
                 self.top_bar.hover = cur_hit;
+                if cur_hit.is_none() {
+                    self.top_bar.pressed = None;
+                }
                 self.top_bar.dirty = true;
             }
         }
 
+        let display_flash = now < self.top_bar.display_flash_until;
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (self.model.buddy as u8).hash(&mut h);
@@ -1912,12 +1931,13 @@ impl App {
         self.model.busy().hash(&mut h);
         self.model.confirm.is_some().hash(&mut h);
         (self.settings.capture_mode as u8).hash(&mut h);
-        format!("{:?}", self.settings.capture_display).hash(&mut h);
+        self.settings.capture_display.hash(&mut h);
         self.settings.private_app.hash(&mut h);
         self.settings.top_bar_collapsed.hash(&mut h);
         (self.settings.language as u8).hash(&mut h);
         (self.palette.appearance as u8).hash(&mut h);
-        format!("{:?}", self.top_bar.hover).hash(&mut h);
+        top_bar::hover_tag(self.top_bar.hover).hash(&mut h);
+        display_flash.hash(&mut h);
         self.top_bar.scale.to_bits().hash(&mut h);
         self.top_bar.work.left.hash(&mut h);
         self.top_bar.work.top.hash(&mut h);
@@ -1940,6 +1960,7 @@ impl App {
             monitor_count: self.top_bar.monitor_count,
             collapsed: self.settings.top_bar_collapsed,
             hover: self.top_bar.hover,
+            display_flash,
         };
         let scene = top_bar::layout(&self.model, &facts, &self.palette, &self.renderer, now);
         let s = self.top_bar.scale.max(1.0);
@@ -1986,11 +2007,21 @@ impl App {
             Hit::TopBarMic => {
                 if self.model.listening {
                     self.stop_listening();
+                } else if !self.model.consent {
+                    self.model.notice = Some("Read what is sent and to whom, then press I understand.".into());
+                    self.show_popover_below_top_bar();
                 } else {
                     self.start_listening(false);
                 }
             }
-            Hit::LiveToggle => self.set_live(!self.model.live),
+            Hit::LiveToggle => {
+                if !self.model.live && !self.model.consent {
+                    self.model.notice = Some("Read what is sent and to whom, then press I understand.".into());
+                    self.show_popover_below_top_bar();
+                } else {
+                    self.set_live(!self.model.live);
+                }
+            }
             Hit::Stop => self.stop_everything(),
             Hit::TopBarSwitchDisplay => self.top_bar_display_menu(),
             Hit::TopBarCycleMode => self.top_bar_mode_menu(),
@@ -1999,6 +2030,7 @@ impl App {
                 self.settings.top_bar_collapsed = !self.settings.top_bar_collapsed;
                 self.store.save_settings(&self.settings);
                 self.top_bar.hover = None;
+                self.top_bar.pressed = None;
                 self.top_bar.dirty = true;
             }
             _ => {}
@@ -2924,6 +2956,13 @@ unsafe extern "system" fn popover_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             a.relayout();
             LRESULT(0)
         }),
+        WM_DISPLAYCHANGE => with_app(|a| {
+            a.top_bar.dirty = true;
+            if let Some(ov) = a.draw_overlay.as_mut() {
+                ov.sync_monitors();
+            }
+            LRESULT(0)
+        }),
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => with_app(|a| {
             if Palette::for_theme(a.settings.theme, system::appearance()) != a.palette {
                 a.apply_theme();
@@ -3050,6 +3089,25 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
 
 unsafe extern "system" fn top_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_NCHITTEST => {
+            if let Some(r) = with_app(|a| {
+                // Return HTTRANSPARENT outside the visible pill so transparent shadow
+                // padding never swallows clicks meant for browser tabs behind the bar.
+                let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let s = a.top_bar.scale.max(1.0);
+                let lx = (sx - a.top_bar.origin.0) as f32 / s;
+                let ly = (sy - a.top_bar.origin.1) as f32 / s;
+                let pill = top_bar::pill_rect(a.top_bar.scene.width, a.settings.top_bar_collapsed);
+                if pill.contains(lx, ly) {
+                    LRESULT(HTCLIENT as isize)
+                } else {
+                    LRESULT(HTTRANSPARENT as isize)
+                }
+            }) {
+                return r;
+            }
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR => return LRESULT(1),
         WM_MOUSEMOVE => {
@@ -3073,17 +3131,37 @@ unsafe extern "system" fn top_bar_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
                 return r;
             }
         }
+        WM_LBUTTONDOWN => {
+            if let Some(r) = with_app(|a| {
+                let s = a.top_bar.scale.max(1.0);
+                let (x, y) = dip(lparam, s);
+                a.top_bar.pressed = a.top_bar.scene.hit(x, y);
+                LRESULT(0)
+            }) {
+                return r;
+            }
+        }
         WM_LBUTTONUP => {
             if let Some(r) = with_app(|a| {
                 let s = a.top_bar.scale.max(1.0);
                 let (x, y) = dip(lparam, s);
-                if let Some(hit) = a.top_bar.scene.hit(x, y) {
+                let released = a.top_bar.scene.hit(x, y);
+                let pressed = a.top_bar.pressed.take();
+                if let Some(hit) = released
+                    && pressed == Some(hit)
+                {
                     a.top_bar_click(hit);
                 }
                 LRESULT(0)
             }) {
                 return r;
             }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let _ = with_app(|a| {
+                a.top_bar.pressed = None;
+            });
+            return LRESULT(0);
         }
         _ => {}
     }

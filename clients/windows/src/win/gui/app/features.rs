@@ -20,15 +20,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, IDYES, MB_ICONQUESTION, MB_YESNO,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW, PostMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, GetForegroundWindow, IDYES, IsIconic, IsWindow,
+    IsWindowVisible, MB_ICONQUESTION, MB_YESNO, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MessageBoxW,
+    PostMessageW, SetForegroundWindow, SetWindowDisplayAffinity, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
 use windows::core::PCWSTR;
 
 use super::{
-    App, EventSource, HOTKEY_OPEN_ID, HOTKEY_STOP_ID, HOTKEY_TALK_ID, LAST_FOREGROUND, PageKind, WM_APP_EVENT, unix_now,
+    App, EventSource, HOTKEY_OPEN_ID, HOTKEY_STOP_ID, HOTKEY_TALK_ID, LAST_FOREGROUND, PageKind, RESTORING_FOCUS,
+    WM_APP_EVENT, unix_now,
 };
 use crate::ui::app_notes;
 use crate::ui::brain::{self, LOCAL_SPEECH_MODELS};
@@ -2641,14 +2642,12 @@ impl App {
                     crate::ui::store::CaptureDisplay::Display(n) => Some((n as usize).min(refs.len() - 1)),
                 };
                 if let Some(sel) = self.popup(i, hit, &refs, cur) {
-                    self.settings.capture_display = match sel {
+                    let next = match sel {
                         0 => crate::ui::store::CaptureDisplay::AutoFollowCursor,
                         1 => crate::ui::store::CaptureDisplay::Primary,
                         n => crate::ui::store::CaptureDisplay::Display(n as u32),
                     };
-                    self.store.save_settings(&self.settings);
-                    self.top_bar.dirty = true;
-                    self.reset_idle_worker();
+                    self.apply_capture_display(next, false);
                 }
             }
             Hit::AddStarterActions => {
@@ -2750,6 +2749,52 @@ impl App {
         }
     }
 
+    fn restore_foreground_after_menu(&self, prev_fg: HWND) {
+        if prev_fg.is_invalid() || prev_fg == self.popover || prev_fg == self.top_bar.hwnd {
+            return;
+        }
+        // SAFETY: restore focus to the previously active non-Freefall window so top-bar menus never strand focus.
+        unsafe {
+            if IsWindow(Some(prev_fg)).as_bool() && IsWindowVisible(prev_fg).as_bool() && !IsIconic(prev_fg).as_bool() {
+                struct Guard;
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        RESTORING_FOCUS.set(false);
+                    }
+                }
+                RESTORING_FOCUS.set(true);
+                let _guard = Guard;
+                let _ = SetForegroundWindow(prev_fg);
+            }
+        }
+    }
+
+    fn apply_capture_display(&mut self, display: crate::ui::store::CaptureDisplay, force_screen: bool) {
+        let next_mode = if force_screen {
+            CaptureMode::Screen
+        } else {
+            self.settings.capture_mode
+        };
+        if self.settings.capture_mode == next_mode && self.settings.capture_display == display {
+            return;
+        }
+        self.settings.capture_mode = next_mode;
+        self.settings.capture_display = display;
+        self.store.save_settings(&self.settings);
+        self.sync_capture_model();
+        self.sync_draw_overlay_capture();
+        self.sync_capture_affinity();
+        if self.settings.capture_mode == CaptureMode::Screen {
+            self.reset_session();
+            self.top_bar.display_flash_until = self.now() + 1.2;
+        } else {
+            self.reset_idle_worker();
+        }
+        self.top_bar.dirty = true;
+        self.relayout_pages();
+        self.relayout();
+    }
+
     pub(super) fn top_bar_display_menu(&mut self) {
         use crate::ui::i18n::tr;
         use crate::ui::store::CaptureDisplay;
@@ -2759,7 +2804,8 @@ impl App {
         let display_count = labels.len().max(1);
         let anchor = self.top_bar_anchor_for(Hit::TopBarSwitchDisplay);
         // SAFETY: popup menu built, shown, and destroyed within this call.
-        let picked = unsafe {
+        let (prev_fg, picked) = unsafe {
+            let prev = GetForegroundWindow();
             let Ok(menu) = CreatePopupMenu() else { return };
             let auto_sel = self.settings.capture_mode == CaptureMode::Screen
                 && self.settings.capture_display == CaptureDisplay::AutoFollowCursor;
@@ -2816,59 +2862,44 @@ impl App {
             );
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
-            cmd.0 as usize
+            (prev, cmd.0 as usize)
         };
+        let mut opened_settings = false;
         match picked {
-            1 => {
-                self.settings.capture_mode = CaptureMode::Screen;
-                self.settings.capture_display = CaptureDisplay::AutoFollowCursor;
-                self.store.save_settings(&self.settings);
-                self.sync_capture_model();
-                self.sync_draw_overlay_capture();
-                self.sync_capture_affinity();
-                self.reset_session();
-                self.top_bar.dirty = true;
-                self.relayout_pages();
-                self.relayout();
-            }
+            1 => self.apply_capture_display(CaptureDisplay::AutoFollowCursor, true),
             id if (10..10 + display_count).contains(&id) => {
                 let n = (id - 10 + 1) as u32;
-                self.settings.capture_mode = CaptureMode::Screen;
-                self.settings.capture_display = if n == 1 {
+                let next = if n == 1 {
                     CaptureDisplay::Primary
                 } else {
                     CaptureDisplay::Display(n)
                 };
-                self.store.save_settings(&self.settings);
-                self.sync_capture_model();
-                self.sync_draw_overlay_capture();
-                self.sync_capture_affinity();
-                self.reset_session();
-                self.top_bar.dirty = true;
-                self.relayout_pages();
-                self.relayout();
+                self.apply_capture_display(next, true);
             }
             900 => {
                 if self.settings.private_app.trim().is_empty() {
+                    opened_settings = true;
                     self.open_page(PageKind::Settings);
                     if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
                         self.pages[pi].settings.tab = 5;
                         self.pages[pi].settings.scroll = 0.0;
                         self.layout_page(pi);
                     }
-                } else {
+                } else if self.settings.capture_mode != CaptureMode::App {
                     self.settings.capture_mode = CaptureMode::App;
                     self.store.save_settings(&self.settings);
                     self.sync_capture_model();
                     self.sync_draw_overlay_capture();
                     self.sync_capture_affinity();
                     self.reset_session();
+                    self.top_bar.display_flash_until = self.now() + 1.2;
                     self.top_bar.dirty = true;
                     self.relayout_pages();
                     self.relayout();
                 }
             }
             901 => {
+                opened_settings = true;
                 self.open_page(PageKind::Settings);
                 if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
                     self.pages[pi].settings.tab = 5;
@@ -2877,6 +2908,9 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if !opened_settings {
+            self.restore_foreground_after_menu(prev_fg);
         }
     }
 
@@ -2887,7 +2921,8 @@ impl App {
 
         let anchor = self.top_bar_anchor_for(Hit::TopBarCycleMode);
         // SAFETY: popup menu built, shown, and destroyed within this call.
-        let picked = unsafe {
+        let (prev_fg, picked) = unsafe {
+            let prev = GetForegroundWindow();
             let Ok(menu) = CreatePopupMenu() else { return };
             for (idx, &md) in model::MODES.iter().enumerate() {
                 let label = if md == Mode::Drive && !self.settings.drive_consent {
@@ -2915,25 +2950,30 @@ impl App {
             );
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(Some(self.popover), WM_APP_EVENT, WPARAM(0), LPARAM(0));
-            cmd.0 as usize
+            (prev, cmd.0 as usize)
         };
+        let mut opened_settings = false;
         if let Some(&md) = picked.checked_sub(1).and_then(|k| model::MODES.get(k)) {
             if md == Mode::Drive && !self.settings.drive_consent {
+                opened_settings = true;
                 self.open_page(PageKind::Settings);
                 if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
                     self.pages[pi].settings.tab = 3;
                     self.pages[pi].settings.scroll = 0.0;
                     self.layout_page(pi);
                 }
-                return;
+            } else if self.model.mode != md || self.settings.mode != md {
+                self.model.mode = md;
+                self.settings.mode = md;
+                self.store.save_settings(&self.settings);
+                self.reset_session();
+                self.top_bar.dirty = true;
+                self.relayout_pages();
+                self.relayout();
             }
-            self.model.mode = md;
-            self.settings.mode = md;
-            self.store.save_settings(&self.settings);
-            self.reset_session();
-            self.top_bar.dirty = true;
-            self.relayout_pages();
-            self.relayout();
+        }
+        if !opened_settings {
+            self.restore_foreground_after_menu(prev_fg);
         }
     }
 

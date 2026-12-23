@@ -27,10 +27,44 @@ pub struct TopBarFacts<'a> {
     pub monitor_count: usize,
     pub collapsed: bool,
     pub hover: Option<Hit>,
+    /// True briefly (~1.2 s) right after switching displays so the screen pill highlights cleanly.
+    pub display_flash: bool,
+}
+
+/// Exact visible pill rectangle inside the scene canvas (used by `WM_NCHITTEST`
+/// so transparent shadow margins never swallow clicks on browser tabs behind the bar).
+pub fn pill_rect(scene_width: f32, collapsed: bool) -> Rect {
+    if collapsed {
+        Rect::new(8.0, 2.0, (scene_width - 16.0).max(0.0), 22.0)
+    } else {
+        Rect::new(PAD_X, PILL_Y, (scene_width - 2.0 * PAD_X).max(0.0), PILL_H)
+    }
+}
+
+/// Allocation-free discriminant tag for hashing top-bar hover state at 60 Hz.
+pub fn hover_tag(hit: Option<Hit>) -> u8 {
+    match hit {
+        None => 0,
+        Some(Hit::TopBarOpen) => 1,
+        Some(Hit::TopBarMic) => 2,
+        Some(Hit::Stop) => 3,
+        Some(Hit::LiveToggle) => 4,
+        Some(Hit::TopBarSwitchDisplay) => 5,
+        Some(Hit::TopBarCycleMode) => 6,
+        Some(Hit::Settings) => 7,
+        Some(Hit::TopBarToggleCollapse) => 8,
+        Some(_) => 9,
+    }
 }
 
 /// Concise label shown on the screen/scope switcher pill.
-pub fn display_chip_label(capture_mode: CaptureMode, capture_display: CaptureDisplay, private_app: &str) -> String {
+/// Clamps stale `Display(N)` selections back to `Primary display` if monitor `N` was unplugged.
+pub fn display_chip_label(
+    capture_mode: CaptureMode,
+    capture_display: CaptureDisplay,
+    private_app: &str,
+    monitor_count: usize,
+) -> String {
     match capture_mode {
         CaptureMode::App => {
             let trimmed = private_app.trim();
@@ -45,7 +79,10 @@ pub fn display_chip_label(capture_mode: CaptureMode, capture_display: CaptureDis
                 format!("App: {short}")
             }
         }
-        CaptureMode::Screen => capture_display.label(),
+        CaptureMode::Screen => match capture_display {
+            CaptureDisplay::Display(n) if (n as usize) > monitor_count.max(1) => "Primary display".to_string(),
+            other => other.label(),
+        },
     }
 }
 
@@ -107,7 +144,12 @@ fn layout_collapsed(m: &Model, facts: &TopBarFacts, p: &Palette, ms: &dyn Measur
     } else if m.busy() {
         "Working".to_string()
     } else {
-        display_chip_label(facts.capture_mode, facts.capture_display, facts.private_app)
+        display_chip_label(
+            facts.capture_mode,
+            facts.capture_display,
+            facts.private_app,
+            facts.monitor_count,
+        )
     };
     let font = Font::ui(11.5, 600);
     let tw = ms.width(&tag, font).ceil().clamp(36.0, 140.0);
@@ -183,7 +225,12 @@ fn layout_expanded(m: &Model, facts: &TopBarFacts, p: &Palette, ms: &dyn Measure
         0.0
     };
 
-    let disp_lbl = display_chip_label(facts.capture_mode, facts.capture_display, facts.private_app);
+    let disp_lbl = display_chip_label(
+        facts.capture_mode,
+        facts.capture_display,
+        facts.private_app,
+        facts.monitor_count,
+    );
     let disp_tw = ms.width(&disp_lbl, font_chip).ceil().clamp(44.0, 132.0);
     let disp_w = 8.0 + 14.0 + 5.0 + disp_tw + 16.0;
 
@@ -357,12 +404,26 @@ fn layout_expanded(m: &Model, facts: &TopBarFacts, p: &Palette, ms: &dyn Measure
     let disp_hover = facts.hover == Some(Hit::TopBarSwitchDisplay);
     let disp_fill = if disp_hover {
         p.surface_sunken
+    } else if facts.display_flash {
+        if facts.capture_mode == CaptureMode::App {
+            p.landed.opacity(0.24)
+        } else {
+            p.sky.opacity(0.24)
+        }
     } else if facts.capture_mode == CaptureMode::App {
         p.landed.opacity(0.12)
     } else {
         p.sky.opacity(0.10)
     };
     s.fill(disp_r, 14.0, disp_fill);
+    if facts.display_flash {
+        let ring = if facts.capture_mode == CaptureMode::App {
+            p.landed
+        } else {
+            p.sky
+        };
+        s.stroke(disp_r.inset(0.25, 0.25), 14.0, ring.opacity(0.85), 1.25);
+    }
     let (disp_glyph, disp_color) = if facts.capture_mode == CaptureMode::App {
         (Glyph::Lock, p.landed)
     } else {
@@ -474,6 +535,7 @@ mod tests {
             monitor_count: 2,
             collapsed: false,
             hover: None,
+            display_flash: false,
         }
     }
 
@@ -544,19 +606,85 @@ mod tests {
     }
 
     #[test]
-    fn private_mode_display_chip_shows_app_or_fallback() {
+    fn private_mode_display_chip_shows_app_or_fallback_and_clamps_unplugged_monitor() {
         assert_eq!(
-            display_chip_label(CaptureMode::App, CaptureDisplay::Primary, "Notepad"),
+            display_chip_label(CaptureMode::App, CaptureDisplay::Primary, "Notepad", 2),
             "App: Notepad"
         );
         assert_eq!(
-            display_chip_label(CaptureMode::App, CaptureDisplay::Primary, ""),
+            display_chip_label(CaptureMode::App, CaptureDisplay::Primary, "", 2),
             "Private mode"
         );
         assert_eq!(
-            display_chip_label(CaptureMode::Screen, CaptureDisplay::Display(2), "Notepad"),
+            display_chip_label(CaptureMode::Screen, CaptureDisplay::Display(2), "Notepad", 2),
             "Display 2"
         );
+        // When monitor 2 is unplugged (monitor_count == 1), label falls back to Primary display.
+        assert_eq!(
+            display_chip_label(CaptureMode::Screen, CaptureDisplay::Display(2), "", 1),
+            "Primary display"
+        );
+    }
+
+    #[test]
+    fn pill_rect_excludes_transparent_shadow_margins_for_nchittest() {
+        let m = Model::new("Ctrl+Space", true, Vec::new());
+        let sc = layout(&m, &facts(), &Palette::light(), &Estimate, 0.0);
+        let pill = pill_rect(sc.width, false);
+        assert!(!pill.contains(2.0, 20.0)); // left transparent shadow margin
+        assert!(!pill.contains(sc.width - 2.0, 20.0)); // right transparent shadow margin
+        assert!(!pill.contains(sc.width / 2.0, sc.height - 2.0)); // bottom transparent shadow margin
+        assert!(pill.contains(sc.width / 2.0, PILL_Y + PILL_H / 2.0));
+        for (r, _) in &sc.hits {
+            assert!(r.x >= pill.x && r.right() <= pill.right() + 0.5);
+            assert!(r.y >= pill.y && r.bottom() <= pill.bottom() + 0.5);
+        }
+
+        let sc_col = layout(
+            &m,
+            &TopBarFacts {
+                collapsed: true,
+                ..facts()
+            },
+            &Palette::light(),
+            &Estimate,
+            0.0,
+        );
+        let pill_col = pill_rect(sc_col.width, true);
+        assert!(!pill_col.contains(sc_col.width / 2.0, sc_col.height - 1.0));
+        assert!(pill_col.contains(sc_col.width / 2.0, 12.0));
+    }
+
+    #[test]
+    fn display_flash_adds_accent_border_and_hover_tags_are_distinct() {
+        let m = Model::new("Ctrl+Space", true, Vec::new());
+        let sc_plain = layout(&m, &facts(), &Palette::light(), &Estimate, 0.0);
+        let sc_flash = layout(
+            &m,
+            &TopBarFacts {
+                display_flash: true,
+                ..facts()
+            },
+            &Palette::light(),
+            &Estimate,
+            0.0,
+        );
+        assert!(sc_flash.ops.len() > sc_plain.ops.len());
+        let tags: std::collections::HashSet<u8> = [
+            None,
+            Some(Hit::TopBarOpen),
+            Some(Hit::TopBarMic),
+            Some(Hit::Stop),
+            Some(Hit::LiveToggle),
+            Some(Hit::TopBarSwitchDisplay),
+            Some(Hit::TopBarCycleMode),
+            Some(Hit::Settings),
+            Some(Hit::TopBarToggleCollapse),
+        ]
+        .into_iter()
+        .map(hover_tag)
+        .collect();
+        assert_eq!(tags.len(), 9);
     }
 
     #[test]

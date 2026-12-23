@@ -246,7 +246,7 @@ impl CursorSpeed {
 }
 
 /// Which display full-screen capture targets in the Windows GUI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CaptureDisplay {
     /// Automatically capture whichever monitor holds the mouse pointer when a run starts.
