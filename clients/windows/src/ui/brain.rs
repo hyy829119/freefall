@@ -801,7 +801,7 @@ pub fn normalize_custom_model_url(value: &str) -> String {
         trimmed.to_string()
     };
     const SUFFIX: &str = "/chat/completions";
-    if s.len() > SUFFIX.len() && s[s.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX) {
+    if s.len() > SUFFIX.len() && s.as_bytes()[s.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX.as_bytes()) {
         s.truncate(s.len() - SUFFIX.len());
         while s.ends_with('/') {
             s.pop();
@@ -1745,5 +1745,15 @@ mod tests {
         ];
         let out = redact("err: prefix-secret12-suffix and padded-token-99", &secrets);
         assert_eq!(out, "err: [redacted] and [redacted]");
+
+        // Multi-byte UTF-8 URLs must never panic on char-boundary slicing during normalization.
+        assert_eq!(
+            normalize_custom_model_url("https://a.cn/中中中中中中"),
+            "https://a.cn/中中中中中中"
+        );
+        assert_eq!(
+            normalize_custom_model_url("https://a.cn/中文/chat/completions/"),
+            "https://a.cn/中文"
+        );
     }
 }

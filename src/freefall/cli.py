@@ -198,11 +198,15 @@ def _ping_specs(cfg: Config) -> list[str]:
 
     # Match adapters, not keys: Gemini Live shares a key with the text adapter.
     selected, _ = split_spec(cfg.provider)
-    return [
-        cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default
-        for vendor, default in DEFAULT_PING_MODELS.items()
-        if cfg.api_key(vendor)
-    ]
+    out = []
+    for vendor, default in DEFAULT_PING_MODELS.items():
+        try:
+            has_key = bool(cfg.api_key(vendor))
+        except ValueError:
+            has_key = False
+        if has_key:
+            out.append(cfg.provider if VENDORS.get(selected) == VENDORS[vendor] else default)
+    return out
 
 
 async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
@@ -378,12 +382,24 @@ def selected_key_report(cfg: Config, app_provider: str | None, app_key_saved: bo
     else:
         env = " or ".join(cfg.key_envs.get(key_vendor, [])) or f"a {key_vendor} key"
         src = cfg.api_key_source(key_vendor)
-        lines.append(
-            f"Selected model: {cfg.provider}. Its key {env} is available here (from ${src})."
-            if src
-            else f"Selected model: {cfg.provider}. FAIL: its key {env} is NOT set in this terminal, so every "
-            "request to a brain started here fails."
-        )
+        key_err: str | None = None
+        if src:
+            try:
+                cfg.api_key(key_vendor)
+            except ValueError as exc:
+                key_err = str(exc)
+        if key_err is not None:
+            lines.append(
+                f"Selected model: {cfg.provider}. FAIL: its key {env} in ${src} is invalid ({key_err}), so every "
+                "request to a brain started here fails."
+            )
+        elif src:
+            lines.append(f"Selected model: {cfg.provider}. Its key {env} is available here (from ${src}).")
+        else:
+            lines.append(
+                f"Selected model: {cfg.provider}. FAIL: its key {env} is NOT set in this terminal, so every "
+                "request to a brain started here fails."
+            )
     if app_provider:
         account = KEY_ENV_FOR.get(APP_PROVIDERS.get(app_provider.lower(), ""))
         if account is None:
@@ -595,13 +611,20 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
                 )
             return f"grounding ok, local:{tm} (space={space}{refine}). Runs on 127.0.0.1 via llama-server.", None
         key_vendor = _key_vendor(target)
-        if key_vendor is not None and cfg.api_key(key_vendor) is None:
-            env = (cfg.key_envs.get(key_vendor) or [KEY_ENV_FOR.get(key_vendor, f"{key_vendor.upper()}_API_KEY")])[0]
-            return (
-                f"MISCONFIGURED: {target} needs {env}",
-                f"The grounding pointer {target} needs {env}, or switch to a local grounding server "
-                "(for example FREEFALL_POINTER=grounding:local:holo3.1:4b).",
-            )
+        if key_vendor is not None:
+            try:
+                has_key = cfg.api_key(key_vendor) is not None
+            except ValueError as exc:
+                return f"MISCONFIGURED: {target} key is invalid ({exc})", f"Fix the API key for {target}."
+            if not has_key:
+                env = (cfg.key_envs.get(key_vendor) or [KEY_ENV_FOR.get(key_vendor, f"{key_vendor.upper()}_API_KEY")])[
+                    0
+                ]
+                return (
+                    f"MISCONFIGURED: {target} needs {env}",
+                    f"The grounding pointer {target} needs {env}, or switch to a local grounding server "
+                    "(for example FREEFALL_POINTER=grounding:local:holo3.1:4b).",
+                )
         return f"grounding ok, {target} (space={space}{refine}). Sends frames only on `point` calls.", None
 
     try:
@@ -609,7 +632,11 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     except PointerError as exc:
         return f"MISCONFIGURED: {exc}", f"The pointer lane is on but {exc}."
     try:
-        status = asyncio.run((probe or dexter_probe)(url, cfg.api_key("dexter")))
+        dexter_key = cfg.api_key("dexter")
+    except ValueError as exc:
+        return f"MISCONFIGURED: {exc}", f"Fix FREEFALL_DEXTER_KEY ({exc})."
+    try:
+        status = asyncio.run((probe or dexter_probe)(url, dexter_key))
     except PointerError as exc:
         return f"NOT REACHABLE: {exc}", (
             f"The pointer lane is on but no dexter-server answers at {url}. Start one (on a Mac: "

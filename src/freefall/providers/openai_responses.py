@@ -57,7 +57,10 @@ class OpenAIResponses:
         self.model = model
         self.name = f"openai:{model}"
         self.api_key = (api_key or "").strip() or None
-        self.base_url = (base_url or "").strip().rstrip("/")
+        clean_base = (base_url or "").strip().rstrip("/")
+        if len(clean_base) > len("/responses") and clean_base.lower().endswith("/responses"):
+            clean_base = clean_base[: -len("/responses")].rstrip("/")
+        self.base_url = clean_base
         self.reasoning_effort = (reasoning_effort or "").strip()
         self._drop_reasoning = False
 
@@ -90,6 +93,8 @@ class OpenAIResponses:
         key = (self.api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
+        if any(ord(c) <= 32 or ord(c) >= 127 for c in key):
+            raise ProviderError("OPENAI_API_KEY must contain printable ASCII characters only (no spaces)")
         effort = (reasoning_effort if reasoning_effort is not None else self.reasoning_effort).strip()
         for attempt in range(2):
             self.timing = StreamTiming()

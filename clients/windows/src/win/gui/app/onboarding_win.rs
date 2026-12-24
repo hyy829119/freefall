@@ -100,7 +100,7 @@ impl App {
                 .as_deref()
                 .unwrap_or(self.settings.effective_custom_model())
         } else {
-            &self.settings.model
+            st.model_draft.as_deref().unwrap_or(&self.settings.model)
         };
         let u = onboarding::Setup {
             flow: &st.flow,
@@ -174,18 +174,16 @@ impl App {
     }
 
     pub(super) fn onboarding_click(&mut self, i: usize, hit: Hit) {
-        if brain::is_custom_provider(&self.settings.provider)
-            && matches!(
-                hit,
-                Hit::ModelCard(_)
-                    | Hit::Provider(_)
-                    | Hit::UseDemo
-                    | Hit::SaveUnchecked
-                    | Hit::Primary
-                    | Hit::Back
-                    | Hit::Skip
-            )
-            && self.flush_custom_model_fields(i)
+        if matches!(
+            hit,
+            Hit::ModelCard(_)
+                | Hit::Provider(_)
+                | Hit::UseDemo
+                | Hit::SaveUnchecked
+                | Hit::Primary
+                | Hit::Back
+                | Hit::Skip
+        ) && self.flush_onboarding_model_fields(i)
         {
             self.brain_settings_changed();
         }
@@ -433,10 +431,7 @@ impl App {
                     && let Some(&name) = names.get(n)
                 {
                     if name != self.settings.provider {
-                        if brain_changed {
-                            self.finish_model_tab_flush(false, true);
-                        }
-                        self.choose_provider(name);
+                        self.choose_provider_inner(name, brain_changed);
                     } else {
                         self.finish_model_tab_flush(flushed, brain_changed);
                     }

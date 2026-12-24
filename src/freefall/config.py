@@ -418,24 +418,27 @@ class Config:
     named: set[str] = field(default_factory=set, init=False, repr=False)
 
     # ---- secrets (never stored, read from env at call time) ----
+    @staticmethod
+    def _clean_api_key(name: str, raw: str | None) -> str | None:
+        if raw is None:
+            return None
+        value = raw.strip()
+        if not value:
+            return None
+        if any(ord(c) <= 32 or ord(c) >= 127 for c in value):
+            raise ValueError(f"{name} must contain printable ASCII characters only (no spaces)")
+        return value
+
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            raw = os.environ.get(name)
-            if raw is None:
-                continue
-            value = raw.strip()
-            if not value:
-                continue
-            if any(ord(c) < 32 or ord(c) >= 127 for c in value):
-                raise ValueError(f"{name} must contain printable ASCII characters only")
-            return value
+            value = self._clean_api_key(name, os.environ.get(name))
+            if value is not None:
+                return value
         return None
 
     def stt_api_key(self, vendor: str) -> str | None:
         """Dedicated cloud STT key (`FREEFALL_STT_API_KEY`) when set, else `vendor`'s key."""
-        dedicated = (os.environ.get("FREEFALL_STT_API_KEY") or "").strip()
-        if dedicated and any(ord(c) < 32 or ord(c) >= 127 for c in dedicated):
-            raise ValueError("FREEFALL_STT_API_KEY must contain printable ASCII characters only")
+        dedicated = self._clean_api_key("FREEFALL_STT_API_KEY", os.environ.get("FREEFALL_STT_API_KEY"))
         return dedicated or self.api_key(vendor)
 
     def has_stt_base_url_override(self) -> bool:
@@ -443,9 +446,7 @@ class Config:
 
     def live_api_key(self, vendor: str) -> str | None:
         """Dedicated Live key (`FREEFALL_LIVE_API_KEY`) when set, else `vendor`'s key."""
-        dedicated = (os.environ.get("FREEFALL_LIVE_API_KEY") or "").strip()
-        if dedicated and any(ord(c) < 32 or ord(c) >= 127 for c in dedicated):
-            raise ValueError("FREEFALL_LIVE_API_KEY must contain printable ASCII characters only")
+        dedicated = self._clean_api_key("FREEFALL_LIVE_API_KEY", os.environ.get("FREEFALL_LIVE_API_KEY"))
         return dedicated or self.api_key(vendor)
 
     def has_live_base_url_override(self) -> bool:

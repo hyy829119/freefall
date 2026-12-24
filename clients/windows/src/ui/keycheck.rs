@@ -118,14 +118,22 @@ pub fn vendor(provider: &str) -> Option<&'static str> {
 /// http or https with a host, no credentials in it, and cleartext http only
 /// to this PC (or with FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1).
 pub fn brain_allows(base_url: &str, allow_cleartext: bool) -> bool {
-    let Some((scheme, rest)) = base_url.trim().split_once("://") else {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > super::brain::MAX_URL_CHARS
+        || !trimmed.chars().all(|c| c.is_ascii_graphic())
+        || trimmed.contains(['?', '#', '\\'])
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
         return false;
     }
-    let Some(host) = url_host(base_url) else {
+    let Some(host) = url_host(trimmed) else {
         return false;
     };
     match scheme.to_ascii_lowercase().as_str() {
@@ -156,7 +164,9 @@ pub enum Plan {
 fn strip_chat_completions_suffix(url: &str) -> &str {
     const SUFFIX: &str = "/chat/completions";
     let trimmed = url.trim().trim_end_matches('/');
-    if trimmed.len() > SUFFIX.len() && trimmed[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX) {
+    if trimmed.len() > SUFFIX.len()
+        && trimmed.as_bytes()[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX.as_bytes())
+    {
         trimmed[..trimmed.len() - SUFFIX.len()].trim_end_matches('/')
     } else {
         trimmed
@@ -401,6 +411,15 @@ mod tests {
                 Some("wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
                 false
             ),
+            Plan::SaveUnchecked
+        );
+        // Multi-byte UTF-8 and query-string base URLs never panic and fail closed to SaveUnchecked.
+        assert_eq!(
+            plan("Qwen", "sk-valid", Some("https://a.cn/中中中中中中"), false),
+            Plan::SaveUnchecked
+        );
+        assert_eq!(
+            plan("Qwen", "sk-valid", Some("https://gw.example/v1?api_key=leak"), false),
             Plan::SaveUnchecked
         );
     }

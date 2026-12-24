@@ -1280,12 +1280,18 @@ class Session:
             raise ValueError("busy, stop the active task first")
 
     def require_key(self, spec):
-        """Raise MissingKey when `spec` needs an API key that is not set."""
+        """Raise MissingKey when `spec` needs an API key that is not set or invalid."""
         from ..cli import _key_vendor
 
         vendor = _key_vendor(spec)
-        if vendor is not None and self.cfg.api_key(vendor) is None:
-            envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+        if vendor is None:
+            return
+        envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
+        try:
+            key = self.cfg.api_key(vendor)
+        except ValueError:
+            raise MissingKey(vendor, envs[0], self.platform, invalid=True) from None
+        if key is None:
             raise MissingKey(vendor, envs[0], self.platform)
 
     def record_scroll(self, dx, dy, sent_app: str | None) -> None:

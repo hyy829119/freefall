@@ -232,14 +232,19 @@ class MissingKey(ValueError):
     client that names windows or linux in session.create is told to set the
     variable and restart the brain, which reads keys when it starts (#1618)."""
 
-    def __init__(self, vendor: str, env: str, platform: str | None = None):
+    def __init__(self, vendor: str, env: str, platform: str | None = None, *, invalid: bool = False):
         self.vendor, self.env = vendor, env
         name = VENDOR_NAMES.get(vendor, vendor)
         if platform in ("windows", "linux"):
-            fix = f"Set {env}, then restart the brain."
+            fix = f"Set a valid {env}, then restart the brain." if invalid else f"Set {env}, then restart the brain."
         else:
-            fix = f"Add it in Settings > Models, or set {env}."
-        super().__init__(f"No key for {name}. {fix}")
+            fix = (
+                f"Re-enter it in Settings > Models, or fix {env}."
+                if invalid
+                else f"Add it in Settings > Models, or set {env}."
+            )
+        lead = f"Invalid key for {name}." if invalid else f"No key for {name}."
+        super().__init__(f"{lead} {fix}")
 
 
 SCRIPTED_VENDORS = {"fake"}

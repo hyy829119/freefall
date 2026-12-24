@@ -58,12 +58,14 @@ pub fn planner_name(provider: &str, model: &str) -> Option<String> {
 pub fn is_loopback(host: &str) -> bool {
     let h = host.to_ascii_lowercase();
     let h = h.trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
-    if matches!(h, "localhost" | "::1" | "0:0:0:0:0:0:0:1") {
+    if h == "localhost" {
         return true;
     }
-    let v4 = h.strip_prefix("::ffff:").unwrap_or(h);
-    let parts: Vec<&str> = v4.split('.').collect();
-    parts.len() == 4 && parts[0] == "127" && parts.iter().all(|p| p.parse::<u8>().is_ok())
+    match h.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+        Err(_) => false,
+    }
 }
 
 /// The host of an http(s) URL.
@@ -396,7 +398,11 @@ pub fn base_url(vendor: &str, env: &dyn Fn(&str) -> Option<String>, config_text:
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let key = k.trim().replace(['"', '\''], "");
+        let key: String = k
+            .split('.')
+            .map(|part| part.trim().trim_matches(['"', '\'']))
+            .collect::<Vec<_>>()
+            .join(".");
         let value = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if (section == "base_urls" && key == vendor) || (section.is_empty() && key == format!("base_urls.{vendor}")) {
             return (!value.is_empty()).then(|| value.to_string());
@@ -886,5 +892,14 @@ mod tests {
             base_url("qwen", &padded_env, Some(bom_cfg)).as_deref(),
             Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1")
         );
+        // Dotted key with spaces around dot and canonical IPv6-mapped IPv4 loopback.
+        let none_env = |_: &str| None;
+        assert_eq!(
+            base_url("qwen", &none_env, Some("base_urls . 'qwen' = 'https://gw.example/v1'")).as_deref(),
+            Some("https://gw.example/v1")
+        );
+        assert!(is_loopback("[::ffff:7f00:1]"));
+        assert!(is_loopback("[0000::1]"));
+        assert!(!is_loopback("[::ffff:c0a8:101]"));
     }
 }

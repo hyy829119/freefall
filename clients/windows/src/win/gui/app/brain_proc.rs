@@ -35,6 +35,7 @@ pub(super) struct SetupState {
     pub flow: Flow,
     pub draft: Draft,
     pub check: Phase,
+    pub model_draft: Option<String>,
     pub custom_url_draft: Option<String>,
     pub custom_alias_draft: Option<String>,
     pub custom_model_draft: Option<String>,
@@ -209,8 +210,15 @@ impl App {
     /// A provider picked in Settings or on the first-run page: its default
     /// model (or saved Custom model name), and the brain the app started restarts with it.
     pub(super) fn choose_provider(&mut self, name: &str) {
+        self.choose_provider_inner(name, false);
+    }
+
+    pub(super) fn choose_provider_inner(&mut self, name: &str, brain_changed: bool) {
         let p = brain::provider(name);
         if p.name == self.settings.provider {
+            if brain_changed {
+                self.finish_model_tab_flush(false, true);
+            }
             return;
         }
         self.settings.provider = p.name.to_string();
@@ -226,6 +234,7 @@ impl App {
         for pg in self.pages.iter_mut() {
             pg.setup.draft.clear();
             pg.setup.check = Phase::Idle;
+            pg.setup.model_draft = None;
             pg.settings.draft.clear();
             pg.settings.model_draft = None;
             if let Some(idx) = key_idx {
@@ -237,7 +246,11 @@ impl App {
             *model_d = None;
             *err = None;
         }
-        self.brain_settings_changed();
+        if brain_changed {
+            self.finish_model_tab_flush(true, true);
+        } else {
+            self.brain_settings_changed();
+        }
     }
 
     pub(super) fn apply_model_name(&mut self, i: usize, text: &str) -> bool {
@@ -245,7 +258,10 @@ impl App {
             return self.apply_custom_model_name(i, text);
         }
         if let Some(pg) = self.pages.get_mut(i) {
-            pg.settings.model_draft = None;
+            match pg.kind {
+                PageKind::Onboarding => pg.setup.model_draft = None,
+                _ => pg.settings.model_draft = None,
+            }
         }
         let clean = brain::sanitize_model_name(text);
         let m = if clean.is_empty() {
@@ -286,14 +302,23 @@ impl App {
     }
 
     pub(super) fn commit_brain_url(&mut self, i: usize, text: &str) {
-        if !self.apply_brain_url(i, text) {
-            return;
+        if self.apply_brain_url(i, text) {
+            self.finish_model_tab_flush(false, true);
         }
-        // A brain the app started serves the old address: stop it and drop any old session.
-        self.reset_session();
-        self.stop_brain();
-        self.brain_failed = false;
-        self.check_brain();
+    }
+
+    /// Commit any uncommitted built-in model name or Custom private model fields on Onboarding.
+    pub(super) fn flush_onboarding_model_fields(&mut self, i: usize) -> bool {
+        if brain::is_custom_provider(&self.settings.provider) {
+            self.flush_custom_model_fields(i)
+        } else if let Some(model) = self
+            .field_text(i, FieldId::Model)
+            .or_else(|| self.pages.get(i).and_then(|p| p.setup.model_draft.clone()))
+        {
+            self.apply_model_name(i, &model)
+        } else {
+            false
+        }
     }
 
     /// Commit any uncommitted Brain URL, built-in model name, or Custom private model
@@ -357,6 +382,7 @@ impl App {
             };
             for pg in self.pages.iter_mut() {
                 pg.settings.model_draft = None;
+                pg.setup.model_draft = None;
             }
             self.store.save_settings(&self.settings);
         }

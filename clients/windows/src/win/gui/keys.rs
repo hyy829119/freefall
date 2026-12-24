@@ -18,9 +18,13 @@ fn target(account: &str) -> Vec<u16> {
 
 /// Save (or replace) the key for `account`.
 pub fn save(account: &str, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+        return false;
+    }
     let mut name = target(account);
     let mut user = wide(account);
-    let mut blob: Vec<u8> = value.as_bytes().to_vec();
+    let mut blob: Vec<u8> = trimmed.as_bytes().to_vec();
     let Ok(size) = u32::try_from(blob.len()) else {
         return false;
     };

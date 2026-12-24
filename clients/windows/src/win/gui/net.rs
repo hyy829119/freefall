@@ -111,7 +111,8 @@ pub fn status(r: &Request) -> Option<u16> {
         )
         .ok()?;
         for (k, v) in &r.headers {
-            if k.chars().any(|c| c.is_control()) || v.chars().any(|c| c.is_control()) {
+            if !k.is_ascii() || !v.is_ascii() || k.chars().any(|c| c.is_control()) || v.chars().any(|c| c.is_control())
+            {
                 return None;
             }
             let mut line: Vec<u16> = format!("{k}: {v}").encode_utf16().collect();

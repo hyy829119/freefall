@@ -90,3 +90,24 @@ def test_app_providers_includes_qwen_and_serve_notes_survives_unrelated_invalid_
     monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-bad\nheader")
     notes_bad = serve_notes(Config(provider="qwen:qwen3.8-flash", decider="local", stt="whisper-local"))
     assert any("key is invalid" in n and "DASHSCOPE_API_KEY" in n for n in notes_bad)
+
+    # selected_key_report, _ping_specs, pointer_check, and session.require_key handle invalid keys cleanly.
+    from freefall.cli import _ping_specs, pointer_check
+
+    bad_cfg = Config(provider="qwen:qwen3.8-flash", decider="local", stt="whisper-local")
+    bad_report = selected_key_report(bad_cfg, "Qwen", True)
+    assert any("FAIL: its key DASHSCOPE_API_KEY in $DASHSCOPE_API_KEY is invalid" in line for line in bad_report)
+    assert _ping_specs(bad_cfg) == []
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "Bearer sk-accidental-space")
+    line, fix = pointer_check(Config(pointer="grounding:qwen:qwen3.8-flash"))
+    assert line.startswith("MISCONFIGURED:") and fix is not None
+
+    async def check_session_invalid_key():
+        async with _session(Config(provider="qwen:qwen3.8-flash", decider="local"), "dry-run") as (_, s):
+            with pytest.raises(MissingKey) as exc:
+                s.require_key("qwen:qwen3.8-flash")
+            assert exc.value.env == "DASHSCOPE_API_KEY"
+            assert str(exc.value).startswith("Invalid key for Qwen.")
+
+    asyncio.run(check_session_invalid_key())

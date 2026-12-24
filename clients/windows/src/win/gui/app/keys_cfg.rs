@@ -14,7 +14,7 @@ impl App {
 
     pub(super) fn check_key(&mut self, i: usize, sender: Sender<KeyChecked>) {
         let provider = self.settings.provider.clone();
-        if brain::is_custom_provider(&provider) && self.flush_custom_model_fields(i) {
+        if self.flush_onboarding_model_fields(i) {
             self.brain_settings_changed();
         }
         let st = &mut self.pages[i].setup;
@@ -83,12 +83,18 @@ impl App {
     }
 
     pub(super) fn save_setup_key(&mut self, i: usize) {
+        let flushed = self.flush_onboarding_model_fields(i);
         let Some(account) = brain::provider(&self.settings.provider).key_account else {
+            if flushed {
+                self.brain_settings_changed();
+            }
             return;
         };
         if self.pages[i].setup.draft.save(|v| keys::save(account, v)) {
             self.clear_field(i, FieldId::Key);
             self.key_was_saved(account);
+        } else if flushed {
+            self.brain_settings_changed();
         }
     }
 
@@ -528,6 +534,7 @@ impl App {
     }
 
     pub(super) fn remove_settings_key(&mut self, i: usize) {
+        let (_, brain_changed) = self.flush_model_tab_fields(i);
         let accounts = brain::key_accounts();
         let account = accounts[self.pages[i].settings.key_account.min(accounts.len() - 1)];
         let _ = keys::delete(account);
@@ -536,7 +543,11 @@ impl App {
         }
         self.clear_field(i, FieldId::Key);
         self.refresh_keys();
-        self.brain_settings_changed();
+        if brain_changed {
+            self.finish_model_tab_flush(true, true);
+        } else {
+            self.brain_settings_changed();
+        }
     }
 
     pub(super) fn remove_setup_key(&mut self, i: usize) {

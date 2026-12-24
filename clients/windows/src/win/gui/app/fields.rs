@@ -391,8 +391,11 @@ impl App {
                     f.pushed = text.clone();
                 }
                 let pg = &mut self.pages[i];
-                if pg.kind == PageKind::Settings {
-                    pg.settings.model_draft = (text != self.settings.model).then_some(text);
+                let draft = (text != self.settings.model).then_some(text);
+                match pg.kind {
+                    PageKind::Onboarding => pg.setup.model_draft = draft,
+                    PageKind::Settings => pg.settings.model_draft = draft,
+                    PageKind::History => {}
                 }
             }
             FieldId::BrainUrl => {

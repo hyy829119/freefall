@@ -822,3 +822,17 @@ def test_qwen_key_trimming_base_url_normalization_and_validation(mock, monkeypat
     monkeypatch.setenv("DASHSCOPE_API_KEY", "你的密钥")
     with pytest.raises(ValueError, match="DASHSCOPE_API_KEY must contain printable ASCII"):
         cfg.api_key("dashscope")
+
+    # Embedded spaces (for example pasting "Bearer sk-...") are rejected cleanly before HTTP auth.
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "Bearer sk-dashscope-secret-99")
+    with pytest.raises(ValueError, match="printable ASCII"):
+        cfg.api_key("dashscope")
+
+    # OpenAIResponses strips accidental /responses suffix and rejects control/space fallback keys.
+    from freefall.providers.openai_responses import OpenAIResponses
+
+    oai = OpenAIResponses("gpt-6-luna", base_url="https://gw.example/v1/responses/")
+    assert oai.base_url == "https://gw.example/v1"
+    monkeypatch.setenv("OPENAI_API_KEY", "Bearer sk-oops")
+    with pytest.raises(ProviderError, match="printable ASCII"):
+        collect(oai)

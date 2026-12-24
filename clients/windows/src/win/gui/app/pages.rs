@@ -322,6 +322,18 @@ impl App {
     pub(super) fn open_models(&mut self) {
         self.open_page(PageKind::Settings);
         if let Some(i) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
+            if self.pages[i].settings.tab == 1 {
+                self.stop_mic_test_if_recording();
+                let mut changed = !self.settings.voice_stays_local() && self.flush_voice_stt_fields(i);
+                if !self.settings.voice_stays_local() && self.settings.is_custom_live() {
+                    changed |= self.flush_live_fields(i);
+                }
+                self.pages[i].settings.voice_key_draft.clear();
+                self.pages[i].settings.live_key_draft.clear();
+                if changed {
+                    self.brain_settings_changed();
+                }
+            }
             self.pages[i].settings.tab = 2;
             self.pages[i].settings.scroll = 0.0;
             if let Some(acc) = crate::ui::brain::provider(&self.settings.provider).key_account
@@ -391,13 +403,10 @@ impl App {
         let (model_changed, brain_changed) =
             if self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 2 {
                 self.flush_model_tab_fields(i)
+            } else if self.pages[i].kind == PageKind::Onboarding {
+                (self.flush_onboarding_model_fields(i), false)
             } else {
-                (
-                    self.pages[i].kind == PageKind::Onboarding
-                        && crate::ui::brain::is_custom_provider(&self.settings.provider)
-                        && self.flush_custom_model_fields(i),
-                    false,
-                )
+                (false, false)
             };
         self.pages[i].settings.voice_key_draft.clear();
         self.pages[i].settings.live_key_draft.clear();
