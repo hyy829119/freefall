@@ -40,6 +40,7 @@ pub fn save(account: &str, value: &str) -> bool {
         // SAFETY: volatile zeroing of our own Vec buffer before drop.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     ok
 }
 
@@ -60,18 +61,37 @@ pub fn read(account: &str) -> Option<String> {
             std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
         };
         CredFree(p as *const _);
-        String::from_utf8(bytes).ok().filter(|v| !v.is_empty())
+        match String::from_utf8(bytes) {
+            Ok(mut raw) => {
+                let trimmed = raw.trim();
+                let valid = !trimmed.is_empty() && trimmed.chars().all(|c| c.is_ascii_graphic());
+                if !valid {
+                    super::win32::zero_string(&mut raw);
+                    return None;
+                }
+                if trimmed.len() == raw.len() {
+                    Some(raw)
+                } else {
+                    let clean = trimmed.to_string();
+                    super::win32::zero_string(&mut raw);
+                    Some(clean)
+                }
+            }
+            Err(err) => {
+                let mut raw = err.into_bytes();
+                for b in &mut raw {
+                    std::ptr::write_volatile(b, 0);
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                None
+            }
+        }
     }
 }
 
 pub fn has(account: &str) -> bool {
     if let Some(mut v) = read(account) {
-        // SAFETY: zero UTF-8 bytes in place before dropping the temporary secret.
-        unsafe {
-            for b in v.as_bytes_mut() {
-                std::ptr::write_volatile(b, 0);
-            }
-        }
+        super::win32::zero_string(&mut v);
         true
     } else {
         false

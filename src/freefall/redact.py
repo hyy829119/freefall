@@ -125,8 +125,15 @@ def _secret_env_names() -> set[str]:
 
 
 def configured_secrets() -> list[str]:
-    """Values of every key env var that is set, longest first."""
-    values = {os.environ.get(n, "") for n in _secret_env_names()}
+    """Values of every key env var that is set (raw and stripped), longest first."""
+    values: set[str] = set()
+    for n in _secret_env_names():
+        v = os.environ.get(n, "")
+        if v:
+            values.add(v)
+            s = v.strip()
+            if s:
+                values.add(s)
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 

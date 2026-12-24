@@ -3,12 +3,13 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import os
 import re
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
-from ..config import _is_loopback
+from ..config import DEFAULT_BASE_URLS, _is_loopback, check_base_url
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, stream_status
@@ -49,6 +50,15 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     }
 
 
+def _normalize_http_base_url(base_url: str) -> str:
+    """Trim whitespace, trailing slashes, and an accidental `/chat/completions` suffix."""
+    cleaned = (base_url or "").strip().rstrip("/")
+    suffix = "/chat/completions"
+    if len(cleaned) > len(suffix) and cleaned.lower().endswith(suffix):
+        cleaned = cleaned[: -len(suffix)].rstrip("/")
+    return cleaned
+
+
 class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
@@ -77,8 +87,8 @@ class OpenAICompatibleProvider:
         self._drop_chat_template_kwargs = False
         self.model = model
         self.name = f"{self.vendor}:{model}"
-        self._key = api_key
-        self.base_url = base_url
+        self._key = (api_key or "").strip() or None
+        self.base_url = _normalize_http_base_url(base_url)
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
@@ -304,10 +314,22 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
     if vendor in {"qwen", "doubao"}:
         key_vendor = "dashscope" if vendor == "qwen" else vendor
         if not config.api_key(key_vendor):
-            raise ProviderError(f"no API key for {vendor}")
+            env_name = (config.key_envs.get(key_vendor) or [f"{key_vendor.upper()}_API_KEY"])[0]
+            raise ProviderError(f"no API key for {vendor} (set {env_name})")
     else:
         key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
+    if (
+        vendor == "qwen"
+        and base_url == DEFAULT_BASE_URLS["qwen"]
+        and not (os.environ.get("FREEFALL_QWEN_BASE_URL") or "").strip()
+    ):
+        # Honor an explicit HTTP(S) `dashscope` base_url override when `qwen` stays at its default.
+        dashscope_raw = config.base_url_unchecked("dashscope")
+        if dashscope_raw.lower().startswith(("http://", "https://")):
+            base_url = config.base_url("dashscope")
+    if base_url:
+        check_base_url(vendor, base_url, allow_ws=False)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
     return OpenAICompatibleProvider(
         model,

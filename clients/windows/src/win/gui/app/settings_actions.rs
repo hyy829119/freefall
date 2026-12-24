@@ -460,12 +460,9 @@ impl App {
                     }
                 }
                 if self.pages[i].settings.tab == 2 && t != 2 {
-                    let changed =
-                        brain::is_custom_provider(&self.settings.provider) && self.flush_custom_model_fields(i);
+                    let (changed, brain_changed) = self.flush_model_tab_fields(i);
                     self.pages[i].settings.draft.clear();
-                    if changed {
-                        self.brain_settings_changed();
-                    }
+                    self.finish_model_tab_flush(changed, brain_changed);
                 }
                 self.pages[i].settings.tab = t;
                 self.pages[i].settings.scroll = 0.0;
@@ -495,6 +492,12 @@ impl App {
 
     pub(super) fn on_page_opened(&mut self, kind: PageKind) {
         if kind == PageKind::Settings {
+            if let Some(acc) = brain::provider(&self.settings.provider).key_account
+                && let Some(idx) = brain::key_accounts().iter().position(|a| *a == acc)
+                && let Some(pg) = self.pages.iter_mut().find(|p| p.kind == PageKind::Settings)
+            {
+                pg.settings.key_account = idx;
+            }
             self.refresh_speech_models();
             self.refresh_grounding_models();
             self.refresh_vocab();

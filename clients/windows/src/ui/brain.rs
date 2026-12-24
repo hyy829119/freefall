@@ -391,8 +391,8 @@ pub fn key_accounts() -> Vec<&'static str> {
 /// "OpenRouter" + "google/gemini-3.1-flash-lite" -> "openrouter:google/gemini-3.1-flash-lite".
 pub fn spec(provider_name: &str, model: &str) -> String {
     let p = provider(provider_name);
-    let m = model.trim();
-    format!("{}:{}", p.vendor, if m.is_empty() { p.default_model } else { m })
+    let m = sanitize_model_name(model);
+    format!("{}:{}", p.vendor, if m.is_empty() { p.default_model } else { &m })
 }
 
 /// The mode a session really gets. The Demo model is always a dry run (its
@@ -842,9 +842,14 @@ pub fn sanitize_custom_alias(value: &str) -> String {
     sanitize_line_text(value, 80)
 }
 
+/// Sanitize a model id (trimmed, no control or invisible format chars).
+pub fn sanitize_model_name(value: &str) -> String {
+    sanitize_line_text(value, 200)
+}
+
 /// Sanitize a Custom model id (trimmed, no control or invisible format chars).
 pub fn sanitize_custom_model_name(value: &str) -> String {
-    sanitize_line_text(value, 200)
+    sanitize_model_name(value)
 }
 
 /// Environment added for the brain the app starts: the saved keys (that
@@ -913,8 +918,20 @@ pub fn external_brain_note(brain_url: &str, provider_name: &str, key_saved: bool
 /// Take key values and common token shapes out of text shown in the UI.
 pub fn redact(text: &str, secrets: &[String]) -> String {
     let mut t = text.to_string();
-    for s in secrets.iter().filter(|s| s.chars().count() >= 8) {
-        t = t.replace(s.as_str(), "[redacted]");
+    let mut candidates: Vec<&str> = Vec::new();
+    for s in secrets {
+        if s.chars().count() >= 8 {
+            candidates.push(s.as_str());
+        }
+        let trimmed = s.trim();
+        if trimmed.len() != s.len() && trimmed.chars().count() >= 8 {
+            candidates.push(trimmed);
+        }
+    }
+    candidates.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    candidates.dedup();
+    for s in candidates {
+        t = t.replace(s, "[redacted]");
     }
     // sk-..., AIza... and Bearer tokens, without a regex engine.
     let mut out = String::with_capacity(t.len());
@@ -1711,5 +1728,22 @@ mod tests {
         );
         assert!(oai_compat_stt.contains(&CUSTOM_MODEL_KEY_ACCOUNT));
         assert!(oai_compat_stt.contains(&"GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn sanitize_model_name_and_longest_first_redaction() {
+        assert_eq!(sanitize_model_name(" qwen3.8-flash\u{200B}\r\n "), "qwen3.8-flash");
+        assert_eq!(spec("Qwen", " qwen3.8-flash\u{FEFF} "), "qwen:qwen3.8-flash");
+        assert_eq!(spec("Qwen", " \u{200B} "), "qwen:qwen3.7-flash");
+
+        // Longest-first redaction prevents a shorter substring secret from leaving prefix/suffix exposed,
+        // and whitespace-padded secrets also redact their trimmed form.
+        let secrets = vec![
+            "secret12".to_string(),
+            "prefix-secret12-suffix".to_string(),
+            "  padded-token-99  ".to_string(),
+        ];
+        let out = redact("err: prefix-secret12-suffix and padded-token-99", &secrets);
+        assert_eq!(out, "err: [redacted] and [redacted]");
     }
 }

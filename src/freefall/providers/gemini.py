@@ -75,8 +75,8 @@ class GeminiProvider:
     def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
         self.model = model.removeprefix("models/")
         self.name = f"gemini:{self.model}"
-        self._key = api_key
-        self.base_url = base_url
+        self._key = (api_key or "").strip() or None
+        self.base_url = (base_url or "").strip().rstrip("/")
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
         self.timing = StreamTiming()

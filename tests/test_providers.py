@@ -775,3 +775,50 @@ def test_ark_planner_uses_its_own_guidance_in_guide_mode(mock, monkeypatch):
     system = json.loads(seen[0].content)["input"][0]["content"]
     assert "Guide mode" in system and brain.provider.planner_note in system
     assert not backend.posted
+
+
+def test_qwen_key_trimming_base_url_normalization_and_validation(mock, monkeypatch):
+    from freefall import redact
+
+    seen = mock(lambda r: sse([{"choices": [{"delta": {"content": "完成"}}]}]))
+    cfg = cfg_with(monkeypatch, DASHSCOPE_API_KEY="  sk-dashscope-secret-99  \n")
+    # Trimmed key is sent in Bearer header AND scrubbed by redact even from whitespace-padded env.
+    assert cfg.api_key("dashscope") == "sk-dashscope-secret-99"
+    assert redact.redact("echo sk-dashscope-secret-99") == "echo [redacted]"
+
+    # Accidental /chat/completions suffix in FREEFALL_QWEN_BASE_URL is stripped instead of doubled.
+    monkeypatch.setenv(
+        "FREEFALL_QWEN_BASE_URL",
+        "  https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions/  ",
+    )
+    provider = get_provider("qwen:qwen3.8-flash", cfg)
+    assert collect(provider) == ["完成"]
+    assert str(seen[0].url) == "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions"
+    assert seen[0].headers["authorization"] == "Bearer sk-dashscope-secret-99"
+
+    # Explicit FREEFALL_QWEN_BASE_URL wins over FREEFALL_DASHSCOPE_BASE_URL even when set to default.
+    monkeypatch.setenv("FREEFALL_QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
+    monkeypatch.setenv("FREEFALL_DASHSCOPE_BASE_URL", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+    assert get_provider("qwen:qwen3.8-flash", cfg).base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+    # When qwen stays at default, an explicit HTTP(S) dashscope override is honored.
+    monkeypatch.delenv("FREEFALL_QWEN_BASE_URL", raising=False)
+    assert get_provider("qwen:qwen3.8-flash", cfg).base_url == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+
+    # WebSocket URLs in base_urls.qwen (meant for Live) are rejected cleanly by the HTTP planner adapter.
+    monkeypatch.delenv("FREEFALL_DASHSCOPE_BASE_URL", raising=False)
+    monkeypatch.setenv("FREEFALL_QWEN_BASE_URL", "wss://dashscope.aliyuncs.com/api-ws/v1/realtime")
+    with pytest.raises(ValueError, match="http:// or https://"):
+        get_provider("qwen:qwen3.8-flash", cfg)
+
+    # Whitespace-only keys count as missing and name DASHSCOPE_API_KEY; non-ASCII keys fail closed without echoing.
+    monkeypatch.delenv("FREEFALL_QWEN_BASE_URL", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "   \t ")
+    assert cfg.api_key("dashscope") is None
+    assert cfg.api_key_source("dashscope") is None
+    with pytest.raises(ProviderError, match="DASHSCOPE_API_KEY"):
+        get_provider("qwen:qwen3.8-flash", cfg)
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "你的密钥")
+    with pytest.raises(ValueError, match="DASHSCOPE_API_KEY must contain printable ASCII"):
+        cfg.api_key("dashscope")

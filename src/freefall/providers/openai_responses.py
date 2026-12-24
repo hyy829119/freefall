@@ -56,8 +56,8 @@ class OpenAIResponses:
     ):
         self.model = model
         self.name = f"openai:{model}"
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
+        self.api_key = (api_key or "").strip() or None
+        self.base_url = (base_url or "").strip().rstrip("/")
         self.reasoning_effort = (reasoning_effort or "").strip()
         self._drop_reasoning = False
 
@@ -87,7 +87,7 @@ class OpenAIResponses:
         max_tokens=800,
         reasoning_effort: str | None = None,
     ):
-        key = self.api_key or os.environ.get("OPENAI_API_KEY")
+        key = (self.api_key or os.environ.get("OPENAI_API_KEY") or "").strip()
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
         effort = (reasoning_effort if reasoning_effort is not None else self.reasoning_effort).strip()

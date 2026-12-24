@@ -110,12 +110,24 @@ def _key_vendor(spec: str) -> str | None:
 
 def _vendor_has_key(cfg: Config, spec: str) -> bool:
     key_vendor = _key_vendor(spec)
-    return key_vendor is None or cfg.api_key(key_vendor) is not None
+    if key_vendor is None:
+        return True
+    try:
+        return cfg.api_key(key_vendor) is not None
+    except ValueError:
+        return False
 
 
 def _stt_has_key(cfg: Config) -> bool:
     key_vendor = _key_vendor(cfg.stt)
     return key_vendor is None or cfg.stt_api_key(key_vendor) is not None
+
+
+def _stt_has_valid_key(cfg: Config) -> bool:
+    try:
+        return _stt_has_key(cfg)
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------------- doctor
@@ -314,6 +326,7 @@ APP_PROVIDERS = {
     "openai": "openai",
     "anthropic": "anthropic",
     "gemini": "gemini",
+    "qwen": "dashscope",
     "doubao": "ark",
     "deepseek": "deepseek",
     "vercel": "vercel",
@@ -763,7 +776,15 @@ def cmd_doctor(args) -> int:
         "deepgram",
     ):
         src = cfg.api_key_source(vendor)
-        status = f"found in ${src}" if src else "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
+        if src:
+            try:
+                cfg.api_key(vendor)
+            except ValueError as exc:
+                status = f"INVALID in ${src} ({exc})"
+            else:
+                status = f"found in ${src}"
+        else:
+            status = "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
     print("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
@@ -803,7 +824,13 @@ def cmd_doctor(args) -> int:
 
     for line in datadir.report(cfg.data_dir):
         print(line)
-    keys = {v for v in KEY_ENV_FOR if cfg.api_key(v)}
+    keys = set()
+    for v in KEY_ENV_FOR:
+        try:
+            if cfg.api_key(v):
+                keys.add(v)
+        except ValueError:
+            pass
     up = _local_up(local)
     if "signed in with ChatGPT" in plan_line:
         up.add("chatgpt")  # the user's ChatGPT plan is a usable model with no key
@@ -1721,7 +1748,7 @@ def serve_notes(cfg: Config) -> list[str]:
         notes.append(f"safety checker {cfg.decider} has no key, using the offline 'local' checker")
         cfg.decider = "local"
     if (
-        not _stt_has_key(cfg)
+        not _stt_has_valid_key(cfg)
         and split_spec(cfg.stt)[0] == "openai"
         and not cfg.has_stt_base_url_override()
         and _key_vendor(cfg.provider) == "deepseek"
@@ -1736,7 +1763,7 @@ def serve_notes(cfg: Config) -> list[str]:
         and _vendor_has_key(cfg, cfg.provider)
         and "stt" not in cfg.named
         and cfg.stt == Config().stt
-        and not _stt_has_key(cfg)
+        and not _stt_has_valid_key(cfg)
         and not cfg.has_stt_base_url_override()
     ):
         # Only this Seed model has been checked for audio input. Never infer
@@ -1745,7 +1772,15 @@ def serve_notes(cfg: Config) -> list[str]:
         cfg.stt = cfg.provider
     from_app = os.environ.get(APP_KEYS_ENV)
     key_vendor = _key_vendor(cfg.provider)
-    if not _vendor_has_key(cfg, cfg.provider):
+    key_error: str | None = None
+    if key_vendor is not None:
+        try:
+            cfg.api_key(key_vendor)
+        except ValueError as exc:
+            key_error = str(exc)
+    if key_error is not None:
+        notes.append(f"model {cfg.provider} key is invalid ({key_error}): re-enter it in Settings > Models")
+    elif not _vendor_has_key(cfg, cfg.provider):
         env = KEY_ENV_FOR.get(key_vendor or "", f"a {key_vendor} key")
         if from_app is not None:
             notes.append(

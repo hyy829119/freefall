@@ -112,12 +112,18 @@ pub fn offer_with_custom(
 /// Saving a key while the Demo model is selected selects that key's
 /// provider: Demo never silently stays on after the user set up a real one.
 pub fn provider_after_saving_key(current: &str, account: &str) -> Option<&'static str> {
+    provider_after_saving_key_with_custom(current, account, true)
+}
+
+/// Same as [`provider_after_saving_key`], keeping Demo active when only
+/// `CUSTOM_OPENAPI_KEY` is saved before a Custom URL and model are configured.
+pub fn provider_after_saving_key_with_custom(current: &str, account: &str, custom_ready: bool) -> Option<&'static str> {
     if !brain::provider(current).scripted() {
         return None;
     }
     brain::PROVIDERS
         .iter()
-        .find(|p| p.key_account == Some(account))
+        .find(|p| p.key_account == Some(account) && (p.vendor != "openai-compatible" || custom_ready))
         .map(|p| p.name)
 }
 
@@ -186,5 +192,18 @@ mod tests {
         // Once configured, Demo offers Custom.
         let o3 = offer_with_custom("Demo", false, true, &none).unwrap();
         assert_eq!(o3.provider, Some(brain::CUSTOM_PROVIDER));
+        // Saving CUSTOM_OPENAPI_KEY while on Demo only switches to Custom once URL+model are ready.
+        assert_eq!(
+            provider_after_saving_key_with_custom("Demo", brain::CUSTOM_MODEL_KEY_ACCOUNT, false),
+            None
+        );
+        assert_eq!(
+            provider_after_saving_key_with_custom("Demo", brain::CUSTOM_MODEL_KEY_ACCOUNT, true),
+            Some(brain::CUSTOM_PROVIDER)
+        );
+        assert_eq!(
+            provider_after_saving_key_with_custom("Demo", "DASHSCOPE_API_KEY", false),
+            Some("Qwen")
+        );
     }
 }

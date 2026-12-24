@@ -13,7 +13,7 @@ use crate::ui::keycheck::{Draft, Phase, Verdict};
 use crate::ui::model::Status;
 use crate::ui::onboarding::{Demo, Flow, Guide};
 use crate::ui::{brain, choice, disclosure};
-use crate::win::gui::{keys, system};
+use crate::win::gui::{keys, system, win32};
 
 pub(super) const WM_APP_FIELD: u32 = WM_APP + 6;
 
@@ -226,9 +226,10 @@ impl App {
         for pg in self.pages.iter_mut() {
             pg.setup.draft.clear();
             pg.setup.check = Phase::Idle;
+            pg.settings.draft.clear();
+            pg.settings.model_draft = None;
             if let Some(idx) = key_idx {
                 pg.settings.key_account = idx;
-                pg.settings.draft.clear();
             }
             let (url_d, alias_d, model_d, err) = custom_drafts_mut(pg);
             *url_d = None;
@@ -239,33 +240,55 @@ impl App {
         self.brain_settings_changed();
     }
 
-    pub(super) fn commit_model(&mut self, i: usize, text: &str) {
+    pub(super) fn apply_model_name(&mut self, i: usize, text: &str) -> bool {
         if brain::is_custom_provider(&self.settings.provider) {
-            if self.apply_custom_model_name(i, text) {
-                self.brain_settings_changed();
-            }
-            return;
+            return self.apply_custom_model_name(i, text);
         }
-        let t = text.trim();
-        let m = if t.is_empty() {
+        if let Some(pg) = self.pages.get_mut(i) {
+            pg.settings.model_draft = None;
+        }
+        let clean = brain::sanitize_model_name(text);
+        let m = if clean.is_empty() {
             brain::provider(&self.settings.provider).default_model.to_string()
         } else {
-            t.to_string()
+            clean
         };
         if m != self.settings.model {
             self.settings.model = m;
             self.store.save_settings(&self.settings);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn commit_model(&mut self, i: usize, text: &str) {
+        if self.apply_model_name(i, text) {
             self.brain_settings_changed();
         }
     }
 
-    pub(super) fn commit_brain_url(&mut self, text: &str) {
+    pub(super) fn apply_brain_url(&mut self, i: usize, text: &str) -> bool {
+        if let Some(pg) = self.pages.get_mut(i) {
+            pg.settings.brain_url_draft = None;
+        }
         let t = text.trim();
-        if t.is_empty() || t == self.settings.brain {
+        let next = if t.is_empty() {
+            freefall_client_core::protocol::DEFAULT_BRAIN_URL
+        } else {
+            t
+        };
+        if next == self.settings.brain {
+            return false;
+        }
+        self.settings.brain = next.to_string();
+        self.store.save_settings(&self.settings);
+        true
+    }
+
+    pub(super) fn commit_brain_url(&mut self, i: usize, text: &str) {
+        if !self.apply_brain_url(i, text) {
             return;
         }
-        self.settings.brain = t.to_string();
-        self.store.save_settings(&self.settings);
         // A brain the app started serves the old address: stop it and drop any old session.
         self.reset_session();
         self.stop_brain();
@@ -273,20 +296,75 @@ impl App {
         self.check_brain();
     }
 
+    /// Commit any uncommitted Brain URL, built-in model name, or Custom private model
+    /// fields on Settings > Models (including drafts preserved across scrolling).
+    /// Returns `(model_or_custom_changed, brain_url_changed)`; callers invoke
+    /// [`Self::finish_model_tab_flush`] (or `retry_brain`) once any companion key write completes.
+    pub(super) fn flush_model_tab_fields(&mut self, i: usize) -> (bool, bool) {
+        let mut model_changed = false;
+        let mut brain_changed = false;
+        if let Some(url) = self
+            .field_text(i, FieldId::BrainUrl)
+            .or_else(|| self.pages.get(i).and_then(|p| p.settings.brain_url_draft.clone()))
+        {
+            brain_changed = self.apply_brain_url(i, &url);
+        }
+        if brain::is_custom_provider(&self.settings.provider) {
+            model_changed |= self.flush_custom_model_fields(i);
+        } else if let Some(model) = self
+            .field_text(i, FieldId::Model)
+            .or_else(|| self.pages.get(i).and_then(|p| p.settings.model_draft.clone()))
+        {
+            model_changed |= self.apply_model_name(i, &model);
+        }
+        (model_changed, brain_changed)
+    }
+
+    pub(super) fn finish_model_tab_flush(&mut self, model_changed: bool, brain_changed: bool) {
+        if brain_changed {
+            self.refresh_disclosure();
+            self.reset_session();
+            self.stop_brain();
+            self.brain_failed = false;
+            self.brain_why = None;
+            self.model.brain_note = None;
+            self.check_brain();
+            self.relayout_pages();
+            self.relayout();
+        } else if model_changed {
+            self.brain_settings_changed();
+        }
+    }
+
     /// A key was saved for `account`. On the Demo model this selects that
     /// key's provider; a brain the app started picks the key up.
     pub(super) fn key_was_saved(&mut self, account: &str) {
+        self.key_was_saved_inner(account, false);
+    }
+
+    pub(super) fn key_was_saved_inner(&mut self, account: &str, brain_changed: bool) {
         self.refresh_keys();
-        if let Some(name) = choice::provider_after_saving_key(&self.settings.provider, account) {
+        if let Some(name) = choice::provider_after_saving_key_with_custom(
+            &self.settings.provider,
+            account,
+            self.settings.custom_model_ready(),
+        ) {
             self.settings.provider = name.to_string();
             self.settings.model = if brain::is_custom_provider(name) {
                 self.settings.custom_model_name.clone()
             } else {
                 brain::provider(name).default_model.to_string()
             };
+            for pg in self.pages.iter_mut() {
+                pg.settings.model_draft = None;
+            }
             self.store.save_settings(&self.settings);
         }
-        self.brain_settings_changed();
+        if brain_changed {
+            self.finish_model_tab_flush(true, true);
+        } else {
+            self.brain_settings_changed();
+        }
     }
 
     /// A key or the model changed: restart the brain the app started so it
@@ -407,7 +485,11 @@ impl App {
                 keys.push(("__grounding_refine".into(), "1".into()));
             }
         }
-        brain::fingerprint(&brain::spec(&self.settings.provider, &self.settings.model), &keys)
+        let fp = brain::fingerprint(&brain::spec(&self.settings.provider, &self.settings.model), &keys);
+        for (_, mut v) in keys {
+            win32::zero_string(&mut v);
+        }
+        fp
     }
 
     pub(super) fn log_path() -> std::path::PathBuf {
@@ -438,9 +520,12 @@ impl App {
         let (stt_spec, stt_url) = self.settings.effective_stt(has_voice_key);
         // A fresh owner token per start: the brain serves only the session
         // that proves it, and proves it back (core/src/owner.rs).
-        let token = match freefall_client_core::owner::random_hex() {
+        let mut token = match freefall_client_core::owner::random_hex() {
             Ok(t) => t,
             Err(e) => {
+                for (_, mut v) in keys {
+                    win32::zero_string(&mut v);
+                }
                 self.brain_failed = true;
                 self.model.brain_note = Some(format!("The brain did not start: {e}"));
                 return false;
@@ -585,6 +670,10 @@ impl App {
                     drop(child.stdin.take());
                     let _ = child.kill();
                     let _ = child.wait();
+                    for (_, mut v) in keys {
+                        win32::zero_string(&mut v);
+                    }
+                    win32::zero_string(&mut token);
                     self.brain_failed = true;
                     self.model.brain_note = Some(format!("The brain did not accept its owner token: {e}"));
                     return false;
@@ -594,16 +683,30 @@ impl App {
                 self.brain_fingerprint = Some(self.wanted_fingerprint());
                 self.brain_bundled = bundled;
                 self.brain_port = port;
+                self.zero_brain_secrets();
                 self.brain_secrets = keys.into_iter().map(|(_, v)| v).filter(|v| !v.is_empty()).collect();
                 self.brain_secrets.push(token.clone());
                 self.brain_token = Some(token);
                 true
             }
             Err(e) => {
+                for (_, mut v) in keys {
+                    win32::zero_string(&mut v);
+                }
+                win32::zero_string(&mut token);
                 self.brain_failed = true;
                 self.model.brain_note = Some(format!("The brain did not start: {e}"));
                 false
             }
+        }
+    }
+
+    fn zero_brain_secrets(&mut self) {
+        for mut s in self.brain_secrets.drain(..) {
+            win32::zero_string(&mut s);
+        }
+        if let Some(mut tok) = self.brain_token.take() {
+            win32::zero_string(&mut tok);
         }
     }
 
@@ -612,8 +715,7 @@ impl App {
     pub(super) fn begin_stop_brain(&mut self) -> Option<(std::process::Child, Instant)> {
         self.brain_started = None;
         self.brain_fingerprint = None;
-        self.brain_secrets.clear();
-        self.brain_token = None;
+        self.zero_brain_secrets();
         let mut child = self.brain.take()?;
         drop(child.stdin.take());
         Some((child, Instant::now()))
@@ -680,13 +782,12 @@ impl App {
         self.brain = None;
         self.brain_started = None;
         self.brain_fingerprint = None;
-        self.brain_token = None;
         self.brain_failed = true;
         let tail = read_tail(&Self::log_path(), 4096);
         let why = brain::explain(&tail, self.brain_port, self.brain_bundled);
         self.model.brain_note = Some(brain::redact(&why, &self.brain_secrets));
         self.brain_why = self.model.brain_note.clone();
-        self.brain_secrets.clear();
+        self.zero_brain_secrets();
         self.model.status = Status::Unreachable;
         if self.demo == Demo::Running {
             self.demo = Demo::Failed(self.model.brain_note.clone().unwrap_or_default());

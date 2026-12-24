@@ -222,13 +222,12 @@ impl App {
         match hit {
             Hit::Settings => self.open_page(PageKind::Settings),
             Hit::Retry => {
-                if crate::ui::brain::is_custom_provider(&self.settings.provider)
-                    && let Some(idx) = self
-                        .pages
-                        .iter()
-                        .position(|p| p.kind == PageKind::Settings && p.settings.tab == 2)
+                if let Some(idx) = self
+                    .pages
+                    .iter()
+                    .position(|p| p.kind == PageKind::Settings && p.settings.tab == 2)
                 {
-                    let _ = self.flush_custom_model_fields(idx);
+                    let _ = self.flush_model_tab_fields(idx);
                 }
                 self.retry_brain();
             }

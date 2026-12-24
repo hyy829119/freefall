@@ -420,9 +420,15 @@ class Config:
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
-            if value:
-                return value
+            raw = os.environ.get(name)
+            if raw is None:
+                continue
+            value = raw.strip()
+            if not value:
+                continue
+            if any(ord(c) < 32 or ord(c) >= 127 for c in value):
+                raise ValueError(f"{name} must contain printable ASCII characters only")
+            return value
         return None
 
     def stt_api_key(self, vendor: str) -> str | None:
@@ -448,7 +454,7 @@ class Config:
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if (os.environ.get(name) or "").strip():
                 return name
         return None
 
@@ -478,8 +484,8 @@ class Config:
         """The configured URL before check_base_url. Only for callers with a
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
-        env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
-        return (env or self.base_urls.get(vendor) or "").rstrip("/")
+        env = (os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL") or "").strip()
+        return (env or (self.base_urls.get(vendor) or "").strip()).rstrip("/")
 
     def ollama_think(self, model: str) -> bool:
         """True when config keeps Ollama thinking on for `model`."""

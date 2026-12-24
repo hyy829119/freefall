@@ -386,7 +386,24 @@ impl App {
                     _ => pg.settings.custom_model_draft = draft,
                 }
             }
-            _ => {}
+            FieldId::Model => {
+                if let Some(f) = self.pages[i].fields.iter_mut().find(|f| f.id == FieldId::Model) {
+                    f.pushed = text.clone();
+                }
+                let pg = &mut self.pages[i];
+                if pg.kind == PageKind::Settings {
+                    pg.settings.model_draft = (text != self.settings.model).then_some(text);
+                }
+            }
+            FieldId::BrainUrl => {
+                if let Some(f) = self.pages[i].fields.iter_mut().find(|f| f.id == FieldId::BrainUrl) {
+                    f.pushed = text.clone();
+                }
+                let pg = &mut self.pages[i];
+                if pg.kind == PageKind::Settings {
+                    pg.settings.brain_url_draft = (text != self.settings.brain).then_some(text);
+                }
+            }
         }
     }
 
@@ -395,7 +412,7 @@ impl App {
         let text = self.field_text(i, id).unwrap_or_default();
         match id {
             FieldId::Model => self.commit_model(i, &text),
-            FieldId::BrainUrl => self.commit_brain_url(&text),
+            FieldId::BrainUrl => self.commit_brain_url(i, &text),
             FieldId::VoiceSttUrl => self.commit_voice_stt_url(i, &text),
             FieldId::VoiceSttModel => self.commit_voice_stt_model(i, &text),
             FieldId::VoiceSttKey if enter => self.save_voice_stt_key(i),

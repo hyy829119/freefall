@@ -426,19 +426,22 @@ impl App {
     pub(super) fn models_click(&mut self, i: usize, hit: Hit) {
         match hit {
             Hit::PickProvider => {
-                let flushed = brain::is_custom_provider(&self.settings.provider) && self.flush_custom_model_fields(i);
+                let (flushed, brain_changed) = self.flush_model_tab_fields(i);
                 let names: Vec<&str> = brain::PROVIDERS.iter().map(|p| p.name).collect();
                 let current = names.iter().position(|n| *n == self.settings.provider);
                 if let Some(n) = self.popup(i, hit, &names, current)
                     && let Some(&name) = names.get(n)
                 {
                     if name != self.settings.provider {
+                        if brain_changed {
+                            self.finish_model_tab_flush(false, true);
+                        }
                         self.choose_provider(name);
-                    } else if flushed {
-                        self.brain_settings_changed();
+                    } else {
+                        self.finish_model_tab_flush(flushed, brain_changed);
                     }
-                } else if flushed {
-                    self.brain_settings_changed();
+                } else {
+                    self.finish_model_tab_flush(flushed, brain_changed);
                 }
             }
             Hit::PickKeyAccount => {

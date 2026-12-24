@@ -743,7 +743,20 @@ impl Settings {
                 self.custom_model_name = clean_model.clone();
                 self.model = clean_model;
             }
+        } else {
+            let clean_model = super::brain::sanitize_model_name(&self.model);
+            self.model = if clean_model.is_empty() {
+                super::brain::provider(&self.provider).default_model.to_string()
+            } else {
+                clean_model
+            };
         }
+        let clean_brain = self.brain.trim();
+        self.brain = if clean_brain.is_empty() {
+            freefall_client_core::protocol::DEFAULT_BRAIN_URL.to_string()
+        } else {
+            clean_brain.to_string()
+        };
         self
     }
 
@@ -1586,5 +1599,25 @@ mod tests {
         assert!(!VoiceSttProvider::Qwen.shares_endpoint_family(VoiceSttProvider::Groq));
         assert!(!VoiceSttProvider::Qwen.shares_endpoint_family(VoiceSttProvider::Doubao));
         assert!(!VoiceSttProvider::Doubao.shares_endpoint_family(VoiceSttProvider::OpenaiCompatible));
+
+        // Built-in provider model names strip invisible Unicode / control chars and reset blank values.
+        let dirty_qwen = Settings {
+            provider: "qwen".into(),
+            model: " qwen3.8-flash\u{200B}\n ".into(),
+            brain: "   ".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(dirty_qwen.provider, "Qwen");
+        assert_eq!(dirty_qwen.model, "qwen3.8-flash");
+        assert_eq!(dirty_qwen.brain, freefall_client_core::protocol::DEFAULT_BRAIN_URL);
+
+        let blank_qwen = Settings {
+            provider: "Qwen".into(),
+            model: "\u{200B}  ".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(blank_qwen.model, "qwen3.7-flash");
     }
 }

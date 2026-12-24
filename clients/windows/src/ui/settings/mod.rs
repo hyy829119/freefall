@@ -82,6 +82,9 @@ pub struct View {
     pub voice_stt_model_draft: Option<String>,
     pub voice_key_draft: Draft,
     pub voice_stt_url_error: Option<String>,
+    /// Settings > Models > Brain / built-in model: uncommitted drafts preserved across scrolls.
+    pub brain_url_draft: Option<String>,
+    pub model_draft: Option<String>,
     /// Settings > Models > Custom private model: uncommitted drafts & inline URL note.
     pub custom_url_draft: Option<String>,
     pub custom_alias_draft: Option<String>,

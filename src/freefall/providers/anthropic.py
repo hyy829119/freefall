@@ -38,8 +38,8 @@ class AnthropicProvider:
     def __init__(self, model: str, api_key: str | None, base_url: str):
         self.model = model
         self.name = f"anthropic:{model}"
-        self._key = api_key
-        self.base_url = base_url
+        self._key = (api_key or "").strip() or None
+        self.base_url = (base_url or "").strip().rstrip("/")
         self.timing = StreamTiming()
 
     async def stream(

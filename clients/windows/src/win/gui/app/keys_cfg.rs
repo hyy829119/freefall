@@ -18,6 +18,11 @@ impl App {
             self.brain_settings_changed();
         }
         let st = &mut self.pages[i].setup;
+        if brain::is_custom_provider(&provider) && (st.custom_url_error.is_some() || st.custom_url_draft.is_some()) {
+            // Never send the key to a stale previously-saved URL while the current URL draft is invalid.
+            st.check = Phase::Idle;
+            return;
+        }
         if !st.draft.can_save() || st.check == Phase::Checking || brain::provider(&provider).key_account.is_none() {
             return;
         }
@@ -31,13 +36,25 @@ impl App {
             // Where the brain will send this key: a custom base URL (a gateway) when one is set.
             let config = system::brain_config_text();
             let env = |k: &str| std::env::var(k).ok();
-            let base = custom_base
-                .clone()
-                .or_else(|| keycheck::vendor(&provider).and_then(|v| disclosure::base_url(v, &env, config.as_deref())));
+            let base = custom_base.clone().or_else(|| {
+                let v = keycheck::vendor(&provider)?;
+                disclosure::base_url(v, &env, config.as_deref()).or_else(|| {
+                    (v == "qwen")
+                        .then(|| disclosure::base_url("dashscope", &env, config.as_deref()))
+                        .flatten()
+                        .filter(|u| {
+                            let low = u.trim().to_ascii_lowercase();
+                            low.starts_with("http://") || low.starts_with("https://")
+                        })
+                })
+            });
             let cleartext =
                 custom_allow_http || std::env::var("FREEFALL_ALLOW_CLEARTEXT_BASE_URL").is_ok_and(|v| v == "1");
             let verdict = keycheck::check(&provider, &key, base.as_deref(), cleartext, net::status);
-            let _ = sender.send((provider, key, custom_base, verdict));
+            if let Err(err) = sender.send((provider, key, custom_base, verdict)) {
+                let mut leaked = err.0.1;
+                win32::zero_string(&mut leaked);
+            }
             // SAFETY: wakes the UI thread; the window outlives the check.
             win32::post_raw(hwnd, WM_APP_EVENT);
         });
@@ -76,14 +93,14 @@ impl App {
     }
 
     pub(super) fn save_settings_key(&mut self, i: usize) {
-        if brain::is_custom_provider(&self.settings.provider) {
-            let _ = self.flush_custom_model_fields(i);
-        }
+        let (model_changed, brain_changed) = self.flush_model_tab_fields(i);
         let accounts = brain::key_accounts();
         let account = accounts[self.pages[i].settings.key_account.min(accounts.len() - 1)];
         if self.pages[i].settings.draft.save(|v| keys::save(account, v)) {
             self.clear_field(i, FieldId::Key);
-            self.key_was_saved(account);
+            self.key_was_saved_inner(account, brain_changed);
+        } else {
+            self.finish_model_tab_flush(model_changed, brain_changed);
         }
     }
 

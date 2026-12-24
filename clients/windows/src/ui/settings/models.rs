@@ -25,7 +25,7 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
                 secret: false,
                 mono: true,
                 placeholder: "ws://127.0.0.1:8765/v1/session",
-                value: &settings.brain,
+                value: v.brain_url_draft.as_deref().unwrap_or(&settings.brain),
             },
         ];
         if model.status == Status::Unreachable {
@@ -92,7 +92,7 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
                         secret: false,
                         mono: true,
                         placeholder: brain::provider(&settings.provider).default_model,
-                        value: &settings.model,
+                        value: v.model_draft.as_deref().unwrap_or(&settings.model),
                     },
                 ]),
             );

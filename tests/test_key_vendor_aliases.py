@@ -67,3 +67,26 @@ def test_doctor_compares_the_key_vendor_with_the_app_provider(monkeypatch):
     # A different key in the app still gets the note.
     fixes = doctor_fixes(ALL_OK, set(), {"ollama"}, cfg, app=("OpenRouter", False))
     assert fixes[0].endswith("This is only for a brain you start in this terminal: Freefall.app uses OpenRouter.")
+
+
+def test_app_providers_includes_qwen_and_serve_notes_survives_unrelated_invalid_key(monkeypatch):
+    from freefall.cli import APP_PROVIDERS, selected_key_report
+
+    _clear_keys(monkeypatch)
+    assert APP_PROVIDERS["qwen"] == "dashscope"
+
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-valid-qwen-key")
+    # Unrelated invalid non-ASCII OPENAI_API_KEY must not crash serve_notes for Qwen.
+    monkeypatch.setenv("OPENAI_API_KEY", "你的密钥")
+    cfg = Config(provider="qwen:qwen3.8-flash", decider="openai:gpt-6-luna", stt="whisper-local")
+    notes = serve_notes(cfg)
+    assert cfg.decider == "local"
+    assert any("uses DASHSCOPE_API_KEY" in n for n in notes)
+
+    report = selected_key_report(cfg, "Qwen", True)
+    assert any("Freefall.app uses Qwen. Its key DASHSCOPE_API_KEY is saved" in line for line in report)
+
+    # An invalid active provider key reports a clear note instead of crashing serve_notes.
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-bad\nheader")
+    notes_bad = serve_notes(Config(provider="qwen:qwen3.8-flash", decider="local", stt="whisper-local"))
+    assert any("key is invalid" in n and "DASHSCOPE_API_KEY" in n for n in notes_bad)

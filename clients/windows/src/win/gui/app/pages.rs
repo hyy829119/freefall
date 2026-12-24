@@ -304,11 +304,8 @@ impl App {
                 }
             }
             Hit::Retry => {
-                if self.pages[i].kind == PageKind::Settings
-                    && self.pages[i].settings.tab == 2
-                    && crate::ui::brain::is_custom_provider(&self.settings.provider)
-                {
-                    let _ = self.flush_custom_model_fields(i);
+                if self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 2 {
+                    let _ = self.flush_model_tab_fields(i);
                 }
                 self.retry_brain();
             }
@@ -391,19 +388,24 @@ impl App {
         {
             voice_changed |= self.flush_live_fields(i);
         }
-        let custom_changed = ((self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 2)
-            || self.pages[i].kind == PageKind::Onboarding)
-            && crate::ui::brain::is_custom_provider(&self.settings.provider)
-            && self.flush_custom_model_fields(i);
+        let (model_changed, brain_changed) =
+            if self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 2 {
+                self.flush_model_tab_fields(i)
+            } else {
+                (
+                    self.pages[i].kind == PageKind::Onboarding
+                        && crate::ui::brain::is_custom_provider(&self.settings.provider)
+                        && self.flush_custom_model_fields(i),
+                    false,
+                )
+            };
         self.pages[i].settings.voice_key_draft.clear();
         self.pages[i].settings.live_key_draft.clear();
         self.pages[i].settings.draft.clear();
         self.pages[i].setup.draft.clear();
         self.destroy_fields(i);
         self.pages.remove(i);
-        if voice_changed || custom_changed {
-            self.brain_settings_changed();
-        }
+        self.finish_model_tab_flush(voice_changed || model_changed, brain_changed);
     }
 
     pub(super) fn page_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {

@@ -153,15 +153,25 @@ pub enum Plan {
     None,
 }
 
+fn strip_chat_completions_suffix(url: &str) -> &str {
+    const SUFFIX: &str = "/chat/completions";
+    let trimmed = url.trim().trim_end_matches('/');
+    if trimmed.len() > SUFFIX.len() && trimmed[trimmed.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX) {
+        trimmed[..trimmed.len() - SUFFIX.len()].trim_end_matches('/')
+    } else {
+        trimmed
+    }
+}
+
 pub fn plan(provider: &str, key: &str, base_url: Option<&str>, allow_cleartext: bool) -> Plan {
     let k = key.trim();
     let Some(r) = route(provider).filter(|_| !k.is_empty()) else {
         return Plan::None;
     };
-    if k.chars().any(|c| c.is_control()) {
+    if !k.chars().all(|c| c.is_ascii_graphic()) {
         return Plan::Invalid;
     }
-    let custom = base_url.map(|b| b.trim().trim_end_matches('/')).unwrap_or("");
+    let custom = base_url.map(strip_chat_completions_suffix).unwrap_or("");
     if r.base.is_empty() {
         if custom.is_empty() || !brain_allows(custom, allow_cleartext) {
             return Plan::SaveUnchecked;
@@ -357,6 +367,42 @@ mod tests {
             plan("Custom", "k", Some("http://127.0.0.1:8000/v1"), false),
             Plan::Send { custom: true, .. }
         ));
+        // Built-in Qwen route and custom DashScope / Token Plan overrides (stripping /chat/completions).
+        let Plan::Send { request, custom } = plan("Qwen", "sk-dashscope", None, false) else {
+            panic!()
+        };
+        assert!(!custom);
+        assert_eq!(request.url, "https://dashscope.aliyuncs.com/compatible-mode/v1/models");
+        assert_eq!(
+            request.headers,
+            vec![("Authorization".to_string(), "Bearer sk-dashscope".to_string())]
+        );
+        let Plan::Send { request, custom } = plan(
+            "Qwen",
+            "sk-sp-tokenplan",
+            Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/chat/completions/"),
+            false,
+        ) else {
+            panic!()
+        };
+        assert!(custom);
+        assert_eq!(
+            request.url,
+            "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1/models"
+        );
+        // Non-ASCII and embedded whitespace keys are refused before sending.
+        assert_eq!(plan("Qwen", "sk-has space", None, false), Plan::Invalid);
+        assert_eq!(plan("Qwen", "你的密钥", None, false), Plan::Invalid);
+        // WebSocket URLs in base_urls.qwen (for Live) stay SaveUnchecked for HTTP key check.
+        assert_eq!(
+            plan(
+                "Qwen",
+                "sk-valid",
+                Some("wss://dashscope.aliyuncs.com/api-ws/v1/realtime"),
+                false
+            ),
+            Plan::SaveUnchecked
+        );
     }
 
     #[test]

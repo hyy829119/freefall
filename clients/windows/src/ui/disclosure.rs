@@ -380,21 +380,24 @@ pub fn recipients(
 /// `base_urls.<vendor>`) in the brain's config file.
 pub fn base_url(vendor: &str, env: &dyn Fn(&str) -> Option<String>, config_text: Option<&str>) -> Option<String> {
     let name = format!("FREEFALL_{}_BASE_URL", vendor.to_ascii_uppercase().replace('-', "_"));
-    if let Some(v) = env(&name).filter(|v| !v.is_empty()) {
+    if let Some(v) = env(&name).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
         return Some(v);
     }
+    let text = config_text?.strip_prefix('\u{FEFF}').unwrap_or(config_text?);
     let mut section = String::new();
-    for raw in config_text?.lines() {
+    for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
-        if line.starts_with('[') {
-            section = line.trim_matches(|c| c == '[' || c == ']' || c == ' ').to_string();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line
+                .trim_matches(|c| c == '[' || c == ']' || c == ' ' || c == '"' || c == '\'')
+                .to_string();
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let key = k.trim().replace('"', "");
-        let value = v.trim().trim_matches(|c| c == '"' || c == '\'');
+        let key = k.trim().replace(['"', '\''], "");
+        let value = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
         if (section == "base_urls" && key == vendor) || (section.is_empty() && key == format!("base_urls.{vendor}")) {
             return (!value.is_empty()).then(|| value.to_string());
         }
@@ -866,6 +869,22 @@ mod tests {
                 "wss://ark.cn-beijing.volces.com/api/v3/realtime"
             ),
             Some("ByteDance".into())
+        );
+
+        // Windows UTF-8 BOM, single-quoted TOML keys, and whitespace-only env vars in base_url().
+        let blank_env = |k: &str| (k == "FREEFALL_QWEN_BASE_URL").then(|| "   ".to_string());
+        let bom_cfg = "\u{FEFF}[base_urls]\n'qwen' = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1'\n";
+        assert_eq!(
+            base_url("qwen", &blank_env, Some(bom_cfg)).as_deref(),
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+        );
+        let padded_env = |k: &str| {
+            (k == "FREEFALL_QWEN_BASE_URL")
+                .then(|| "  https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1  ".to_string())
+        };
+        assert_eq!(
+            base_url("qwen", &padded_env, Some(bom_cfg)).as_deref(),
+            Some("https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1")
         );
     }
 }
