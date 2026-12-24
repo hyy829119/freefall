@@ -12,6 +12,7 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use super::render::Renderer;
 use super::surface::Surface;
+use super::win32;
 use crate::ui::draw::Rect;
 use crate::ui::draw_board::{BoardHit, DrawBoard};
 use crate::ui::theme::Palette;
@@ -99,8 +100,7 @@ impl DrawOverlay {
             } else {
                 WDA_EXCLUDEFROMCAPTURE
             };
-            // SAFETY: valid hwnd created above.
-            let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+            win32::set_display_affinity(hwnd, affinity);
             self.panels.push(Panel {
                 hwnd,
                 bounds,
@@ -139,8 +139,7 @@ impl DrawOverlay {
         self.effective_capture_visible = visible;
         let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
         for p in &self.panels {
-            // SAFETY: valid owned hwnd.
-            let _ = unsafe { SetWindowDisplayAffinity(p.hwnd, affinity) };
+            win32::set_display_affinity(p.hwnd, affinity);
         }
     }
 
@@ -201,8 +200,7 @@ impl DrawOverlay {
         if board.is_empty() {
             for panel in &mut self.panels {
                 if panel.visible {
-                    // SAFETY: valid owned hwnd.
-                    let _ = unsafe { ShowWindow(panel.hwnd, SW_HIDE) };
+                    win32::hide_window(panel.hwnd);
                     panel.visible = false;
                 }
                 set_click_through(panel, true);
@@ -234,8 +232,7 @@ impl DrawOverlay {
             let scene = board.scene(panel.bounds, now, palette, renderer);
             if scene.ops.is_empty() {
                 if panel.visible {
-                    // SAFETY: valid owned hwnd.
-                    let _ = unsafe { ShowWindow(panel.hwnd, SW_HIDE) };
+                    win32::hide_window(panel.hwnd);
                     panel.visible = false;
                 }
                 set_click_through(panel, true);
@@ -245,8 +242,7 @@ impl DrawOverlay {
                 continue;
             }
             if !panel.visible {
-                // SAFETY: valid owned hwnd; never takes focus.
-                let _ = unsafe { ShowWindow(panel.hwnd, SW_SHOWNOACTIVATE) };
+                win32::show_no_activate(panel.hwnd);
                 panel.visible = true;
             }
             if panel.surface.is_none() {
@@ -267,8 +263,7 @@ impl DrawOverlay {
 
     fn destroy_panels(&mut self) {
         for p in self.panels.drain(..) {
-            // SAFETY: valid owned hwnd.
-            let _ = unsafe { DestroyWindow(p.hwnd) };
+            win32::destroy_window(p.hwnd);
         }
     }
 }
@@ -284,16 +279,7 @@ fn set_click_through(panel: &mut Panel, on: bool) {
         return;
     }
     panel.click_through = on;
-    // SAFETY: toggle WS_EX_TRANSPARENT on owned layered window.
-    unsafe {
-        let ex = GetWindowLongW(panel.hwnd, GWL_EXSTYLE);
-        let next = if on {
-            ex | WS_EX_TRANSPARENT.0 as i32
-        } else {
-            ex & !(WS_EX_TRANSPARENT.0 as i32)
-        };
-        let _ = SetWindowLongW(panel.hwnd, GWL_EXSTYLE, next);
-    }
+    win32::set_click_through(panel.hwnd, on);
 }
 
 /// Monitors ordered primary-first, then by `(left, top)`, matching `win::capture::monitors`.

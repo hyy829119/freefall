@@ -10,5 +10,6 @@ mod render;
 mod speech;
 mod surface;
 pub(crate) mod system;
+pub(crate) mod win32;
 
 pub use app::run;
