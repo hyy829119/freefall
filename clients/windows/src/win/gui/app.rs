@@ -248,6 +248,7 @@ struct App {
     draw_paused: Arc<AtomicBool>,
     smooth_pointer_flag: Arc<AtomicBool>,
     cursor_speed_bits: Arc<AtomicU64>,
+    repaint_ms: Arc<AtomicU64>,
     file_search_mode: Arc<AtomicU8>,
     barge_in_flag: Arc<AtomicBool>,
     mic_auto_stop_gen: Arc<AtomicU64>,
@@ -286,6 +287,8 @@ struct App {
     app_notes_error: Option<String>,
     update_status: Option<String>,
     update_url: Option<String>,
+    last_update_check: Option<Instant>,
+    update_check_gen: u64,
     esc_was_down: bool,
     last_esc_at: Option<f64>,
     enter_was_down: bool,
@@ -506,7 +509,7 @@ unsafe fn setup(show_after_handoff: bool) -> Result<(), String> {
         let palette = Palette::for_theme(settings.theme, system::appearance());
         let draw_overlay = DrawOverlay::new(
             instance,
-            settings.drawings_visible && settings.capture_mode != CaptureMode::App,
+            settings.drawing_on && settings.drawings_visible && settings.capture_mode != CaptureMode::App,
         )
         .ok();
         let voice_player = VoicePlayer::new();
@@ -534,6 +537,9 @@ unsafe fn setup(show_after_handoff: bool) -> Result<(), String> {
         draw_board.paused = !settings.drawing_on;
         let smooth_pointer_flag = Arc::new(AtomicBool::new(settings.smooth_pointer));
         let cursor_speed_bits = Arc::new(AtomicU64::new(settings.cursor_speed.factor().to_bits()));
+        let repaint_ms = Arc::new(AtomicU64::new(
+            crate::ui::worker::repaint_for_speed(settings.speed).as_millis() as u64,
+        ));
         let file_search_mode = Arc::new(AtomicU8::new(settings.file_search.as_u8()));
         let barge_in_flag = Arc::new(AtomicBool::new(false));
         let mic_auto_stop_gen = Arc::new(AtomicU64::new(0));
@@ -623,6 +629,7 @@ unsafe fn setup(show_after_handoff: bool) -> Result<(), String> {
             worker_mode: None,
             smooth_pointer_flag,
             cursor_speed_bits,
+            repaint_ms,
             file_search_mode,
             barge_in_flag,
             mic_auto_stop_gen,
@@ -662,6 +669,8 @@ unsafe fn setup(show_after_handoff: bool) -> Result<(), String> {
             app_notes_error: None,
             update_status: None,
             update_url: None,
+            last_update_check: None,
+            update_check_gen: 0,
             esc_was_down: false,
             last_esc_at: None,
             enter_was_down: false,
@@ -913,11 +922,11 @@ fn prepare_full(
     cfg.drive_consent = drive_consent;
     cfg.interrupt_on_input = interrupt_on_input;
     cfg.pointer_rule = pointer_rule;
-    cfg.confirm = if confirmations == Some(false) {
-        freefall_client_core::safety::ConfirmPolicy::Approve
-    } else {
-        freefall_client_core::safety::ConfirmPolicy::Ask
-    };
+    // Always prompt the user in the GUI when the brain sends `confirm.request`:
+    // turning off `confirm_risky` forwards `confirmations = Some(false)` to the brain
+    // to skip routine confirmations, while the brain's mandatory safety floor for
+    // payments, transfers, signatures and credentials still requires explicit approval.
+    cfg.confirm = freefall_client_core::safety::ConfirmPolicy::Ask;
     cfg.confirmations = confirmations;
     cfg.extra_capabilities.push("live".into());
     cfg.extra_capabilities.push("voice.out".into());

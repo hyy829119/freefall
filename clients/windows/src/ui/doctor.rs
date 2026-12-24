@@ -340,16 +340,27 @@ pub fn redact_log_tail(raw: &str, max_lines: usize) -> String {
 
 fn redact_user_paths(s: &str) -> String {
     let mut out = s.to_string();
-    for marker in [r"C:\Users\", r"c:\users\", "/Users/", "/home/"] {
-        while let Some(pos) = out.find(marker) {
-            let after = pos + marker.len();
+    // `to_ascii_lowercase` preserves UTF-8 byte offsets 1:1; keep `lower` in sync for O(n) scanning.
+    let mut lower = out.to_ascii_lowercase();
+    for marker in [r":\\users\\", r":\users\", "/users/", "/home/"] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let Some(rel) = lower[search_from..].find(marker) else {
+                break;
+            };
+            let after = search_from + rel + marker.len();
             let rest = &out[after..];
-            let end = rest.find(['\\', '/', ' ', '"', '\'', ':', ',']).unwrap_or(rest.len());
+            let end = rest
+                .find(['\\', '/', ' ', '"', '\'', ':', ',', ')', ']', '>', ';', '}'])
+                .unwrap_or(rest.len());
             let name = &rest[..end];
             if name.is_empty() || name == "<user>" {
-                break;
+                search_from = after + end;
+                continue;
             }
             out.replace_range(after..after + end, "<user>");
+            lower.replace_range(after..after + end, "<user>");
+            search_from = after + "<user>".len();
         }
     }
     out
@@ -369,8 +380,13 @@ pub fn export_redacted_bundle(
         "provider": settings.provider,
         "model": settings.model,
         "mode": format!("{:?}", settings.mode),
+        "speed": settings.speed,
+        "confirm_risky": settings.confirm_risky,
+        "drawing_on": settings.drawing_on,
+        "drawings_visible": settings.drawings_visible,
         "capture_mode": format!("{:?}", settings.capture_mode),
         "capture_display": format!("{:?}", settings.capture_display),
+        "file_search": format!("{:?}", settings.file_search),
         "voice_local": settings.voice_local,
         "local_live_voice": settings.local_live_voice,
         "speech_model": settings.speech_model,
@@ -381,6 +397,8 @@ pub fn export_redacted_bundle(
         "ocr_assist": settings.ocr_assist,
         "reasoning_effort": format!("{:?}", settings.reasoning_effort),
         "adaptive_reasoning": settings.adaptive_reasoning,
+        "grounding_model": settings.grounding_model,
+        "grounding_refine": settings.grounding_refine,
         "theme": format!("{:?}", settings.theme),
     });
     let bundle = serde_json::json!({
@@ -532,14 +550,22 @@ mod tests {
         });
         let raw_log = concat!(
             "2026-12-23 loaded C:",
-            "\\Users\\secretalice\\AppData\\Freefall key=sk-1234567890abcdef99999"
+            "\\Users\\secretalice\\AppData\\Freefall -> D:",
+            "\\USERS\\张三\\Logs and {\"p\":\"C:",
+            "\\\\Users\\\\secretbob\\\\cfg\"} (/Users",
+            "/carol) key=sk-1234567890abcdef99999"
         );
         let path = export_redacted_bundle(&dir, &report, &Settings::default(), raw_log, 123456).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("secretalice"));
+        assert!(!saved.contains("secretbob"));
+        assert!(!saved.contains("张三"));
+        assert!(!saved.contains("carol"));
         assert!(!saved.contains("sk-1234567890abcdef99999"));
         assert!(saved.contains("<user>"));
         assert!(saved.contains("[REDACTED]"));
+        assert!(saved.contains("\"grounding_model\""));
+        assert!(saved.contains("\"speed\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

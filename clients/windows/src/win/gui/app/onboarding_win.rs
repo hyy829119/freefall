@@ -241,6 +241,10 @@ impl App {
             }
             Hit::PickPrivateApp => self.pick_private_app(i, hit),
             Hit::VoiceLocal(local) => {
+                if self.settings.voice_stays_local() == local && (local || !self.settings.voice_local) {
+                    return;
+                }
+                self.stop_mic_test_if_recording();
                 self.settings.voice_local = local;
                 if !local {
                     self.settings.speech_model.clear();
@@ -254,14 +258,17 @@ impl App {
                 self.brain_settings_changed();
             }
             Hit::VoiceEngine(openai) => {
-                self.settings.voice_engine = if openai {
+                let next = if openai {
                     crate::ui::store::VoiceEngine::OpenAI
                 } else {
                     crate::ui::store::VoiceEngine::System
                 };
-                self.settings.voice_name.clear();
-                self.store.save_settings(&self.settings);
-                self.refresh_disclosure();
+                if self.settings.voice_engine != next {
+                    self.settings.voice_engine = next;
+                    self.settings.voice_name.clear();
+                    self.store.save_settings(&self.settings);
+                    self.refresh_disclosure();
+                }
             }
             Hit::TestVoice => self.play_test_reply(None),
             Hit::Primary => {

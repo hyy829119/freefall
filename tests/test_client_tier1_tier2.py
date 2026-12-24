@@ -79,15 +79,19 @@ def test_session_listen_wake_word_gate_offline(monkeypatch):
     loud_pcm = b"\x00\x28" * 3600
 
     async def run_all():
-        # 1. Ambient speech ignored silently -> zero task started, zero error spam.
+        # 1. Ambient speech ignored cleanly -> zero task started, zero error spam,
+        #    and emits wake_standby label so clients clear transcribing and re-arm Local Live.
         await s.listen(loud_pcm)
         assert started == []
-        assert emitted == []
+        assert not any(k == "error" for k, _ in emitted)
+        assert ("computer.label.updated", {"label": "Listening", "detail": "wake_standby"}) in emitted
 
-        # 2. Bare wake phrase arms 15 s window and replies via `say`.
+        # 2. Bare wake phrase arms 15 s window, replies via `say`, and emits wake_armed.
+        emitted.clear()
         await s.listen(loud_pcm)
         assert started == []
         assert any(k == "say" for k, _ in emitted)
+        assert ("computer.label.updated", {"label": "Listening", "detail": "wake_armed"}) in emitted
 
         # 3. Follow-up utterance inside armed window executes immediately and disarms.
         await s.listen(loud_pcm)

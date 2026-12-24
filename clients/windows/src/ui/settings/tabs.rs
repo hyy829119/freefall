@@ -12,7 +12,7 @@ pub(super) fn layout_safety(f: &mut Form<'_>, settings: &Settings) {
     section!(f, "Safety", {
         f.row(
             "Ask before sending, deleting, paying or entering a password",
-            Some("Everything else runs without asking. Off: Freefall never asks."),
+            Some("Everything else runs without asking. Off: only payments, signatures and passwords still ask."),
             Trailing::Switch(settings.confirm_risky, Some(Setting::ConfirmRisky)),
         );
         f.row(

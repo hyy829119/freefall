@@ -498,7 +498,7 @@ impl App {
         if !self.settings.ocr_assist {
             keys.push(("__ocr_assist".into(), "0".into()));
         }
-        if self.settings.wake_word_enabled {
+        if self.settings.wake_word_active() {
             keys.push(("__wake_word".into(), "1".into()));
             if !self.settings.wake_phrase.trim().is_empty() {
                 keys.push(("__wake_phrase".into(), self.settings.wake_phrase.trim().into()));
@@ -659,7 +659,7 @@ impl App {
             if self.settings.adaptive_reasoning { "1" } else { "0" },
         );
         cmd.env("FREEFALL_OCR_ASSIST", if self.settings.ocr_assist { "1" } else { "0" });
-        if self.settings.wake_word_enabled {
+        if self.settings.wake_word_active() {
             cmd.env("FREEFALL_WAKE_WORD", "1");
             let phrase = self.settings.wake_phrase.trim();
             if phrase.is_empty() {

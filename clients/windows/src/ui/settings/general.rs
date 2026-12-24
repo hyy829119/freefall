@@ -71,9 +71,14 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, facts: &Facts<'_>) {
             Some("Boxes, arrows, numbered steps, notes and written answers. Esc clears them; click one to dismiss it."),
             Trailing::Switch(settings.drawing_on, Some(Setting::DrawingOn)),
         );
+        let drawings_visible_note = if !settings.drawing_on && settings.drawings_visible {
+            "Paused while Let Freefall draw on my screen is off."
+        } else {
+            "On: the drawings are in the screenshots, so the model can check where it drew. Private mode never includes them."
+        };
         f.row(
             "Let the model see its drawings",
-            Some("On: the drawings are in the screenshots, so the model can check where it drew. Private mode never includes them."),
+            Some(drawings_visible_note),
             Trailing::Switch(settings.drawings_visible, Some(Setting::DrawingsVisible)),
         );
         f.row(

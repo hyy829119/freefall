@@ -74,6 +74,7 @@ impl DrawOverlay {
 
     pub fn rebuild(&mut self) -> Result<(), String> {
         self.destroy_panels();
+        self.effective_capture_visible = self.visible_to_capture;
         let monitors = monitor_rects();
         for bounds in monitors {
             let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;

@@ -90,6 +90,7 @@ pub(super) enum BgMsg {
     },
     AppNotes(Result<app_notes::Answer, String>),
     UpdateChecked {
+        epoch: u64,
         manual: bool,
         version: Option<String>,
         url: Option<String>,
@@ -160,11 +161,23 @@ impl App {
             }
         } else {
             self.model.hotkey = talk.display();
+            if note.is_none() {
+                note = Some("That shortcut is already used by another Freefall action.".into());
+            }
         }
 
         // 3. Optional extra Stop shortcut
         if let Some(stop_sc) = self.settings.stop_shortcut {
-            let _ = register_spec(self.popover, HOTKEY_STOP_ID, stop_sc);
+            if stop_sc == talk || stop_sc == open {
+                if note.is_none() {
+                    note = Some("That shortcut is already used by another Freefall action.".into());
+                }
+            } else if register_spec(self.popover, HOTKEY_STOP_ID, stop_sc).is_err() && note.is_none() {
+                note = Some(format!(
+                    "Another app holds {}. Change it in Settings > Shortcuts.",
+                    stop_sc.display()
+                ));
+            }
         }
 
         self.hotkey_note = note;
@@ -194,6 +207,31 @@ impl App {
         };
         if !spec.ctrl && !spec.alt && !spec.shift && !spec.win {
             self.hotkey_note = Some("Include Ctrl, Alt, Shift or Win in a shortcut.".into());
+            self.layout_page(i);
+            return true;
+        }
+        let ime = system::has_east_asian_ime();
+        let cur_talk = self.settings.talk_shortcut.unwrap_or_else(|| {
+            if ime || self.talk_hotkey_display == ShortcutSpec::FALLBACK_TALK.display() {
+                ShortcutSpec::FALLBACK_TALK
+            } else {
+                ShortcutSpec::DEFAULT_TALK
+            }
+        });
+        let default_open = if cur_talk == ShortcutSpec::DEFAULT_OPEN {
+            ShortcutSpec::FALLBACK_TALK
+        } else {
+            ShortcutSpec::DEFAULT_OPEN
+        };
+        let cur_open = self.settings.open_shortcut.unwrap_or(default_open);
+        let conflict = match slot {
+            0 => spec == cur_open || self.settings.stop_shortcut == Some(spec),
+            1 => spec == cur_talk || self.settings.stop_shortcut == Some(spec),
+            2 => spec == cur_talk || spec == cur_open,
+            _ => false,
+        };
+        if conflict {
+            self.hotkey_note = Some("That shortcut is already used by another Freefall action.".into());
             self.layout_page(i);
             return true;
         }
@@ -261,6 +299,7 @@ impl App {
         let pointer_rule = self.settings.pointer_tolerance.to_rule();
         let smooth_pointer_flag = self.smooth_pointer_flag.clone();
         let cursor_speed_bits = self.cursor_speed_bits.clone();
+        let repaint_ms = self.repaint_ms.clone();
         let file_search_mode = self.file_search_mode.clone();
         let initial_memory = self
             .settings
@@ -339,7 +378,7 @@ impl App {
                                 front.flatten(),
                             )
                         });
-                        worker::run_persistent(
+                        worker::run_persistent_with_speed(
                             cfg,
                             || WsTransport::connect(&brain_url, Duration::from_secs(5)),
                             backends,
@@ -350,6 +389,7 @@ impl App {
                             Some(state_probe),
                             draw_paused,
                             Some(pointer_push),
+                            Some(repaint_ms),
                             &mut emit,
                         );
                     }
@@ -461,7 +501,9 @@ impl App {
     }
 
     pub(super) fn sync_draw_overlay_capture(&mut self) {
-        let visible = self.settings.drawings_visible && self.settings.capture_mode != CaptureMode::App;
+        let visible = self.settings.drawing_on
+            && self.settings.drawings_visible
+            && self.settings.capture_mode != CaptureMode::App;
         if let Some(ov) = self.draw_overlay.as_mut() {
             ov.set_visible_to_capture(visible);
         }

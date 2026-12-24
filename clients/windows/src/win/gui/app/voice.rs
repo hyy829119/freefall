@@ -563,10 +563,11 @@ impl App {
             let level_ref = self.mic_level_bits.clone();
             let pref = self.settings.microphone.as_deref().unwrap_or("");
             let barge_cb = self.make_barge_in_callback();
+            let share_sys = self.settings.share_system_audio;
             match MicCapture::start_with_options(
                 pref,
                 self.settings.echo_cancel,
-                self.settings.share_system_audio,
+                share_sys,
                 None,
                 Some(barge_cb),
                 Box::new(move |pcm, lv| {
@@ -574,7 +575,15 @@ impl App {
                     let _ = tx.send(WorkerCmd::AudioChunk(pcm));
                 }),
             ) {
-                Ok(cap) => self.mic = Some(cap),
+                Ok(cap) => {
+                    self.mic = Some(cap);
+                    self.model.live_detail = Some(if share_sys {
+                        "Live (sharing system audio)".into()
+                    } else {
+                        "Live".into()
+                    });
+                    self.relayout();
+                }
                 Err(e) => {
                     // Never leave cloud Live half-open with no microphone capture.
                     self.set_live(false);

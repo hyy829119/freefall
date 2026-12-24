@@ -260,7 +260,7 @@ impl App {
                 if m == Mode::Drive && !self.settings.drive_consent {
                     self.open_page(PageKind::Settings);
                     if let Some(i) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-                        self.pages[i].settings.tab = 3;
+                        self.switch_settings_tab(i, 3);
                         self.layout_page(i);
                     }
                     return;

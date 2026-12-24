@@ -171,9 +171,14 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
             Some("Cancels PC audio during voice capture and lets you interrupt spoken replies by speaking."),
             Trailing::Switch(settings.echo_cancel, Some(Setting::EchoCancel)),
         );
+        let share_sys_note = if settings.share_system_audio && settings.voice_stays_local() {
+            "Paused while Voice stays on this PC is on (only applies to cloud Live sessions)."
+        } else {
+            "Opt-in: mixes desktop playback audio into Live sessions so the model can hear meetings or videos."
+        };
         f.row(
             "Share system audio in Live",
-            Some("Opt-in: mixes desktop playback audio into Live sessions so the model can hear meetings or videos."),
+            Some(share_sys_note),
             Trailing::Switch(settings.share_system_audio, Some(Setting::ShareSystemAudio)),
         );
         let mic_busy_elsewhere = !facts.mic_test.is_recording() && (model.listening || model.live);
@@ -398,9 +403,14 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
             Some(local_live_toggle_note),
             Trailing::Switch(settings.local_live_voice, Some(Setting::LocalLiveVoice)),
         );
+        let wake_note = if settings.wake_word_enabled && !settings.local_live_ready() {
+            "Turn on Voice stays on this PC and Allow local Live voice above to activate the wake phrase gate."
+        } else {
+            "In local Live standby, ignore ambient speech until you say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} (say \u{201C}Stop Freefall\u{201D} to stop). Zero cloud audio."
+        };
         f.row(
             "Offline wake phrase gate",
-            Some("In local Live standby, ignore ambient speech until you say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} (say \u{201C}Stop Freefall\u{201D} to stop). Zero cloud audio."),
+            Some(wake_note),
             Trailing::Switch(settings.wake_word_enabled, Some(Setting::WakeWordEnabled)),
         );
         for (idx, sm) in LOCAL_SPEECH_MODELS.iter().enumerate() {
@@ -448,7 +458,7 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
                         ctls.push(Ctl::Button {
                             text: "Remove",
                             hit: Hit::RemoveSpeechModel(idx),
-                            enabled: true,
+                            enabled: facts.speech.working.is_none() && facts.speech.removing.is_none(),
                         });
                     }
                     Trailing::Controls(ctls)
@@ -540,9 +550,14 @@ pub(super) fn layout(f: &mut Form<'_>, settings: &Settings, model: &Model, facts
             Some("Off by default. Answers are always written on screen; this reads them out loud too."),
             Trailing::Switch(settings.voice_on, Some(Setting::VoiceOn)),
         );
+        let engine_note = if settings.voice_engine == VoiceEngine::OpenAI && !(facts.key_saved)("OPENAI_API_KEY") {
+            Some("Needs OPENAI_API_KEY in Settings > Models > API keys (falls back to this PC's voice until saved).")
+        } else {
+            None
+        };
         f.row(
             "Voice engine",
-            None,
+            engine_note,
             Trailing::Controls(vec![Ctl::Popup {
                 text: engine_label,
                 w: 150.0,

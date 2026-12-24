@@ -711,6 +711,12 @@ impl Settings {
         self.custom_model_alias = super::brain::sanitize_custom_alias(&self.custom_model_alias);
         self.custom_model_name = super::brain::sanitize_custom_model_name(&self.custom_model_name);
         self.speech_model = sanitize_speech_model(&self.speech_model);
+        self.grounding_model = sanitize_grounding_model(&self.grounding_model);
+        self.wake_phrase = sanitize_single_line(&self.wake_phrase, 200);
+        self.private_app = sanitize_single_line(&self.private_app, 200);
+        self.talk_shortcut = sanitize_shortcut(self.talk_shortcut);
+        self.open_shortcut = sanitize_shortcut(self.open_shortcut);
+        self.stop_shortcut = sanitize_shortcut(self.stop_shortcut);
         self.live_model = super::brain::sanitize_stt_model(&self.live_model);
         if let Ok((base, extracted_model)) = super::brain::split_live_url_model(&self.live_url) {
             self.live_url =
@@ -791,6 +797,13 @@ impl Settings {
     /// (all voice audio stays on this PC; never contacts a cloud Live provider).
     pub fn local_live_ready(&self) -> bool {
         self.local_live_voice && self.voice_stays_local()
+    }
+
+    /// True when offline wake-phrase gating should actually be armed on the brain.
+    /// Scoped strictly to local Live mode so normal push-to-talk / cloud voice are
+    /// never silently dropped waiting for a wake phrase.
+    pub fn wake_word_active(&self) -> bool {
+        self.wake_word_enabled && self.local_live_ready()
     }
 
     /// Effective `--stt-language` passed to the brain and mic test.
@@ -989,6 +1002,41 @@ fn sanitize_speech_model(raw: &str) -> String {
         }
     }
     String::new()
+}
+
+fn sanitize_grounding_model(raw: &str) -> String {
+    let clean = super::brain::sanitize_model_name(raw);
+    if clean.is_empty() {
+        return String::new();
+    }
+    super::grounding_models::LOCAL_GROUNDING_MODELS
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&clean))
+        .map(|m| m.id.to_string())
+        .unwrap_or_default()
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn sanitize_shortcut(spec: Option<ShortcutSpec>) -> Option<ShortcutSpec> {
+    let sc = spec?;
+    // Reject zero VK, bare modifier VKs, Esc (reserved for stop), or modifier-less bindings.
+    if sc.vk == 0
+        || sc.vk == 0x1B
+        || matches!(sc.vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+        || !sc.has_modifier()
+    {
+        return None;
+    }
+    Some(sc)
 }
 
 pub struct Store {
@@ -1619,5 +1667,89 @@ mod tests {
         }
         .sanitized();
         assert_eq!(blank_qwen.model, "qwen3.7-flash");
+    }
+
+    #[test]
+    fn wake_word_requires_local_live_and_grounding_model_is_sanitized() {
+        // Wake word must never arm in cloud voice or non-Live local push-to-talk.
+        let cloud_wake = Settings {
+            wake_word_enabled: true,
+            ..Settings::default()
+        };
+        assert!(!cloud_wake.wake_word_active());
+
+        let local_ptt_wake = Settings {
+            voice_local: true,
+            local_live_voice: false,
+            wake_word_enabled: true,
+            ..Settings::default()
+        };
+        assert!(!local_ptt_wake.wake_word_active());
+
+        let local_live_wake = Settings {
+            speech_model: "qwen3-asr:0.6b".into(),
+            local_live_voice: true,
+            wake_word_enabled: true,
+            ..Settings::default()
+        };
+        assert!(local_live_wake.wake_word_active());
+
+        // Invalid grounding_model values are dropped on load; valid IDs normalize to canonical form.
+        let bad_grounding = Settings {
+            grounding_model: "unknown:99b;rm -rf".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(bad_grounding.grounding_model, "");
+
+        let ok_grounding = Settings {
+            grounding_model: "  UI-TARS:1.5-7B ".into(),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(ok_grounding.grounding_model, "ui-tars:1.5-7b");
+
+        // Control chars are stripped from wake_phrase/private_app and malformed shortcuts drop to None.
+        let dirty = Settings {
+            wake_phrase: "  嗨助手\r\n\0 ".into(),
+            private_app: "notepad\0.exe\n".into(),
+            talk_shortcut: Some(ShortcutSpec {
+                vk: 0x41,
+                ctrl: false,
+                alt: false,
+                shift: false,
+                win: false,
+            }),
+            open_shortcut: Some(ShortcutSpec {
+                vk: 0x1B, // Esc reserved
+                ctrl: true,
+                alt: false,
+                shift: false,
+                win: false,
+            }),
+            stop_shortcut: Some(ShortcutSpec {
+                vk: 0x4B, // Ctrl+Alt+K valid
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            }),
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(dirty.wake_phrase, "嗨助手");
+        assert_eq!(dirty.private_app, "notepad.exe");
+        assert_eq!(dirty.talk_shortcut, None);
+        assert_eq!(dirty.open_shortcut, None);
+        assert_eq!(
+            dirty.stop_shortcut,
+            Some(ShortcutSpec {
+                vk: 0x4B,
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            })
+        );
     }
 }

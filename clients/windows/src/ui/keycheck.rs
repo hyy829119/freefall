@@ -264,6 +264,7 @@ impl Draft {
                 std::ptr::write_volatile(b, 0);
             }
         }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
         self.value.clear();
         self.replacing = false;
         self.save_failed = false;
@@ -287,6 +288,12 @@ impl Draft {
             self.save_failed = true;
             false
         }
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 

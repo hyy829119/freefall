@@ -1316,6 +1316,10 @@ const ZH: &[(&str, &str)] = &[
         "On: the drawings are in the screenshots, so the model can check where it drew. Private mode never includes them.",
         "开启后截图会包含标注，便于模型核对位置。隐私模式下绝不包含标注。",
     ),
+    (
+        "Paused while Let Freefall draw on my screen is off.",
+        "关闭“允许在屏幕上标注”时已暂停。",
+    ),
     ("Pointer speed", "伙伴移动速度"),
     (
         "Ask before sending, deleting, paying or entering a password",
@@ -1324,6 +1328,14 @@ const ZH: &[(&str, &str)] = &[
     (
         "Everything else runs without asking. Off: Freefall never asks.",
         "其他操作直接执行。关闭后 Freefall 不再询问。",
+    ),
+    (
+        "Everything else runs without asking. Off: only payments, signatures and passwords still ask.",
+        "其他操作直接执行。关闭后仅付款、签名与密码等高危操作仍会询问。",
+    ),
+    (
+        "That shortcut is already used by another Freefall action.",
+        "该快捷键已被 Freefall 的其他功能占用，请换一个组合键。",
     ),
     ("Countdown", "倒计时"),
     (
@@ -1360,6 +1372,10 @@ const ZH: &[(&str, &str)] = &[
     ("Spoken replies", "语音播报"),
     ("Speak replies", "朗读回答"),
     ("Voice engine", "语音引擎"),
+    (
+        "Needs OPENAI_API_KEY in Settings > Models > API keys (falls back to this PC's voice until saved).",
+        "需要在“设置 > 模型 > API 密钥”中保存 OPENAI_API_KEY（未保存前自动回退到本机语音播报）。",
+    ),
     ("OpenAI (cloud)", "OpenAI（云端）"),
     ("Voice choice", "声音"),
     ("Rate", "语速"),
@@ -1995,10 +2011,22 @@ const ZH: &[(&str, &str)] = &[
     ),
     ("Share system audio in Live", "实时模式共享电脑声音"),
     (
+        "Paused while Voice stays on this PC is on (only applies to cloud Live sessions).",
+        "开启“语音留在本机”时已暂停（仅对云端实时对话生效）。",
+    ),
+    (
         "Opt-in: mixes desktop playback audio into Live sessions so the model can hear meetings or videos.",
         "可选隐私开关：将系统播放音频混入实时语音流，便于模型同步听懂会议或视频内容（默认关闭）。",
     ),
     ("Offline wake phrase gate", "离线唤醒词门控"),
+    (
+        "Turn on Voice stays on this PC and Allow local Live voice above to activate the wake phrase gate.",
+        "请先开启上方的“语音留在本机”与“允许本机实时对话”，离线唤醒词门控才会生效。",
+    ),
+    (
+        "Offline wake phrase gate is on. Say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} first, or turn it off in Settings > Voice.",
+        "离线唤醒词门控已开启：请先说“你好 Freefall”或“Hey Freefall”再下达指令，或在“设置 > 语音”中关闭。",
+    ),
     (
         "In local Live standby, ignore ambient speech until you say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} (say \u{201C}Stop Freefall\u{201D} to stop). Zero cloud audio.",
         "本机实时待机时过滤环境闲聊，说到“你好 Freefall”或“Hey Freefall”再唤醒执行（说“停止 Freefall”立即停止），待机零云端流量。",
@@ -2089,6 +2117,7 @@ const ZH: &[(&str, &str)] = &[
         "Starting Live (sharing system audio)\u{2026}",
         "正在启动实时模式（已共享电脑声音）\u{2026}",
     ),
+    ("Live (sharing system audio)", "实时对话（已共享电脑声音）"),
     ("Freefall \u{2014} Confirm Local Action", "Freefall — 确认执行本地动作"),
     (
         "Windows.Graphics.Capture supported (no frame captured).",

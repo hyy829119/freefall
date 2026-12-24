@@ -385,6 +385,32 @@ impl Model {
             }
             SessionEvent::Label { label, detail } => {
                 let s = BuddyState::from_label(&label);
+                if s == BuddyState::Listening && matches!(detail.as_deref(), Some("wake_standby" | "wake_armed")) {
+                    // Wake-phrase standby filtered ambient speech or armed the 15 s wake window:
+                    // release `transcribing` immediately and re-arm Local Live without error spam.
+                    self.transcribing = false;
+                    self.transcribing_since = None;
+                    self.local_live_errors = 0;
+                    if self.local_live {
+                        if !self.busy() && self.confirm.is_none() {
+                            let delay = if detail.as_deref() == Some("wake_armed") {
+                                LOCAL_LIVE_POST_TTS_COOLDOWN_S
+                            } else {
+                                LOCAL_LIVE_QUIET_REARM_S
+                            };
+                            self.schedule_local_live_rearm(now, delay);
+                        }
+                    } else if detail.as_deref() == Some("wake_standby") && !self.busy() {
+                        self.notice = Some(
+                            "Offline wake phrase gate is on. Say \u{201C}Hey Freefall\u{201D} or \u{201C}你好 Freefall\u{201D} first, or turn it off in Settings > Voice."
+                                .into(),
+                        );
+                    }
+                    if !self.busy() && !self.listening && !self.cloud_live() {
+                        self.set_buddy(BuddyState::Idle, "", now);
+                    }
+                    return;
+                }
                 if matches!(s, BuddyState::Paused | BuddyState::Error | BuddyState::Done) {
                     self.transcribing = false;
                     self.transcribing_since = None;

@@ -831,6 +831,7 @@ class Session:
                     else:
                         self._wake_armed_until = now_mono + WAKE_ARMED_WINDOW_S
                         await self.emit("say", text="Listening. Say your command.")
+                        await self.emit("computer.label.updated", label="Listening", detail="wake_armed")
                         return
                 elif now_mono > self._wake_armed_until:
                     print(
@@ -838,6 +839,7 @@ class Session:
                         file=sys.stderr,
                         flush=True,
                     )
+                    await self.emit("computer.label.updated", label="Listening", detail="wake_standby")
                     return
                 else:
                     self._wake_armed_until = 0.0

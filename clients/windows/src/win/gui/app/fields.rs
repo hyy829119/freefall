@@ -555,6 +555,8 @@ impl App {
                 self.settings.show_companion = !self.settings.show_companion;
                 if !self.settings.show_companion {
                     win32::hide_window(self.companion.hwnd);
+                } else {
+                    self.companion_settled = false;
                 }
             }
             Setting::TopBar => {
@@ -572,8 +574,25 @@ impl App {
                     .store(self.settings.smooth_pointer, std::sync::atomic::Ordering::Relaxed);
             }
             Setting::StartBrain => {
+                let mut brain_changed = false;
+                if let Some(idx) = self
+                    .pages
+                    .iter()
+                    .position(|p| p.kind == PageKind::Settings && p.settings.tab == 2)
+                {
+                    brain_changed = self.flush_model_tab_fields(idx).1;
+                }
                 self.settings.start_brain = !self.settings.start_brain;
                 self.brain_failed = false;
+                self.brain_why = None;
+                self.model.brain_note = None;
+                self.store.save_settings(&self.settings);
+                if brain_changed {
+                    self.finish_model_tab_flush(false, true);
+                } else if self.model.status != crate::ui::model::Status::Connected {
+                    self.check_brain();
+                }
+                return;
             }
             Setting::OpenAtSignIn => system::set_open_at_sign_in(!system::opens_at_sign_in()),
             Setting::DriveConsent => {
@@ -595,7 +614,12 @@ impl App {
             }
             Setting::DrawingOn => {
                 self.settings.drawing_on = !self.settings.drawing_on;
+                if !self.settings.drawing_on {
+                    self.clear_drawings_by_user();
+                }
                 self.set_drawing_paused(!self.settings.drawing_on);
+                self.sync_draw_overlay_capture();
+                self.reset_session();
             }
             Setting::DrawingsVisible => {
                 self.settings.drawings_visible = !self.settings.drawings_visible;
@@ -608,13 +632,17 @@ impl App {
             Setting::ShareSystemAudio => {
                 self.settings.share_system_audio = !self.settings.share_system_audio;
                 self.store.save_settings(&self.settings);
-                self.restart_active_mic_if_needed();
+                if self.model.cloud_live() {
+                    self.restart_active_mic_if_needed();
+                }
                 return;
             }
             Setting::WakeWordEnabled => {
                 self.settings.wake_word_enabled = !self.settings.wake_word_enabled;
                 self.store.save_settings(&self.settings);
-                self.brain_settings_changed();
+                if self.settings.local_live_ready() {
+                    self.brain_settings_changed();
+                }
                 return;
             }
             Setting::AutoReconnectBrain => {
@@ -666,7 +694,13 @@ impl App {
                 if !self.settings.local_live_voice && self.model.local_live {
                     self.set_live(false);
                 }
-                self.refresh_disclosure();
+                self.store.save_settings(&self.settings);
+                if self.settings.wake_word_enabled {
+                    self.brain_settings_changed();
+                } else {
+                    self.refresh_disclosure();
+                }
+                return;
             }
             Setting::VoiceOn => {
                 self.settings.voice_on = !self.settings.voice_on;
@@ -674,7 +708,18 @@ impl App {
                     self.stop_speech();
                 }
             }
-            Setting::UpdateDaily => self.settings.update_daily = !self.settings.update_daily,
+            Setting::UpdateDaily => {
+                self.settings.update_daily = !self.settings.update_daily;
+                self.store.save_settings(&self.settings);
+                if self.settings.update_daily
+                    && self
+                        .last_update_check
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(24 * 3600))
+                {
+                    self.check_updates(false);
+                }
+                return;
+            }
             Setting::CustomAllowHttp => {
                 self.settings.custom_allow_http = !self.settings.custom_allow_http;
                 if self.settings.custom_allow_http {
@@ -715,17 +760,35 @@ impl App {
                 return;
             }
             Setting::AdaptiveReasoning => {
+                let mut brain_changed = false;
+                if let Some(idx) = self
+                    .pages
+                    .iter()
+                    .position(|p| p.kind == PageKind::Settings && p.settings.tab == 2)
+                {
+                    brain_changed = self.flush_model_tab_fields(idx).1;
+                }
                 self.settings.adaptive_reasoning = !self.settings.adaptive_reasoning;
                 self.store.save_settings(&self.settings);
-                self.brain_settings_changed();
+                self.finish_model_tab_flush(true, brain_changed);
                 return;
             }
             Setting::GroundingRefine => {
+                let mut model_changed = false;
+                let mut brain_changed = false;
+                if let Some(idx) = self
+                    .pages
+                    .iter()
+                    .position(|p| p.kind == PageKind::Settings && p.settings.tab == 2)
+                {
+                    (model_changed, brain_changed) = self.flush_model_tab_fields(idx);
+                }
                 self.settings.grounding_refine = !self.settings.grounding_refine;
                 self.store.save_settings(&self.settings);
-                if !self.settings.grounding_model.trim().is_empty() {
-                    self.brain_settings_changed();
-                }
+                self.finish_model_tab_flush(
+                    model_changed || !self.settings.grounding_model.trim().is_empty(),
+                    brain_changed,
+                );
                 return;
             }
             Setting::VoiceSttAllowHttp => {

@@ -384,6 +384,80 @@ fn voice_transcribing_clears_on_error_stop_word_and_timeout() {
 }
 
 #[test]
+fn local_live_wake_standby_and_armed_clear_transcribing_and_rearm() {
+    let mut m = Model::new("Ctrl+Space", true, Vec::new());
+    m.start_local_live(Some("Qwen3-ASR 1.7B".into()), 10.0);
+    assert_eq!(m.step_local_live(10.0, false), LocalLiveStep::StartMic);
+    m.begin_listening();
+    m.end_listening(true, 11.0);
+    assert!(m.transcribing);
+
+    // Ambient chatter filtered by offline wake gate -> clears transcribing without error spam and re-arms quickly.
+    m.apply(
+        SessionEvent::Label {
+            label: "Listening".into(),
+            detail: Some("wake_standby".into()),
+        },
+        11.2,
+        1000,
+    );
+    assert!(!m.transcribing);
+    assert!(!m.answer_is_problem);
+    assert_eq!(m.notice, None);
+    assert_eq!(
+        m.step_local_live(11.2 + LOCAL_LIVE_QUIET_REARM_S + 0.05, false),
+        LocalLiveStep::StartMic
+    );
+
+    // Bare wake phrase ("你好 Freefall") arms 15 s window -> clears transcribing and re-arms after TTS finishes.
+    m.begin_listening();
+    m.end_listening(true, 13.0);
+    assert!(m.transcribing);
+    m.apply(
+        SessionEvent::Said {
+            text: "Listening. Say your command.".into(),
+        },
+        13.2,
+        1002,
+    );
+    m.apply(
+        SessionEvent::Label {
+            label: "Listening".into(),
+            detail: Some("wake_armed".into()),
+        },
+        13.2,
+        1002,
+    );
+    assert!(!m.transcribing);
+    // While TTS is still speaking, waits; once TTS finishes + cooldown, re-opens mic well inside 15 s window.
+    assert_eq!(m.step_local_live(13.5, true), LocalLiveStep::None);
+    assert_eq!(
+        m.step_local_live(13.5 + LOCAL_LIVE_POST_TTS_COOLDOWN_S + 0.05, false),
+        LocalLiveStep::StartMic
+    );
+
+    // Push-to-talk (non-Local-Live) filtered by wake gate still clears transcribing and explains why via notice.
+    let mut ptt = Model::new("Ctrl+Space", true, Vec::new());
+    ptt.begin_listening();
+    ptt.end_listening(true, 20.0);
+    assert!(ptt.transcribing);
+    ptt.apply(
+        SessionEvent::Label {
+            label: "Listening".into(),
+            detail: Some("wake_standby".into()),
+        },
+        20.2,
+        1010,
+    );
+    assert!(!ptt.transcribing);
+    assert!(
+        ptt.notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Offline wake phrase gate is on"))
+    );
+}
+
+#[test]
 fn typed_submit_and_live_transcript_ask_field_rules() {
     let mut m = Model::new("Ctrl+Space", true, Vec::new());
 

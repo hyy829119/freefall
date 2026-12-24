@@ -269,7 +269,6 @@ pub enum Hit {
     DownloadSpeechModel(usize),
     ImportSpeechModel(usize),
     UseSpeechModel(usize),
-    UseCloudSpeech,
     CancelSpeechDownload,
     RemoveSpeechModel(usize),
     SetupQwenAsrRuntime,

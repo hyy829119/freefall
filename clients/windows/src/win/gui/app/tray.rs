@@ -9,7 +9,7 @@ use super::{
     App, MENU_CLEAR_DRAWINGS, MENU_COMPANION, MENU_HISTORY, MENU_ONBOARDING, MENU_OPEN, MENU_QUIT, MENU_RESTART_ADMIN,
     MENU_SETTINGS, MENU_TOP_BAR, MENU_UPDATE, PageKind, TRAY_ID, WM_APP_EVENT, WM_APP_TRAY,
 };
-use crate::ui::draw::Scene;
+use crate::ui::draw::{Scene, Setting};
 use crate::ui::i18n::tr;
 use crate::ui::theme::BuddyState;
 use crate::win::gui::render::wide;
@@ -182,29 +182,21 @@ impl App {
                 MENU_SETTINGS => self.open_page(PageKind::Settings),
                 MENU_ONBOARDING => self.open_onboarding(true),
                 MENU_COMPANION => {
-                    self.settings.show_companion = !self.settings.show_companion;
-                    self.store.save_settings(&self.settings);
-                    if !self.settings.show_companion {
-                        let _ = ShowWindow(self.companion.hwnd, SW_HIDE);
-                    }
+                    self.toggle(Setting::Companion);
                     self.relayout_pages();
+                    self.sync_frame_timer();
                 }
                 MENU_TOP_BAR => {
-                    self.settings.show_top_bar = !self.settings.show_top_bar;
-                    self.store.save_settings(&self.settings);
-                    self.top_bar.dirty = true;
-                    if !self.settings.show_top_bar {
-                        self.top_bar.visible = false;
-                        let _ = ShowWindow(self.top_bar.hwnd, SW_HIDE);
-                    }
+                    self.toggle(Setting::TopBar);
                     self.relayout_pages();
+                    self.sync_frame_timer();
                 }
                 MENU_CLEAR_DRAWINGS => self.clear_drawings_by_user(),
                 MENU_UPDATE => {
                     self.check_updates(true);
                     self.open_page(PageKind::Settings);
                     if let Some(i) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-                        self.pages[i].settings.tab = 6;
+                        self.switch_settings_tab(i, 6);
                         self.layout_page(i);
                     }
                 }

@@ -31,8 +31,7 @@ impl App {
         match hit {
             Hit::Mode(m) => {
                 if m == Mode::Drive && !self.settings.drive_consent {
-                    self.pages[i].settings.tab = 3; // Jump to Safety tab
-                    self.pages[i].settings.scroll = 0.0;
+                    self.switch_settings_tab(i, 3); // Jump to Safety tab
                     return true;
                 }
                 self.model.mode = m;
@@ -46,6 +45,10 @@ impl App {
                     1 => 0.5,
                     _ => 1.0,
                 };
+                self.repaint_ms.store(
+                    crate::ui::worker::repaint_for_speed(self.settings.speed).as_millis() as u64,
+                    Ordering::Relaxed,
+                );
                 self.store.save_settings(&self.settings);
             }
             Hit::CursorSpeed(n) => {
@@ -88,36 +91,46 @@ impl App {
                 }
             }
             Hit::PickReasoningEffort => {
+                let (flushed, brain_changed) = self.flush_model_tab_fields(i);
                 let names: Vec<&str> = ReasoningEffort::ALL.iter().map(|e| e.title()).collect();
                 let cur = ReasoningEffort::ALL
                     .iter()
                     .position(|e| *e == self.settings.reasoning_effort);
+                let mut changed = flushed;
                 if let Some(sel) = self.popup(i, hit, &names, cur)
                     && let Some(&effort) = ReasoningEffort::ALL.get(sel)
                     && self.settings.reasoning_effort != effort
                 {
                     self.settings.reasoning_effort = effort;
                     self.store.save_settings(&self.settings);
-                    self.brain_settings_changed();
+                    changed = true;
                 }
+                self.finish_model_tab_flush(changed, brain_changed);
             }
             Hit::DisableGroundingModel => {
+                let (flushed, brain_changed) = self.flush_model_tab_fields(i);
+                let mut changed = flushed;
                 if !self.settings.grounding_model.trim().is_empty() {
                     self.settings.grounding_model.clear();
                     self.store.save_settings(&self.settings);
-                    self.brain_settings_changed();
+                    changed = true;
                 }
+                self.finish_model_tab_flush(changed, brain_changed);
             }
             Hit::DownloadGroundingModel(idx) => self.install_grounding_model(idx),
             Hit::ImportGroundingModel(idx) => self.pick_grounding_model_import(i, idx),
             Hit::UseGroundingModel(idx) => {
+                let (flushed, brain_changed) = self.flush_model_tab_fields(i);
+                let mut changed = flushed;
                 if let Some(gm) = LOCAL_GROUNDING_MODELS.get(idx)
+                    && !self.grounding_install.is_busy()
                     && !self.grounding_install.is_removing(gm.id)
                 {
                     self.settings.grounding_model = gm.id.to_string();
                     self.store.save_settings(&self.settings);
-                    self.brain_settings_changed();
+                    changed = true;
                 }
+                self.finish_model_tab_flush(changed, brain_changed);
             }
             Hit::CancelGroundingDownload => self.cancel_grounding_download(),
             Hit::RemoveGroundingModel(idx) => self.remove_grounding_model(idx),
@@ -274,14 +287,17 @@ impl App {
                 let items = ["On this PC", "OpenAI (cloud)"];
                 let cur = Some(usize::from(self.settings.voice_engine == VoiceEngine::OpenAI));
                 if let Some(sel) = self.popup(i, hit, &items, cur) {
-                    self.settings.voice_engine = if sel == 1 {
+                    let next = if sel == 1 {
                         VoiceEngine::OpenAI
                     } else {
                         VoiceEngine::System
                     };
-                    self.settings.voice_name.clear();
-                    self.store.save_settings(&self.settings);
-                    self.refresh_disclosure();
+                    if self.settings.voice_engine != next {
+                        self.settings.voice_engine = next;
+                        self.settings.voice_name.clear();
+                        self.store.save_settings(&self.settings);
+                        self.refresh_disclosure();
+                    }
                 }
             }
             Hit::PickVoiceName => {
@@ -321,8 +337,10 @@ impl App {
             Hit::ImportSpeechModel(idx) => self.pick_speech_model_import(i, idx),
             Hit::UseSpeechModel(idx) => {
                 if let Some(sm) = LOCAL_SPEECH_MODELS.get(idx)
+                    && self.speech_install.working.as_deref() != Some(sm.id)
                     && !self.speech_install.is_removing(sm.id)
                 {
+                    self.stop_mic_test_if_recording();
                     self.clear_cloud_voice_drafts();
                     self.settings.speech_model = sm.id.to_string();
                     self.store.save_settings(&self.settings);
@@ -337,9 +355,11 @@ impl App {
             Hit::SetupQwenAsrRuntime => self.setup_qwen_asr_runtime(),
             Hit::CheckChatGpt => self.check_chatgpt_plan(),
             Hit::RecordShortcut(slot) => {
+                self.hotkey_note = None;
                 self.pages[i].settings.recording_shortcut = Some(slot);
             }
             Hit::ClearShortcut(slot) => {
+                self.pages[i].settings.recording_shortcut = None;
                 match slot {
                     1 => self.settings.open_shortcut = None,
                     2 => self.settings.stop_shortcut = None,
@@ -349,6 +369,13 @@ impl App {
                 self.register_shortcuts();
             }
             Hit::RestoreTalkShortcut => {
+                self.pages[i].settings.recording_shortcut = None;
+                if self.settings.open_shortcut == Some(ShortcutSpec::DEFAULT_TALK) {
+                    self.settings.open_shortcut = None;
+                }
+                if self.settings.stop_shortcut == Some(ShortcutSpec::DEFAULT_TALK) {
+                    self.settings.stop_shortcut = None;
+                }
                 self.settings.talk_shortcut = Some(ShortcutSpec::DEFAULT_TALK);
                 self.store.save_settings(&self.settings);
                 self.register_shortcuts();
@@ -442,52 +469,68 @@ impl App {
                 if !path.is_file() {
                     let _ = self.local_actions.save(&path);
                 }
-                let _ = Command::new("explorer.exe").arg(&path).spawn();
+                let mut cmd = Command::new("explorer.exe");
+                cmd.arg(&path);
+                super::models::scrub_helper_env(&mut cmd);
+                let _ = cmd.spawn();
             }
             Hit::RunDoctor => self.run_gui_doctor(),
             Hit::ExportDiagnostics => self.export_gui_diagnostics(),
-            Hit::Tab(t) => {
-                if self.pages[i].settings.tab == 1 && t != 1 {
-                    self.stop_mic_test_if_recording();
-                    let mut changed = !self.settings.voice_stays_local() && self.flush_voice_stt_fields(i);
-                    if !self.settings.voice_stays_local() && self.settings.is_custom_live() {
-                        changed |= self.flush_live_fields(i);
-                    }
-                    self.pages[i].settings.voice_key_draft.clear();
-                    self.pages[i].settings.live_key_draft.clear();
-                    if changed {
-                        self.brain_settings_changed();
-                    }
-                }
-                if self.pages[i].settings.tab == 2 && t != 2 {
-                    let (changed, brain_changed) = self.flush_model_tab_fields(i);
-                    self.pages[i].settings.draft.clear();
-                    self.finish_model_tab_flush(changed, brain_changed);
-                }
-                self.pages[i].settings.tab = t;
-                self.pages[i].settings.scroll = 0.0;
-                self.pages[i].settings.recording_shortcut = None;
-                if t == 1 {
-                    self.refresh_speech_models();
-                    self.refresh_vocab();
-                } else if t == 2 {
-                    if let Some(acc) = brain::provider(&self.settings.provider).key_account
-                        && let Some(idx) = brain::key_accounts().iter().position(|a| *a == acc)
-                    {
-                        self.pages[i].settings.key_account = idx;
-                        self.pages[i].settings.draft.clear();
-                    }
-                    if self.chatgpt_sign_in == brain::ChatGptSignIn::Unchecked {
-                        self.check_chatgpt_plan();
-                    }
-                    self.refresh_grounding_models();
-                } else if t == 5 {
-                    self.refresh_app_notes();
-                }
-            }
+            Hit::Tab(t) => self.switch_settings_tab(i, t),
             _ => return false,
         }
         true
+    }
+
+    /// Single source of truth for switching Settings sidebar tabs: cleanly flushes
+    /// uncommitted Voice/Model edits, stops active mic tests, clears secret drafts,
+    /// and refreshes destination tab facts.
+    pub(super) fn switch_settings_tab(&mut self, i: usize, t: usize) {
+        if i >= self.pages.len() || self.pages[i].kind != PageKind::Settings {
+            return;
+        }
+        let prev = self.pages[i].settings.tab;
+        if prev == 1 && t != 1 {
+            self.stop_mic_test_if_recording();
+            let mut changed = !self.settings.voice_stays_local() && self.flush_voice_stt_fields(i);
+            if !self.settings.voice_stays_local() && self.settings.is_custom_live() {
+                changed |= self.flush_live_fields(i);
+            }
+            self.pages[i].settings.voice_key_draft.clear();
+            self.pages[i].settings.live_key_draft.clear();
+            if changed {
+                self.brain_settings_changed();
+            }
+        }
+        if prev == 2 && t != 2 {
+            let (changed, brain_changed) = self.flush_model_tab_fields(i);
+            self.pages[i].settings.draft.clear();
+            self.finish_model_tab_flush(changed, brain_changed);
+        }
+        self.pages[i].settings.tab = t;
+        self.pages[i].settings.scroll = 0.0;
+        self.pages[i].settings.recording_shortcut = None;
+        if t == 0 {
+            self.local_actions = crate::ui::local_actions::LocalActionStore::load(
+                &crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir()),
+            );
+        } else if t == 1 {
+            self.refresh_speech_models();
+            self.refresh_vocab();
+        } else if t == 2 {
+            if let Some(acc) = brain::provider(&self.settings.provider).key_account
+                && let Some(idx) = brain::key_accounts().iter().position(|a| *a == acc)
+            {
+                self.pages[i].settings.key_account = idx;
+                self.pages[i].settings.draft.clear();
+            }
+            if self.chatgpt_sign_in == brain::ChatGptSignIn::Unchecked {
+                self.check_chatgpt_plan();
+            }
+            self.refresh_grounding_models();
+        } else if t == 5 {
+            self.refresh_app_notes();
+        }
     }
 
     pub(super) fn on_page_opened(&mut self, kind: PageKind) {
@@ -657,8 +700,7 @@ impl App {
                     opened_settings = true;
                     self.open_page(PageKind::Settings);
                     if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-                        self.pages[pi].settings.tab = 5;
-                        self.pages[pi].settings.scroll = 0.0;
+                        self.switch_settings_tab(pi, 5);
                         self.layout_page(pi);
                     }
                 } else if self.settings.capture_mode != CaptureMode::App {
@@ -678,8 +720,7 @@ impl App {
                 opened_settings = true;
                 self.open_page(PageKind::Settings);
                 if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-                    self.pages[pi].settings.tab = 5;
-                    self.pages[pi].settings.scroll = 0.0;
+                    self.switch_settings_tab(pi, 5);
                     self.layout_page(pi);
                 }
             }
@@ -734,8 +775,7 @@ impl App {
                 opened_settings = true;
                 self.open_page(PageKind::Settings);
                 if let Some(pi) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-                    self.pages[pi].settings.tab = 3;
-                    self.pages[pi].settings.scroll = 0.0;
+                    self.switch_settings_tab(pi, 3);
                     self.layout_page(pi);
                 }
             } else if self.model.mode != md || self.settings.mode != md {
@@ -903,7 +943,10 @@ impl App {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| path.display().to_string());
                 self.diagnostics_note = Some(format!("Saved redacted bundle: {name}"));
-                let _ = Command::new("explorer.exe").arg("/select,").arg(&path).spawn();
+                let mut cmd = Command::new("explorer.exe");
+                cmd.arg("/select,").arg(&path);
+                super::models::scrub_helper_env(&mut cmd);
+                let _ = cmd.spawn();
             }
             Err(e) => {
                 self.diagnostics_note = Some(format!("Export failed: {e}"));

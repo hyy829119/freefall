@@ -42,6 +42,14 @@ pub struct SpeakConfig {
     pub openai_key: Option<String>,
 }
 
+impl Drop for SpeakConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut k) = self.openai_key {
+            super::win32::zero_string(k);
+        }
+    }
+}
+
 /// Manages both SAPI5 and OpenAI TTS with ordered SAPI queuing within a turn,
 /// immediate barge-in cancellation, and bounded shutdown teardown.
 pub struct Speaker {
@@ -106,7 +114,7 @@ impl Speaker {
             let streaming_ref = self.openai_streaming.clone();
             let player = self.player.clone();
             let sapi = self.sapi.clone();
-            let key = key.to_string();
+            let mut key = key.to_string();
             let voice = CLOUD_VOICES
                 .iter()
                 .copied()
@@ -120,9 +128,9 @@ impl Speaker {
                     slot: streaming_ref,
                     epoch,
                 };
-                if !stream_openai_tts(&key, &voice, speed, &limited, &player, &epoch_ref, epoch)
-                    && epoch_ref.load(Ordering::SeqCst) == epoch
-                {
+                let ok = stream_openai_tts(&key, &voice, speed, &limited, &player, &epoch_ref, epoch);
+                super::win32::zero_string(&mut key);
+                if !ok && epoch_ref.load(Ordering::SeqCst) == epoch {
                     sapi.enqueue(
                         epoch,
                         SpeechJob {

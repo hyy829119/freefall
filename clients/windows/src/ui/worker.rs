@@ -4,7 +4,7 @@
 //! step as a [`SessionEvent`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -30,28 +30,61 @@ pub const TASK_SECONDS: u64 = 180;
 const REPAINT: Duration = Duration::from_millis(250);
 const FRAME_PERIOD: Duration = Duration::from_secs(1);
 
+/// Post-action repaint settle delay derived from Settings > General > Speed
+/// (`0.0` Careful -> 500 ms, `0.5` Balanced -> 250 ms, `1.0` Fast -> 120 ms).
+pub fn repaint_for_speed(speed: f32) -> Duration {
+    if !speed.is_finite() {
+        return REPAINT;
+    }
+    if speed <= 0.25 {
+        Duration::from_millis(500)
+    } else if speed >= 0.75 {
+        Duration::from_millis(120)
+    } else {
+        REPAINT
+    }
+}
+
 /// Next capture deadline given the last capture time, the regular periodic
 /// refresh deadline, and an optional post-action repaint deadline.
 /// Coalesces bursts, lets a regular capture yield by at most one repaint so an
 /// action gets time to paint, and never captures two frames back-to-back.
 pub(crate) fn next_capture_due(last_frame: Duration, regular: Duration, response: Option<Duration>) -> Duration {
+    next_capture_due_with(last_frame, regular, response, REPAINT)
+}
+
+pub(crate) fn next_capture_due_with(
+    last_frame: Duration,
+    regular: Duration,
+    response: Option<Duration>,
+    repaint: Duration,
+) -> Duration {
     response
         .unwrap_or(regular)
-        .min(regular.saturating_add(REPAINT))
-        .max(last_frame.saturating_add(REPAINT))
+        .min(regular.saturating_add(repaint))
+        .max(last_frame.saturating_add(repaint))
 }
 
 /// Schedule a post-action repaint deadline after `actions` mutating commands.
 /// A burst of multiple actions gets two repaint intervals so the final command's
 /// effect settles before capture.
 pub(crate) fn schedule_repaint(now: Duration, actions: u8, current: Option<Duration>) -> Option<Duration> {
+    schedule_repaint_with(now, actions, current, REPAINT)
+}
+
+pub(crate) fn schedule_repaint_with(
+    now: Duration,
+    actions: u8,
+    current: Option<Duration>,
+    repaint: Duration,
+) -> Option<Duration> {
     if actions == 0 {
         return current;
     }
     let delay = if actions > 1 || current.is_some() {
-        REPAINT * 2
+        repaint * 2
     } else {
-        REPAINT
+        repaint
     };
     Some(now.saturating_add(delay))
 }
@@ -198,9 +231,42 @@ pub fn run_persistent<T: Transport>(
     initial_memory: Option<&str>,
     cmds: Receiver<WorkerCmd>,
     voice_out: Option<VoiceOutHandler>,
+    state_probe: Option<StateProbe>,
+    draw_paused: Arc<AtomicBool>,
+    pointer_push: Option<PointerPush>,
+    emit: &mut dyn FnMut(SessionEvent),
+) {
+    run_persistent_with_speed(
+        cfg,
+        connect,
+        backends,
+        monitor,
+        initial_memory,
+        cmds,
+        voice_out,
+        state_probe,
+        draw_paused,
+        pointer_push,
+        None,
+        emit,
+    );
+}
+
+/// Same as [`run_persistent`], honoring a live-updated post-action repaint delay (in ms)
+/// controlled by Settings > General > Speed.
+#[allow(clippy::too_many_arguments)]
+pub fn run_persistent_with_speed<T: Transport>(
+    cfg: ClientConfig,
+    connect: impl FnOnce() -> Result<T, String>,
+    backends: Backends,
+    monitor: UserMonitor,
+    initial_memory: Option<&str>,
+    cmds: Receiver<WorkerCmd>,
+    voice_out: Option<VoiceOutHandler>,
     mut state_probe: Option<StateProbe>,
     draw_paused: Arc<AtomicBool>,
     pointer_push: Option<PointerPush>,
+    repaint_ms: Option<Arc<AtomicU64>>,
     emit: &mut dyn FnMut(SessionEvent),
 ) {
     let t = match connect() {
@@ -454,9 +520,13 @@ pub fn run_persistent<T: Transport>(
             return;
         }
         let now = origin.elapsed();
+        let repaint = repaint_ms
+            .as_ref()
+            .map(|a| Duration::from_millis(a.load(Ordering::Relaxed).clamp(80, 1000)))
+            .unwrap_or(REPAINT);
         let streaming_frames = running_task || live_on || inserting.is_some();
         let pump_wait = if streaming_frames {
-            next_capture_due(last_frame, regular, response)
+            next_capture_due_with(last_frame, regular, response, repaint)
                 .saturating_sub(now)
                 .min(Duration::from_millis(50))
         } else {
@@ -501,6 +571,11 @@ pub fn run_persistent<T: Transport>(
                 BrainEvent::Label(l) if l.label == "Paused" => {
                     pending_audio = false;
                     inserting = None;
+                }
+                BrainEvent::Label(l)
+                    if l.label == "Listening" && matches!(l.detail.as_deref(), Some("wake_standby" | "wake_armed")) =>
+                {
+                    pending_audio = false;
                 }
                 BrainEvent::Label(l) if l.label == "Listening" && inserting == Some(true) => {
                     inserting = None;
@@ -595,10 +670,10 @@ pub fn run_persistent<T: Transport>(
         let actions = c.take_actions();
         let now = origin.elapsed();
         if actions != 0 {
-            response = schedule_repaint(now, actions, response);
+            response = schedule_repaint_with(now, actions, response, repaint);
         }
         let streaming_frames = running_task || live_on || inserting.is_some();
-        if streaming_frames && now >= next_capture_due(last_frame, regular, response) {
+        if streaming_frames && now >= next_capture_due_with(last_frame, regular, response, repaint) {
             if let Err(e) = c.poll_user() {
                 c.deny_pending_confirm();
                 if live_on {
@@ -1206,6 +1281,32 @@ mod tests {
     }
 
     #[test]
+    fn speed_setting_controls_post_action_repaint_delay() {
+        assert_eq!(repaint_for_speed(0.0), Duration::from_millis(500));
+        assert_eq!(repaint_for_speed(0.25), Duration::from_millis(500));
+        assert_eq!(repaint_for_speed(0.5), Duration::from_millis(250));
+        assert_eq!(repaint_for_speed(0.75), Duration::from_millis(120));
+        assert_eq!(repaint_for_speed(1.0), Duration::from_millis(120));
+        assert_eq!(repaint_for_speed(f32::NAN), Duration::from_millis(250));
+        assert_eq!(repaint_for_speed(f32::INFINITY), Duration::from_millis(250));
+
+        let last = Duration::ZERO;
+        let regular = Duration::from_secs(1);
+        let fast = repaint_for_speed(1.0);
+        let careful = repaint_for_speed(0.0);
+        let r_fast = schedule_repaint_with(Duration::from_millis(100), 1, None, fast);
+        let r_careful = schedule_repaint_with(Duration::from_millis(100), 1, None, careful);
+        assert_eq!(
+            next_capture_due_with(last, regular, r_fast, fast),
+            Duration::from_millis(220)
+        );
+        assert_eq!(
+            next_capture_due_with(last, regular, r_careful, careful),
+            Duration::from_millis(600)
+        );
+    }
+
+    #[test]
     fn persistent_worker_captures_promptly_after_drive_action() {
         let (transport, mut brain) = mem_pair();
         brain_script(
@@ -1414,5 +1515,48 @@ mod tests {
                 stopped: true
             })
         ));
+
+        // 4. Wake-standby label clears pending_audio without terminating session or emitting error.
+        let (transport4, mut brain4) = mem_pair();
+        brain_script(
+            &mut brain4,
+            &[
+                (ev::SESSION_CREATED, json!({"session": "s_wake", "brain": "test"})),
+                (
+                    ev::LABEL_UPDATED,
+                    json!({"label": "Listening", "detail": "wake_standby"}),
+                ),
+            ],
+        );
+        let (backends4, _) = fakes::backends(None);
+        let (tx4, rx4) = std::sync::mpsc::channel();
+        tx4.send(WorkerCmd::AudioEnd).unwrap();
+        let tx4_stop = tx4.clone();
+        let mut events4 = Vec::new();
+        run_persistent(
+            ClientConfig::new("freefall-windows/0.1"),
+            || Ok(transport4),
+            backends4,
+            with_stop(Box::new(Vec::new), Arc::new(AtomicBool::new(false))),
+            None,
+            rx4,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            &mut |e| {
+                if matches!(e, SessionEvent::Label { ref detail, .. } if detail.as_deref() == Some("wake_standby")) {
+                    let _ = tx4_stop.send(WorkerCmd::Shutdown);
+                }
+                events4.push(e);
+            },
+        );
+        assert!(events4.iter().any(|e| {
+            matches!(
+                e,
+                SessionEvent::Label { label, detail } if label == "Listening" && detail.as_deref() == Some("wake_standby")
+            )
+        }));
+        assert!(!events4.iter().any(|e| matches!(e, SessionEvent::Ended { .. })));
     }
 }

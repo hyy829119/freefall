@@ -1086,3 +1086,142 @@ fn models_tab_exposes_optional_visual_grounding_models_and_controls() {
             .any(|t| t.contains("llama.cpp runtime is not installed yet"))
     );
 }
+
+#[test]
+fn safety_redline_copy_and_voice_coupling_hints_render() {
+    let m = Model::new("Ctrl+Space", true, Vec::new());
+    let f = facts();
+
+    // Safety tab accurately states that payments, signatures, and passwords still ask even when off.
+    let s_safety = layout(
+        &Settings {
+            confirm_risky: false,
+            ..Settings::default()
+        },
+        &m,
+        &f,
+        &View {
+            tab: 3,
+            ..View::default()
+        },
+        &Palette::light(),
+        &Estimate,
+    );
+    assert!(
+        s_safety
+            .texts()
+            .contains(&"Everything else runs without asking. Off: only payments, signatures and passwords still ask.")
+    );
+
+    // Voice tab surfaces honest hints when wake word or share-system-audio are toggled in incompatible modes.
+    let voice_st = Settings {
+        voice_local: true,
+        local_live_voice: false,
+        wake_word_enabled: true,
+        share_system_audio: true,
+        ..Settings::default()
+    };
+    let probe = layout(
+        &voice_st,
+        &m,
+        &f,
+        &View {
+            tab: 1,
+            ..View::default()
+        },
+        &Palette::light(),
+        &Estimate,
+    );
+    let mut voice_texts = Vec::new();
+    let mut y = 0.0_f32;
+    while y <= probe.content_height {
+        let s = layout(
+            &voice_st,
+            &m,
+            &f,
+            &View {
+                tab: 1,
+                scroll: y,
+                ..View::default()
+            },
+            &Palette::light(),
+            &Estimate,
+        );
+        voice_texts.extend(s.texts().into_iter().map(str::to_string));
+        y += HEIGHT * 0.5;
+    }
+    assert!(voice_texts.iter().any(|t| {
+        t == "Turn on Voice stays on this PC and Allow local Live voice above to activate the wake phrase gate."
+    }));
+    assert!(
+        voice_texts
+            .iter()
+            .any(|t| { t == "Paused while Voice stays on this PC is on (only applies to cloud Live sessions)." })
+    );
+
+    // General tab explains DrawingsVisible is paused when DrawingOn is turned off.
+    let draw_off = Settings {
+        drawing_on: false,
+        drawings_visible: true,
+        ..Settings::default()
+    };
+    let s_gen = layout(
+        &draw_off,
+        &m,
+        &f,
+        &View {
+            tab: 0,
+            scroll: 260.0,
+            ..View::default()
+        },
+        &Palette::light(),
+        &Estimate,
+    );
+    assert!(
+        s_gen
+            .texts()
+            .contains(&"Paused while Let Freefall draw on my screen is off.")
+    );
+
+    // Voice tab warns when OpenAI cloud TTS is picked without OPENAI_API_KEY saved.
+    let tts_cloud = Settings {
+        voice_engine: crate::ui::store::VoiceEngine::OpenAI,
+        ..Settings::default()
+    };
+    let f_no_key = Facts {
+        key_saved: &|_| false,
+        ..facts()
+    };
+    let probe_tts = layout(
+        &tts_cloud,
+        &m,
+        &f_no_key,
+        &View {
+            tab: 1,
+            ..View::default()
+        },
+        &Palette::light(),
+        &Estimate,
+    );
+    let mut tts_texts = Vec::new();
+    let mut ty = 0.0_f32;
+    while ty <= probe_tts.content_height {
+        let s = layout(
+            &tts_cloud,
+            &m,
+            &f_no_key,
+            &View {
+                tab: 1,
+                scroll: ty,
+                ..View::default()
+            },
+            &Palette::light(),
+            &Estimate,
+        );
+        tts_texts.extend(s.texts().into_iter().map(str::to_string));
+        ty += HEIGHT * 0.5;
+    }
+    assert!(tts_texts.iter().any(|t| {
+        t == "Needs OPENAI_API_KEY in Settings > Models > API keys (falls back to this PC's voice until saved)."
+    }));
+}

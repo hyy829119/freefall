@@ -152,6 +152,13 @@ impl App {
         if now - self.last_brain_poll >= 0.5 {
             self.last_brain_poll = now;
             self.poll_brain();
+            if self.settings.update_daily
+                && self
+                    .last_update_check
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(24 * 3600))
+            {
+                self.check_updates(false);
+            }
             if self.model.status == Status::Connected {
                 self.watchdog.note_healthy(now);
             } else if self.settings.auto_reconnect_brain
@@ -464,7 +471,10 @@ impl App {
         match hit {
             Hit::TopBarOpen => self.show_popover_below_top_bar(),
             Hit::TopBarMic => {
-                if self.model.listening {
+                if self.model.local_live {
+                    // Clicking the top-bar Mic while Local Live is active exits continuous mode immediately.
+                    self.set_live(false);
+                } else if self.model.listening {
                     self.stop_listening();
                 } else if !self.model.consent {
                     self.model.notice = Some("Read what is sent and to whom, then press I understand.".into());

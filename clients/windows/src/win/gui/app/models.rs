@@ -17,6 +17,17 @@ use crate::win::gui::{system, win32};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+/// Scrub inherited API keys and owner tokens from non-model helper subprocesses.
+pub(super) fn scrub_helper_env(cmd: &mut Command) {
+    for account in brain::key_accounts() {
+        cmd.env_remove(account);
+    }
+    cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
+        .env_remove(brain::LIVE_API_KEY_ACCOUNT)
+        .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
+        .env_remove("FREEFALL_APP_KEYS");
+}
+
 impl App {
     // ---- Speech Models, App Notes & Updates (brain CLI off UI thread) ----
 
@@ -36,11 +47,12 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let out = Command::new(&py)
-                .args(&flags)
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags)
                 .args(["-m", "freefall.cli", "speech-model", "status", "--all-runtimes"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .creation_flags(CREATE_NO_WINDOW);
+            scrub_helper_env(&mut cmd);
+            let out = cmd.output();
             let ok = match out {
                 Ok(o) => {
                     let success = o.status.success();
@@ -118,13 +130,14 @@ impl App {
         let job_id = self.speech_job_id;
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
-        let child = Command::new(&py)
-            .args(&flags)
+        let mut cmd = Command::new(&py);
+        cmd.args(&flags)
             .args(&args)
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
+            .stderr(Stdio::null());
+        scrub_helper_env(&mut cmd);
+        let child = cmd.spawn();
         match child {
             Ok(mut ch) => {
                 let stdout = ch.stdout.take();
@@ -210,11 +223,12 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let res = Command::new(&py)
-                .args(&flags)
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags)
                 .args(["-m", "freefall.cli", "speech-model", "remove", &id])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .creation_flags(CREATE_NO_WINDOW);
+            scrub_helper_env(&mut cmd);
+            let res = cmd.output();
             let error = match res {
                 Ok(o) if o.status.success() => None,
                 Ok(o) => {
@@ -261,15 +275,8 @@ impl App {
                 cmd.arg("-BasePython").arg(py);
             }
             // Never pass Freefall API keys or owner tokens into the external package installer window.
-            for account in brain::key_accounts() {
-                cmd.env_remove(account);
-            }
-            cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
-                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
-                .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
-                .env_remove("FREEFALL_APP_KEYS")
-                .env_remove("HF_TOKEN")
-                .env_remove("HUGGING_FACE_HUB_TOKEN");
+            scrub_helper_env(&mut cmd);
+            cmd.env_remove("HF_TOKEN").env_remove("HUGGING_FACE_HUB_TOKEN");
             let (ok, error) = match cmd.status() {
                 Ok(st) if st.success() => (true, None),
                 Ok(_) => (false, Some("Qwen3-ASR runtime setup did not finish.".into())),
@@ -296,11 +303,12 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let out = Command::new(&py)
-                .args(&flags)
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags)
                 .args(["-m", "freefall.cli", "grounding-model", "status"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .creation_flags(CREATE_NO_WINDOW);
+            scrub_helper_env(&mut cmd);
+            let out = cmd.output();
             let ok = match out {
                 Ok(o) => {
                     let success = o.status.success();
@@ -392,13 +400,7 @@ impl App {
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for account in brain::key_accounts() {
-            cmd.env_remove(account);
-        }
-        cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
-            .env_remove(brain::LIVE_API_KEY_ACCOUNT)
-            .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
-            .env_remove("FREEFALL_APP_KEYS");
+        scrub_helper_env(&mut cmd);
         let child = cmd.spawn();
         match child {
             Ok(mut ch) => {
@@ -479,13 +481,7 @@ impl App {
             cmd.args(&flags)
                 .args(["-m", "freefall.cli", "grounding-model", "remove", &id])
                 .creation_flags(CREATE_NO_WINDOW);
-            for account in brain::key_accounts() {
-                cmd.env_remove(account);
-            }
-            cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
-                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
-                .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
-                .env_remove("FREEFALL_APP_KEYS");
+            scrub_helper_env(&mut cmd);
             let res = cmd.output();
             let error = match res {
                 Ok(o) if o.status.success() => None,
@@ -529,15 +525,8 @@ impl App {
             cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                 .arg(script.path())
                 .creation_flags(CREATE_NEW_CONSOLE);
-            for account in brain::key_accounts() {
-                cmd.env_remove(account);
-            }
-            cmd.env_remove(brain::VOICE_STT_KEY_ACCOUNT)
-                .env_remove(brain::LIVE_API_KEY_ACCOUNT)
-                .env_remove(freefall_client_core::owner::OWNER_TOKEN_ENV)
-                .env_remove("FREEFALL_APP_KEYS")
-                .env_remove("HF_TOKEN")
-                .env_remove("HUGGING_FACE_HUB_TOKEN");
+            scrub_helper_env(&mut cmd);
+            cmd.env_remove("HF_TOKEN").env_remove("HUGGING_FACE_HUB_TOKEN");
             let (ok, error) = match cmd.status() {
                 Ok(st) if st.success() => (true, None),
                 Ok(_) => (false, Some("llama-server runtime setup did not finish.".into())),
@@ -564,6 +553,10 @@ impl App {
         if app.is_empty() || note.is_empty() {
             return;
         }
+        if self.brain_python().is_none() {
+            self.app_notes_error = Some("Freefall brain runtime not found.".into());
+            return;
+        }
         self.pages[i].settings.note_draft.clear();
         self.clear_field(i, FieldId::AppNote);
         self.run_notes_cli(app_notes::add_args(&app, &note));
@@ -572,6 +565,10 @@ impl App {
     pub(super) fn remove_app_note(&mut self, idx: usize) {
         let names: Vec<String> = self.app_notes.app_names().into_iter().map(str::to_string).collect();
         let Some(app) = names.get(idx) else { return };
+        if self.brain_python().is_none() {
+            self.app_notes_error = Some("Freefall brain runtime not found.".into());
+            return;
+        }
         self.run_notes_cli(app_notes::remove_args(app));
     }
 
@@ -580,11 +577,10 @@ impl App {
         let tx = self.bg_tx.clone();
         let hwnd = self.popover.0 as isize;
         std::thread::spawn(move || {
-            let res = Command::new(&py)
-                .args(&flags)
-                .args(&args)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags).args(&args).creation_flags(CREATE_NO_WINDOW);
+            scrub_helper_env(&mut cmd);
+            let res = cmd.output();
             let msg = match res {
                 Ok(o) => match app_notes::parse(&o.stdout) {
                     Some(ans) if ans.ok => Ok(ans),
@@ -599,6 +595,9 @@ impl App {
     }
 
     pub(super) fn check_updates(&mut self, manual: bool) {
+        self.last_update_check = Some(std::time::Instant::now());
+        self.update_check_gen = self.update_check_gen.wrapping_add(1);
+        let epoch = self.update_check_gen;
         if manual {
             self.update_status = Some("Checking for updates\u{2026}".into());
         }
@@ -612,11 +611,12 @@ impl App {
         let hwnd = self.popover.0 as isize;
         let current = env!("CARGO_PKG_VERSION").to_string();
         std::thread::spawn(move || {
-            let out = Command::new(&py)
-                .args(&flags)
+            let mut cmd = Command::new(&py);
+            cmd.args(&flags)
                 .args(["-m", "freefall.cli", "update", "check", "--json"])
-                .creation_flags(CREATE_NO_WINDOW)
-                .output();
+                .creation_flags(CREATE_NO_WINDOW);
+            scrub_helper_env(&mut cmd);
+            let out = cmd.output();
             let msg = match out {
                 Ok(o) => {
                     let txt = String::from_utf8_lossy(&o.stdout);
@@ -631,6 +631,7 @@ impl App {
                         let url = v.get("url").and_then(|s| s.as_str()).map(str::to_string);
                         if available && let Some(ref latest) = ver {
                             BgMsg::UpdateChecked {
+                                epoch,
                                 manual,
                                 version: Some(latest.clone()),
                                 url,
@@ -638,6 +639,7 @@ impl App {
                             }
                         } else {
                             BgMsg::UpdateChecked {
+                                epoch,
                                 manual,
                                 version: None,
                                 url: None,
@@ -646,6 +648,7 @@ impl App {
                         }
                     } else {
                         BgMsg::UpdateChecked {
+                            epoch,
                             manual,
                             version: None,
                             url: None,
@@ -654,6 +657,7 @@ impl App {
                     }
                 }
                 Err(_) => BgMsg::UpdateChecked {
+                    epoch,
                     manual,
                     version: None,
                     url: None,
@@ -710,6 +714,7 @@ impl App {
                     }
                     if let Some(ready_id) = self.speech_install.ended() {
                         let was_same = self.settings.speech_model == ready_id;
+                        self.stop_mic_test_if_recording();
                         self.clear_cloud_voice_drafts();
                         self.settings.speech_model = ready_id;
                         self.store.save_settings(&self.settings);
@@ -845,11 +850,15 @@ impl App {
                     self.app_notes_error = Some(e);
                 }
                 BgMsg::UpdateChecked {
+                    epoch,
                     manual,
                     version,
                     url,
                     note,
                 } => {
+                    if epoch != self.update_check_gen {
+                        continue;
+                    }
                     self.update_url = url;
                     if version.is_some() {
                         self.model.update_note = Some(note.clone());

@@ -399,6 +399,8 @@ impl App {
     pub(super) fn reset_live_custom(&mut self, i: usize) {
         if self.model.cloud_live() {
             self.set_live(false);
+        } else {
+            self.wants_live = false;
         }
         let _ = keys::delete(brain::LIVE_API_KEY_ACCOUNT);
         self.settings.live_url.clear();

@@ -322,27 +322,7 @@ impl App {
     pub(super) fn open_models(&mut self) {
         self.open_page(PageKind::Settings);
         if let Some(i) = self.pages.iter().position(|p| p.kind == PageKind::Settings) {
-            if self.pages[i].settings.tab == 1 {
-                self.stop_mic_test_if_recording();
-                let mut changed = !self.settings.voice_stays_local() && self.flush_voice_stt_fields(i);
-                if !self.settings.voice_stays_local() && self.settings.is_custom_live() {
-                    changed |= self.flush_live_fields(i);
-                }
-                self.pages[i].settings.voice_key_draft.clear();
-                self.pages[i].settings.live_key_draft.clear();
-                if changed {
-                    self.brain_settings_changed();
-                }
-            }
-            self.pages[i].settings.tab = 2;
-            self.pages[i].settings.scroll = 0.0;
-            if let Some(acc) = crate::ui::brain::provider(&self.settings.provider).key_account
-                && let Some(idx) = crate::ui::brain::key_accounts().iter().position(|a| *a == acc)
-            {
-                self.pages[i].settings.key_account = idx;
-                self.pages[i].settings.draft.clear();
-            }
-            self.refresh_grounding_models();
+            self.switch_settings_tab(i, 2);
             self.layout_page(i);
         }
     }
@@ -514,7 +494,12 @@ impl App {
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
-                // Fresh facts (sign-in, brain status) when the window comes forward.
+                // Fresh facts (sign-in, brain status, externally edited local_actions.json) when active.
+                if self.pages[i].kind == PageKind::Settings && self.pages[i].settings.tab == 0 {
+                    self.local_actions = crate::ui::local_actions::LocalActionStore::load(
+                        &crate::ui::local_actions::LocalActionStore::file_path(&system::data_dir()),
+                    );
+                }
                 self.layout_page(i);
                 None
             }
