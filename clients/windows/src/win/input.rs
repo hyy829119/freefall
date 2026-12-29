@@ -27,9 +27,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, IsHungAppWindow, PostMessageW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WindowFromPoint,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GWL_STYLE,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsHungAppWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 use windows::core::Interface;
 
@@ -219,6 +220,124 @@ impl Readback {
             }
             TextSource::ValuePattern => read_value_pattern(&self.element),
         }
+    }
+}
+
+fn is_password_style(h: HWND) -> bool {
+    if !winlist::is_text_control_class(&probe::class_name(h)) {
+        return false;
+    }
+    // SAFETY: plain read-only window style query.
+    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
+    (style & winlist::ES_PASSWORD) != 0
+}
+
+/// UIA readback for background classic-edit `type #N` (`win::ax::type_into`, #1668).
+/// Unlike Drive's `Readback`, the target control does not need foreground focus.
+pub(super) struct BackgroundReadback {
+    hwnd: HWND,
+    element: IUIAutomationElement,
+    source: TextSource,
+    before: keys::FieldSnapshot,
+}
+
+impl BackgroundReadback {
+    /// The text of `h` before typing, or `None` when it must not or cannot be
+    /// read (a password field or one under it, another process, no text).
+    pub(super) fn begin(uia: &IUIAutomation, h: HWND, target: TargetBinding) -> Option<BackgroundReadback> {
+        if is_password_style(h) {
+            return None;
+        }
+        // SAFETY: read-only UIA queries; password fields and other processes are refused.
+        let el = unsafe { uia.ElementFromHandle(h) }.ok()?;
+        let pid = unsafe { el.CurrentProcessId() }.ok()? as u32;
+        if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+            return None;
+        }
+        let control_type = unsafe { el.CurrentControlType() }.ok()?.0;
+        if !keys::reads_back_control(control_type) || is_password_or_under(uia, &el, pid) {
+            return None;
+        }
+        if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            let (text, selection) = read_text_pattern(&tp)?;
+            return Some(BackgroundReadback {
+                hwnd: h,
+                element: el,
+                source: TextSource::TextPattern,
+                before: keys::FieldSnapshot { text, selection },
+            });
+        }
+        let text = read_value_pattern(&el)?;
+        Some(BackgroundReadback {
+            hwnd: h,
+            element: el,
+            source: TextSource::ValuePattern,
+            before: keys::FieldSnapshot { text, selection: None },
+        })
+    }
+
+    /// The caret was just put after the text, with nothing selected: an
+    /// unchanged field is then a drop even when it already held the typed text.
+    pub(super) fn at_end(mut self) -> BackgroundReadback {
+        self.before.selection = Some(String::new());
+        self
+    }
+
+    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+        // SAFETY: non-blocking check before UIA COM calls.
+        if unsafe { IsHungAppWindow(self.hwnd) }.as_bool() || is_password_style(self.hwnd) {
+            return None;
+        }
+        // SAFETY: read-only UIA queries on the previously verified element.
+        unsafe {
+            let pid = self.element.CurrentProcessId().ok()? as u32;
+            if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+                return None;
+            }
+            if is_password_or_under(uia, &self.element, pid) {
+                return None;
+            }
+        }
+        match self.source {
+            TextSource::TextPattern => {
+                // SAFETY: read-only pattern query on the previously verified element.
+                let tp = unsafe {
+                    self.element
+                        .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                }
+                .ok()?;
+                read_text_pattern(&tp).map(|(text, _)| text)
+            }
+            TextSource::ValuePattern => read_value_pattern(&self.element),
+        }
+    }
+
+    fn thread_answers(&self) -> bool {
+        let mut out = 0usize;
+        // SAFETY: WM_NULL with zero params only checks message-loop responsiveness.
+        unsafe {
+            SendMessageTimeoutW(
+                self.hwnd,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                background::SETTLE_TIMEOUT_MS,
+                Some(&mut out),
+            )
+        }
+        .0 != 0
+    }
+
+    /// `background::verify_typed` on this control.
+    pub(super) fn verify(&self, uia: &IUIAutomation, target: TargetBinding, expected: &str) -> Result<(), String> {
+        background::verify_typed(
+            &self.before,
+            expected,
+            &mut || self.read_after(uia, target),
+            &mut || self.thread_answers(),
+            &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
+        )
     }
 }
 

@@ -332,7 +332,7 @@ pub fn readback_target(events: &[PlannedEvent], held: &Held) -> Option<String> {
     Some(expected)
 }
 
-fn normalize_newlines(s: &str) -> String {
+pub fn normalize_newlines(s: &str) -> String {
     s.replace("\r\n", "\n").replace('\r', "\n")
 }
 

@@ -109,6 +109,16 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
+/// Win32 `ES_PASSWORD` edit-control style flag (`0x0020`).
+pub const ES_PASSWORD: u32 = 0x0020;
+
+/// True for classic Win32 `Edit` and `RichEdit*` controls (including Windows 11
+/// Notepad's `RichEditD2DPT`).
+pub fn is_text_control_class(class: &str) -> bool {
+    let lower = class.to_ascii_lowercase();
+    lower == "edit" || lower.starts_with("richedit")
+}
+
 /// The windows UI Automation reads for a target, from its windows as
 /// (hwnd, class) in the order given. File Explorer owns the desktop and the
 /// taskbars too; reading those returns the desktop icons instead of the open

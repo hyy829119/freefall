@@ -157,6 +157,97 @@ pub fn key_lparam(msg: u32, scan: u32, extended: bool) -> isize {
     l as i32 as isize
 }
 
+pub use crate::keys::normalize_newlines;
+
+/// The messages that type `text` into an edit control when each is sent to its
+/// window (`type #N`) instead of posted. A sent key never passes the app's
+/// TranslateMessage, so no character follows it and the character is sent
+/// here. A classic Edit takes a line break only as the character; RichEdit
+/// (Windows 11 Notepad) ignores that character and takes the key. A line break
+/// is therefore all that a Return press gives a control: key down, character,
+/// key up. Both take a tab as the character.
+pub fn sent_text(text: &str) -> Vec<Msg> {
+    let mut out = Vec::new();
+    for piece in keys::typed(text) {
+        match piece {
+            keys::Typed::Key(vk @ keys::VK_RETURN) => out.extend([
+                Msg::Key { msg: WM_KEYDOWN, vk },
+                Msg::Char { unit: 0x0D },
+                Msg::Key { msg: WM_KEYUP, vk },
+            ]),
+            // Only VK_TAB is left, and it is the tab character's own code.
+            keys::Typed::Key(unit) | keys::Typed::Unit(unit) => out.push(Msg::Char { unit }),
+        }
+    }
+    out
+}
+
+/// `text` up to where `type #N` reads the field back, and the rest: the end of
+/// the first plain characters, before any line break or tab after them. An app
+/// may submit and clear its field on Return or Tab, and an empty field read
+/// after that would look like nothing arrived. `None` when there is no plain
+/// character to look for.
+pub fn split_for_readback(text: &str) -> Option<(&str, &str)> {
+    let start = text.find(|c: char| !c.is_control())?;
+    let end = text[start..].find(char::is_control).map_or(text.len(), |i| start + i);
+    Some(text.split_at(end))
+}
+
+/// Background typing readback budget (ms) before waiting for the thread to settle.
+pub const READBACK_WAIT_MS: u64 = 1000;
+/// Polling cadence (ms) for background typing readback.
+pub const READBACK_STEP_MS: u64 = 50;
+/// Extra settle wait (ms) once the target's UI thread answers a message.
+pub const READBACK_SETTLE_MS: u64 = 300;
+/// Timeout (ms) for checking whether the target's UI thread still answers.
+pub const SETTLE_TIMEOUT_MS: u32 = 2000;
+
+/// Poll a background text control after `WM_CHAR` delivery until `expected`
+/// arrives or the control stays unchanged after both `READBACK_WAIT_MS` and
+/// `READBACK_SETTLE_MS` following a responsive UI thread check (#1668).
+/// Never includes field or typed text in errors.
+pub fn verify_typed(
+    before: &keys::FieldSnapshot,
+    expected: &str,
+    read_after: &mut dyn FnMut() -> Option<String>,
+    thread_answers: &mut dyn FnMut() -> bool,
+    sleep: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    let mut waited = 0u64;
+    loop {
+        let Some(after) = read_after() else {
+            return Ok(());
+        };
+        if keys::typed_text_arrived(before, &after, expected) {
+            return Ok(());
+        }
+        if waited >= READBACK_WAIT_MS {
+            break;
+        }
+        let step = READBACK_STEP_MS.min(READBACK_WAIT_MS - waited);
+        sleep(step);
+        waited += step;
+    }
+    if !thread_answers() {
+        return Ok(());
+    }
+    let mut settled = 0u64;
+    loop {
+        let Some(after) = read_after() else {
+            return Ok(());
+        };
+        if keys::typed_text_arrived(before, &after, expected) {
+            return Ok(());
+        }
+        if settled >= READBACK_SETTLE_MS {
+            return Err("type_not_delivered: the text field did not receive the typed text".into());
+        }
+        let step = READBACK_STEP_MS.min(READBACK_SETTLE_MS - settled);
+        sleep(step);
+        settled += step;
+    }
+}
+
 /// lParam with a point: x in the low word, y in the high word, both signed.
 pub fn point_lparam(x: i32, y: i32) -> isize {
     (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
@@ -224,6 +315,69 @@ mod tests {
             PlannedEvent::KeyDown { key: "s".into() },
         ];
         assert!(messages(&ev).unwrap_err().contains("drive mode"));
+    }
+
+    #[test]
+    fn sent_line_breaks_and_tabs_carry_their_characters() {
+        let c = |c: char| Msg::Char { unit: c as u16 };
+        let key = |msg| Msg::Key {
+            msg,
+            vk: keys::VK_RETURN,
+        };
+        let line_break = [key(WM_KEYDOWN), Msg::Char { unit: 0x0D }, key(WM_KEYUP)];
+        for text in ["a\nb\tc", "a\r\nb\tc", "a\rb\tc"] {
+            let mut want = vec![c('a')];
+            want.extend(line_break.clone());
+            want.extend([c('b'), Msg::Char { unit: 0x09 }, c('c')]);
+            assert_eq!(sent_text(text), want, "{text:?}");
+        }
+        assert_eq!(sent_text(""), vec![]);
+        // A character outside the BMP is its two surrogates.
+        assert_eq!(
+            sent_text("\u{1F600}"),
+            vec![Msg::Char { unit: 0xD83D }, Msg::Char { unit: 0xDE00 }]
+        );
+    }
+
+    #[test]
+    fn the_field_is_read_back_before_a_line_break_could_clear_it() {
+        assert_eq!(split_for_readback("hello"), Some(("hello", "")));
+        assert_eq!(split_for_readback("hello\n"), Some(("hello", "\n")));
+        assert_eq!(split_for_readback("one\r\ntwo"), Some(("one", "\r\ntwo")));
+        assert_eq!(split_for_readback("tag\tnext"), Some(("tag", "\tnext")));
+        assert_eq!(split_for_readback("\n\u{e9}t\u{e9}\n"), Some(("\n\u{e9}t\u{e9}", "\n")));
+        // Nothing to look for.
+        assert_eq!(split_for_readback(""), None);
+        assert_eq!(split_for_readback("\n\t"), None);
+    }
+
+    #[test]
+    fn background_verify_typed_catches_deaf_field_and_allows_late_delivery() {
+        let snap = keys::FieldSnapshot {
+            text: "kept".into(),
+            selection: Some(String::new()),
+        };
+        // Unchanged responsive field fails with type_not_delivered and never leaks typed text.
+        let err = verify_typed(&snap, "secret", &mut || Some("kept".into()), &mut || true, &mut |_| {}).unwrap_err();
+        assert!(err.starts_with("type_not_delivered: "), "{err}");
+        assert!(!err.contains("secret") && !err.contains("kept"), "{err}");
+
+        // Unresponsive thread skips readback rather than false-failing.
+        assert!(verify_typed(&snap, "secret", &mut || Some("kept".into()), &mut || false, &mut |_| {}).is_ok());
+
+        // Late delivery after several polls succeeds.
+        let mut polls = 0usize;
+        let ok = verify_typed(
+            &snap,
+            "late",
+            &mut || {
+                polls += 1;
+                Some(if polls >= 5 { "keptlate".into() } else { "kept".into() })
+            },
+            &mut || true,
+            &mut |_| {},
+        );
+        assert!(ok.is_ok(), "{ok:?}");
     }
 
     /// A modifier is a modifier under every name the brain accepts for it: a

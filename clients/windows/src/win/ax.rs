@@ -19,7 +19,7 @@ use freefall_client_core::backend::{Accessibility, AxAction, Focus};
 use freefall_client_core::offthread::{LIMIT, NOT_ANSWERING, Permit};
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VariantClear};
 use windows::Win32::UI::Accessibility::{
@@ -36,11 +36,14 @@ use windows::Win32::UI::Accessibility::{
     UIA_TreeControlTypeId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GetForegroundWindow, GetWindow, GetWindowRect, IsHungAppWindow,
+    GW_OWNER, GetForegroundWindow, GetWindow, GetWindowRect, IsHungAppWindow, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETTEXTLENGTH,
 };
 use windows::core::{BSTR, Interface};
 
+use super::input::BackgroundReadback;
 use super::probe;
+use crate::background::{self, Msg};
 use crate::uia::{self, FocusNode, Patterns, UiaAct, UiaElement, property};
 use crate::winlist;
 
@@ -551,6 +554,16 @@ impl Accessibility for WinAx {
         let act = uia::plan_act(&e, action, current.as_deref(), self.background)?;
         // The user may have stopped while the reads above waited for the app (#1782).
         self.permit.take()?;
+        // Background: text for a classic edit control goes to the control's
+        // own window as messages, which leave the foreground alone; SetValue
+        // would bring the app to the front (#747, #1668).
+        if self.background
+            && let (UiaAct::SetValue(_), AxAction::Insert(text)) = (&act, action)
+            && let Some(h) = edit_window(&live, target)
+        {
+            type_into(&self.uia, h, target, text)?;
+            return Ok("ax-insert");
+        }
         // SAFETY: pattern calls on a live element of the bound target.
         unsafe {
             match &act {
@@ -656,6 +669,66 @@ fn rect_to_array(r: RECT) -> [f64; 4] {
 fn screen_rect(e: &IUIAutomationElement) -> Option<[f64; 4]> {
     // SAFETY: live read of an element's bounds only (never a value).
     unsafe { e.CurrentBoundingRectangle() }.ok().map(rect_to_array)
+}
+
+/// The element's own window, when it is a classic edit control of the target.
+fn edit_window(e: &IUIAutomationElement, target: TargetBinding) -> Option<HWND> {
+    // SAFETY: a property read on a live element; 0 means no window of its own.
+    let h = unsafe { e.CurrentNativeWindowHandle() }.ok()?;
+    (!h.0.is_null() && probe::pid_of(h) == target.pid && winlist::is_text_control_class(&probe::class_name(h)))
+        .then_some(h)
+}
+
+/// One message, sent and waited for (so the text is in before the next
+/// command runs), with a bound in case the app hangs.
+fn send(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<usize, String> {
+    let mut out = 0usize;
+    // SAFETY: plain values to a window of the target, checked by the caller;
+    // no pointers are passed.
+    let r = unsafe {
+        SendMessageTimeoutW(
+            h,
+            msg,
+            WPARAM(wparam),
+            LPARAM(lparam),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut out),
+        )
+    };
+    if r.0 == 0 {
+        return Err("uia: the text field did not answer".into());
+    }
+    Ok(out)
+}
+
+/// Appends `text`, as SetValue would: caret to the end, then the messages of
+/// `background::sent_text`. The field is read back once the first plain
+/// characters are in (`BackgroundReadback`), and a field that did not change
+/// fails with `type_not_delivered` before the rest is sent.
+fn type_into(uia: &IUIAutomation, h: HWND, target: TargetBinding, text: &str) -> Result<(), String> {
+    const EM_SETSEL: u32 = 0x00B1;
+    let send_text = |text: &str| -> Result<(), String> {
+        for m in background::sent_text(text) {
+            match m {
+                Msg::Char { unit } => send(h, background::WM_CHAR, unit as usize, 1)?,
+                Msg::Key { msg, vk } => send(h, msg, vk as usize, background::key_lparam(msg, 0, false))?,
+                _ => return Err("bad_command: element text has no such key".into()),
+            };
+        }
+        Ok(())
+    };
+    let end = send(h, WM_GETTEXTLENGTH, 0, 0)?;
+    send(h, EM_SETSEL, end, end as isize)?;
+    let Some((checked, rest)) = background::split_for_readback(text) else {
+        return send_text(text);
+    };
+    let before = BackgroundReadback::begin(uia, h, target).map(BackgroundReadback::at_end);
+    send_text(checked)?;
+    if let Some(before) = before {
+        before.verify(uia, target, checked)?;
+    }
+    send_text(rest)
 }
 
 impl WinAx {
