@@ -31,7 +31,7 @@ from ..platforms import resolve_platform
 from ..redact import redact
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
-from .resolve import Found, Resolver
+from .resolve import Ambiguous, Found, Resolver
 
 
 _DEFAULT_TURN = "Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates."
@@ -714,17 +714,22 @@ class LiveAgent:
         ), note
 
     async def _events(self) -> None:
-        async for ev in self.backend.events():
-            try:
-                await self._on_event(ev)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
-            if ev.kind == "closed" or self.closed:
-                if self.s.live is self and not self.closed:
-                    await self.s.live_stop(disconnected=True)
-                return
+        try:
+            async for ev in self.backend.events():
+                try:
+                    await self._on_event(ev)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.metrics.errors.append(f"{type(exc).__name__}: {exc}"[:200])
+                if ev.kind == "closed" or self.closed:
+                    break
+        except Exception as exc:
+            # The stream itself failed, without a closed event.
+            self.metrics.errors.append(f"events: {type(exc).__name__}: {exc}"[:200])
+        # However the stream ended, no reply or tool call can arrive any more.
+        if self.s.live is self and not self.closed:
+            await self.s.live_stop(disconnected=True)
 
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
@@ -842,6 +847,8 @@ class LiveAgent:
 
     async def tool_find(self, target: str = "") -> dict:
         f = await self.resolver.find(target, wait_s=0.6)
+        if isinstance(f, Ambiguous):
+            return {"ok": False, "found": False, "error": f.message}
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -858,6 +865,8 @@ class LiveAgent:
         m_verb = _VERB.match(line)
         verb = VERB_ALIASES.get(m_verb.group(1).lower(), m_verb.group(1).lower()) if m_verb else ""
         resolved = line
+        matched: list[str] = []
+        self._last_resolved_targets = matched
         if verb in REF_VERBS and REF.search(resolved):
             parts: list[str] = []
             pos = 0
@@ -869,6 +878,8 @@ class LiveAgent:
                 desc = m.group(1) or m.group(2)
                 if desc:
                     f = await self.resolver.find(desc)
+                    if isinstance(f, Ambiguous):
+                        return None, f.message
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
@@ -876,6 +887,7 @@ class LiveAgent:
                     f = self.refs.get(m.group(3))
                     if f is None:
                         return None, f"unknown ref {m.group(3)}"
+                matched.append(f"{f.label} ({f.x},{f.y})")
                 parts.append(f"{f.x} {f.y}")
                 pos = m.end()
             parts.append(resolved[pos:])
@@ -885,7 +897,12 @@ class LiveAgent:
         if isinstance(p, Rejected):
             return None, f"bad line {line!r}: {p.reason}"
         if p is None:
-            return None, f"not a command: {line!r}"
+            hint = (
+                ' (use @"description", a find ref like @t1, or open "App Name" to focus an app)'
+                if re.search(r"@\d", line)
+                else ""
+            )
+            return None, f"not a command: {line!r}{hint}"
         if p.verb in POINTER:
             pts = (
                 [(p.args["x1"], p.args["y1"]), (p.args["x2"], p.args["y2"])]
@@ -897,7 +914,10 @@ class LiveAgent:
                     abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX for f in self.refs.values()
                 )
                 if not near:
-                    return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
+                    return (
+                        None,
+                        f'{line!r}: use @"description", a find ref like @t1, or open "App Name" to focus an app — not raw coordinates',
+                    )
         return resolved, None
 
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
@@ -912,6 +932,7 @@ class LiveAgent:
             return {"ok": False, "done": [], "error": f"act accepts at most {ACT_LINE_LIMIT} lines. No lines ran."}
         batch = tuple(lines)  # the checked batch, unchanged across awaits
         done: list[str] = []
+        targets: list[str] = []
         denials = self.denials
         async with self.act_lock:
             if self.denials != denials:
@@ -927,9 +948,13 @@ class LiveAgent:
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
                 for line in batch:
+                    if getattr(self, "closed", False):
+                        return {"ok": False, "done": done, "error": "stopped: Live is off"}
+                    self._last_resolved_targets = []
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    targets.extend(self._last_resolved_targets)
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -937,8 +962,14 @@ class LiveAgent:
                     if act_failed(status):
                         if act_denied(status):
                             self.denials += 1
-                        return {"ok": False, "done": done, "error": status}
-        return {"ok": True, "done": done}
+                        res: dict[str, Any] = {"ok": False, "done": done, "error": status}
+                        if targets:
+                            res["targets"] = targets
+                        return res
+        res = {"ok": True, "done": done}
+        if targets:
+            res["targets"] = targets
+        return res
 
     async def tool_draw(self, lines: list[str] | str = ()) -> dict:
         """Draw lines only (draw.py), through the same path as act: the brain's
@@ -954,6 +985,8 @@ class LiveAgent:
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
                 f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                if isinstance(f, Ambiguous):
+                    return {"ok": False, "error": f.message}
                 if f is None:
                     return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
                 if desc:

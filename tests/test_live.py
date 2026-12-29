@@ -63,6 +63,85 @@ def test_match_ax_targets_and_ordinals():
     assert get("send button") is None
 
 
+def test_match_ax_avoids_reverse_prefix_url_bar_and_uses_spatial_hints():
+    wiki = [
+        {
+            "id": "url-bar",
+            "role": "AXTextField",
+            "title": "Address and search bar",
+            "value": "en.wikipedia.org/wiki/Reno,_Nevada",
+            "x": 150,
+            "y": 55,
+            "w": 600,
+            "h": 24,
+        },
+        {
+            "id": "mouse-link",
+            "role": "AXLink",
+            "title": 'Engelbart\'s first "mouse"',
+            "x": 110,
+            "y": 260,
+            "w": 120,
+            "h": 20,
+        },
+        {
+            "id": "left-handed-link",
+            "role": "AXLink",
+            "title": "Left-handed use",
+            "x": 110,
+            "y": 280,
+            "w": 120,
+            "h": 20,
+        },
+        {
+            "id": "top-link",
+            "role": "AXLink",
+            "title": "(Top)",
+            "x": 110,
+            "y": 170,
+            "w": 60,
+            "h": 20,
+        },
+        {
+            "id": "mousepads-body",
+            "role": "AXLink",
+            "title": "Mousepads",
+            "x": 520,
+            "y": 420,
+            "w": 90,
+            "h": 20,
+        },
+        {
+            "id": "mousepads-sidebar",
+            "role": "AXLink",
+            "title": "Mousepads",
+            "x": 110,
+            "y": 589,
+            "w": 90,
+            "h": 20,
+        },
+        {
+            "id": "reno-link",
+            "role": "AXLink",
+            "title": "Reno, Nevada",
+            "x": 420,
+            "y": 480,
+            "w": 110,
+            "h": 20,
+        },
+    ]
+    get = lambda t: (match_ax(t, wiki) or ({},))[0].get("id")  # noqa: E731
+    # "mouse" must not reverse-prefix match "Mousepads".
+    assert get("Mousepads") in ("mousepads-body", "mousepads-sidebar")
+    assert get("Mousepads") != "mouse-link"
+    # Spatial hints ("left sidebar") disambiguate sidebar vs body and don't let "Left-handed" win.
+    assert get("Mousepads link in left sidebar") == "mousepads-sidebar"
+    # Title match beats value-only URL bar match.
+    assert get("Reno, Nevada") == "reno-link"
+    # Literal spatial label "(Top)" still matches when it is the only content word.
+    assert get("(Top)") == "top-link"
+
+
 def test_voiced_and_resample():
     assert voiced(tone(0.04)) and not voiced(silence(0.04))
     out = resample_pcm16(tone(0.1), 24000, 16000)
@@ -587,6 +666,35 @@ def test_late_disconnect_cleanup_does_not_turn_off_replacement():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("fails", [True, False], ids=["raises", "just-ends"])
+def test_live_event_stream_failure_closes_session_and_allows_restart(monkeypatch, fails):
+    async def broken_events(self):
+        for event in ():
+            yield event
+        if fails:
+            raise OSError("socket closed before the next event")
+
+    async def run():
+        s, _ = local_session()
+        s.emit = AsyncMock()
+        with monkeypatch.context() as patch:
+            patch.setattr(FakeLiveBackend, "events", broken_events)
+            await s.live_start()
+            old = s.live
+            await asyncio.wait({old.loops[0]}, timeout=2)
+        try:
+            assert s.live is None
+            assert all(task.done() for task in old.loops)
+            assert s.emit.await_args.kwargs["error"] == "live session closed"
+            assert any("OSError" in error for error in old.metrics.errors) is fails
+            await s.live_start()
+            assert s.live is not None and s.live is not old
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
 def test_live_agent_end_to_end_with_fake_backend():
     async def run():
         s, seen = local_session()
@@ -704,18 +812,21 @@ def test_act_rejects_raw_coordinates_and_unknown_refs():
         await s.live_start()
         a = s.live
         raw = await a.tool_act(["click 100 100"])
+        at_coord = await a.tool_act(["click @45,248"])
         ref = await a.tool_act(["click @t9"])
         found = await a.tool_find("Search button")
         by_ref = await a.tool_act([f"click @{found['ref']}"])
         near = await a.tool_act(["click 1200 567"])  # within 16 px of a find result
         await s.live_stop()
-        return raw, ref, found, by_ref, near
+        return raw, at_coord, ref, found, by_ref, near
 
-    raw, ref, found, by_ref, near = asyncio.run(run())
-    assert not raw["ok"] and "raw coordinates" in raw["error"]
+    raw, at_coord, ref, found, by_ref, near = asyncio.run(run())
+    assert not raw["ok"] and "raw coordinates" in raw["error"] and 'open "App Name"' in raw["error"]
+    assert not at_coord["ok"] and "not a command" in at_coord["error"] and 'open "App Name"' in at_coord["error"]
     assert not ref["ok"] and "unknown ref" in ref["error"]
     assert found["found"] and found["via"] == "ax"
-    assert by_ref["ok"] and near["ok"]
+    assert by_ref["ok"] and by_ref["targets"] and "Search" in by_ref["targets"][0]
+    assert near["ok"]
 
 
 def test_draw_tool_draws_at_found_targets_and_never_acts():
