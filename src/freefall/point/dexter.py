@@ -219,6 +219,7 @@ class DexterPointer:
     async def _open(self):
         if self._connect is not None:
             return await self._connect(self.url)
+        from ..config import ws_proxy
         from websockets.asyncio.client import connect
 
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else None
@@ -228,7 +229,7 @@ class DexterPointer:
             compression=None,
             max_size=1 << 20,
             open_timeout=OPEN_TIMEOUT_S,
-            proxy=None,
+            proxy=ws_proxy(self.url),
         )
 
     @staticmethod

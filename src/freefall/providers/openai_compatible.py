@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import AsyncIterator, Sequence
+from typing import Any, AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
@@ -48,6 +48,33 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         "temperature": 0.2,
         "stream_options": {"include_usage": True},
     }
+
+
+def stream_error_text(err: Any, limit: int = 200) -> str:
+    """Scrubbed error text for a Chat Completions SSE `error` payload."""
+    if isinstance(err, dict):
+        raw = err.get("message")
+        if isinstance(raw, str) and raw.strip():
+            msg = raw
+        else:
+            label = next(
+                (
+                    text
+                    for k in ("code", "type")
+                    if (v := err.get(k)) is not None
+                    and not isinstance(v, (bool, dict, list))
+                    and (text := str(v).strip())
+                ),
+                "",
+            )
+            if raw is not None and not isinstance(raw, str):
+                detail = str(raw)
+                msg = f"{label} ({detail})" if label and label not in detail else detail
+            else:
+                msg = label or (raw if isinstance(raw, str) else str(err))
+    else:
+        msg = str(err)
+    return redact_provider_text(msg)[:limit]
 
 
 def _normalize_http_base_url(base_url: str) -> str:
@@ -235,9 +262,8 @@ class OpenAICompatibleProvider:
                 ):
                     if "error" in ev:
                         err = ev["error"]
-                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
                         raise ProviderError(
-                            f"{self.vendor} error: {redact_provider_text(msg)[:200]}",
+                            f"{self.vendor} error: {stream_error_text(err)}",
                             status=stream_status(err.get("code") if isinstance(err, dict) else None),
                         )
                     for choice in ev.get("choices") or []:

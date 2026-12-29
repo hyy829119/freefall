@@ -20,7 +20,7 @@ import sys
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ARK_SEED = "ark:doubao-seed-2-2-turbo-261215"
@@ -210,11 +210,63 @@ def qwen_realtime_base_url(base_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
-def ws_proxy(url: str) -> bool | None:
+def _normalize_ws_proxy(scheme: str, proxy: str) -> str:
+    """Rewrite system proxy spellings websockets rejects into ones it accepts."""
+    head, sep, rest = proxy.partition("://")
+    if not sep:
+        return f"socks5h://{proxy}" if scheme == "socks" and not proxy.startswith("/") else proxy
+    proto = head.lower()
+    if proto == "socks" or (scheme == "socks" and proto == "http"):
+        return f"socks5h://{rest}"
+    return proxy
+
+
+def ws_proxy(url: str) -> str | Literal[True] | None:
     """`proxy=` for websockets' connect: None (direct) for a loopback host, so
     a local server never sends its key and frames through a proxy (as the
-    httpx clients and dexter do); True (the system proxy) otherwise."""
-    return None if _is_loopback(urlsplit(url).hostname) else True
+    httpx clients and dexter do); otherwise the system proxy, rewriting
+    Windows' `socks://` scheme to `socks5h://` (matching macOS SOCKS in
+    websockets) and honoring `ALL_PROXY` as a fallback."""
+    parts = urlsplit(url)
+    host = parts.hostname
+    if _is_loopback(host):
+        return None
+    if not host:
+        return True
+    secure = parts.scheme.lower() in ("wss", "https")
+    try:
+        port = parts.port or (443 if secure else 80)
+    except ValueError:
+        return True
+
+    # Lazy import: config loads at `freefall serve` startup, before any remote
+    # WebSocket opens, so avoid importing urllib.request on the cold path.
+    import urllib.request
+
+    try:
+        bypass_host = host if host.isascii() else host.encode("idna").decode("ascii")
+    except UnicodeError:
+        bypass_host = host
+    if urllib.request.proxy_bypass(f"{bypass_host}:{port}"):
+        return True
+
+    proxies = urllib.request.getproxies()
+    schemes = ("wss", "socks", "https", "all") if secure else ("ws", "socks", "https", "http", "all")
+    skipped_blank = False
+    for scheme in schemes:
+        raw = proxies.get(scheme)
+        if raw is None:
+            continue
+        proxy = raw.strip()
+        if not proxy:
+            skipped_blank = True
+            continue
+        resolved = _normalize_ws_proxy(scheme, proxy)
+        websockets_resolved = "socks5h://" + raw[7:] if scheme == "socks" and raw.startswith("http://") else raw
+        if scheme != "all" and not skipped_blank and resolved == websockets_resolved:
+            return True
+        return resolved
+    return None if skipped_blank else True
 
 
 MAX_BASE_URL_CHARS = 512

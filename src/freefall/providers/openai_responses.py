@@ -8,6 +8,7 @@ from dataclasses import asdict
 
 import httpx
 
+from . import _http
 from ._http import _parse_retry_after, _safe_error_text, client
 from .base import Frame, Message, ProviderError, StreamTiming
 
@@ -109,13 +110,13 @@ class OpenAIResponses:
                 body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
             if effort and not self._drop_reasoning:
                 body["reasoning"] = {"effort": effort}
+            c = client(self.base_url)
             try:
-                async with client(self.base_url).stream(
+                async with c.stream(
                     "POST",
                     f"{self.base_url}/responses",
                     headers={"Authorization": f"Bearer {key}"},
                     json=body,
-                    timeout=60,
                 ) as response:
                     self.timing.mark_headers()
                     host = httpx.URL(self.base_url).host
@@ -181,6 +182,8 @@ class OpenAIResponses:
                         raise ProviderError(f"{host} sent no stream events (reply type {kind})")
                     raise ProviderError("Responses stream ended prematurely")
             except httpx.HTTPError as exc:
+                if isinstance(exc, _http.DEAD_CONNECTION):
+                    await _http.retire(c)
                 raise ProviderError(f"OpenAI Responses: {type(exc).__name__}") from exc
 
 

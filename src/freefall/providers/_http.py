@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import math
+import re
 import time
+import weakref
 from typing import Any, AsyncIterator
 
 import httpx
 
 from ..config import _is_loopback
 from ..redact import redact_provider_text
+from ..system_proxy import async_client
 from .base import ProviderError, StreamTiming
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+LOCAL_TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=10.0)
+LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 USER_AGENT = "freefall/0.1"
 # One SSE event is buffered until the blank line that ends it. A server that
 # opens an event and never ends it would otherwise grow this process's memory
@@ -47,21 +53,93 @@ def _origin(url: str) -> str:
     return f"{target.scheme}://{target.netloc.decode('ascii')}"
 
 
+def timeout_for(base_url: str) -> httpx.Timeout:
+    return LOCAL_TIMEOUT if base_url and _is_loopback(httpx.URL(base_url).host) else DEFAULT_TIMEOUT
+
+
 def client(base_url: str = "") -> httpx.AsyncClient:
     """One pooled client per base URL and event loop so TLS sessions are reused."""
     loop = asyncio.get_running_loop()
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
-        c = httpx.AsyncClient(
-            timeout=DEFAULT_TIMEOUT,
-            headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
-        )
+        options = dict(timeout=timeout_for(base_url), headers={"user-agent": USER_AGENT}, limits=LIMITS)
+        if _is_loopback(httpx.URL(base_url).host):
+            c = httpx.AsyncClient(trust_env=False, **options)
+        else:
+            c = async_client(**options)
+        _count_calls(c)
         _clients[base_url] = (loop, c)
     else:
         c = entry[1]
     return c
+
+
+# How a call ends on a connection that died without a word. A failed connect
+# is not here: it was already a new connection, so the pool is not to blame.
+DEAD_CONNECTION = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError)
+
+# client -> the calls running on it, so that a retired one is closed after the last.
+_running: weakref.WeakKeyDictionary[httpx.AsyncClient, int] = weakref.WeakKeyDictionary()
+
+
+class _Body(httpx.AsyncByteStream):
+    """A streamed reply's body; closing it ends the call."""
+
+    def __init__(self, body: Any, c: httpx.AsyncClient):
+        self.body, self.client = body, c
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self.body.__aiter__()
+
+    async def aclose(self) -> None:
+        try:
+            await self.body.aclose()
+        finally:
+            await _ended(self.client)
+
+
+def _count_calls(c: httpx.AsyncClient) -> None:
+    """Every httpx call goes through `send`; a streamed one runs until its body is closed."""
+    ref = weakref.ref(c)  # not `c`: a dropped client is freed at once, without a cycle
+
+    async def counted(request: httpx.Request, **kw: Any) -> httpx.Response:
+        c = ref()
+        assert c is not None  # its caller holds it
+        _running[c] = _running.get(c, 0) + 1
+        try:
+            resp = await type(c).send(c, request, **kw)
+        except BaseException:
+            await _ended(c)
+            raise
+        if resp.is_closed:
+            await _ended(c)
+        else:
+            resp.stream = _Body(resp.stream, c)
+        return resp
+
+    c.send = counted  # type: ignore[method-assign]
+
+
+async def _ended(c: httpx.AsyncClient) -> None:
+    _running[c] -= 1
+    await _close_if_unused(c)
+
+
+async def _close_if_unused(c: httpx.AsyncClient) -> None:
+    if not _running.get(c) and all(known is not c for _, known in _clients.values()):
+        with contextlib.suppress(Exception):  # never in place of the call's own reply or error
+            await c.aclose()
+
+
+async def retire(c: httpx.AsyncClient) -> None:
+    """After DEAD_CONNECTION on `c`: the next call gets a new client. A
+    network change or sleep kills every pooled connection without a word, and
+    each one taken from the pool would cost another full read timeout. Calls
+    still running on `c` go on; it is closed when the last one ends."""
+    for key in [k for k, (_, known) in _clients.items() if known is c]:
+        del _clients[key]
+    await _close_if_unused(c)
 
 
 async def preconnect(base_url: str) -> None:
@@ -140,25 +218,72 @@ async def _sse_data(resp: httpx.Response, timing: StreamTiming | None = None) ->
     """Mark event boundaries with None, including a missing final blank line."""
     first_line = True
     done = False
+    in_event = False
     lines = resp.aiter_lines()
     async for line in lines:
         if first_line:
             line = line.removeprefix("\ufeff")
             first_line = False
         if not line:
+            in_event = False
             yield None
         elif line.startswith("data:"):
-            data = line[5:].strip()
-            if data == "[DONE]":
+            # SSE strips at most one space after `data:`; keep indentation,
+            # trailing spaces and blank lines inside a multi-line event.
+            data = line[5:].removeprefix(" ")
+            stripped = data.strip()
+            if not stripped:
+                if in_event:
+                    yield data
+                continue
+            if stripped == "[DONE]":
                 done = True
+                in_event = False
+                yield None
                 await read_to_end(lines, resp.url)
                 break
-            if data:
-                yield data
+            in_event = True
+            yield data
     yield None
     # After the last event: it may still bring the stop reason (#1970).
     if done and timing:
         timing.mark_end()
+
+
+_UNPARSED = object()
+_PARTIAL_NUM = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d*)?(?:[eE][+-]?\d*)?$")
+_NUM_TAILS = ("-", ".", "e", "E", "e+", "e-", "E+", "E-")
+
+
+def _incomplete_json_object(raw: str, exc: json.JSONDecodeError) -> bool:
+    """True when `raw` is a truncated JSON object prefix that later `data:` lines can finish."""
+    if not raw.lstrip().startswith("{"):
+        return False
+    if exc.pos == len(raw) or exc.msg.startswith("Unterminated string"):
+        return True
+    tail = raw[exc.pos :]
+    return (
+        any(kw.startswith(tail) for kw in ("true", "false", "null"))
+        or tail in _NUM_TAILS
+        or bool(_PARTIAL_NUM.match(tail))
+    )
+
+
+def _parse_sse_lines(parts: list[str]) -> tuple[Any, bool]:
+    """(parsed JSON value or _UNPARSED, whether more `data:` lines could complete an object)."""
+    joined_nl = "\n".join(parts)
+    try:
+        return json.loads(joined_nl, strict=len(parts) == 1), False
+    except json.JSONDecodeError as exc_nl:
+        can_continue = _incomplete_json_object(joined_nl, exc_nl)
+    if len(parts) > 1:
+        # Some proxies wrap a long single-line JSON event across `data:` lines mid-token.
+        joined_cat = "".join(parts)
+        try:
+            return json.loads(joined_cat), False
+        except json.JSONDecodeError as exc_cat:
+            can_continue = can_continue or _incomplete_json_object(joined_cat, exc_cat)
+    return _UNPARSED, can_continue
 
 
 async def sse_json(
@@ -171,7 +296,12 @@ async def sse_json(
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
+    try:
+        resp = await c.send(c.build_request("POST", url, headers=headers, json=payload), stream=True)
+    except DEAD_CONNECTION:
+        await retire(c)
+        raise
+    try:
         if timing:
             timing.mark_headers()
         if resp.status_code >= 400:
@@ -183,45 +313,68 @@ async def sse_json(
             )
         pending: list[str] = []
         pending_bytes = 0
+        event_bytes = 0
 
-        def buffer(fragment: str) -> None:
-            """Hold one more line of an event that has not ended yet.
-
-            The count is UTF-8 bytes, not characters: one character can be four
-            bytes, and the cap exists to bound what this process holds, so the
-            first fragment counts too (a single line can be the whole event).
-            """
-            nonlocal pending_bytes
-            pending.append(fragment)
-            pending_bytes += len(fragment.encode("utf-8", "surrogatepass")) + 1  # + its newline
-            if pending_bytes > MAX_EVENT_BYTES:
+        def check_size(fragment: str) -> int:
+            """UTF-8 byte length of `fragment` plus its newline; refuse past MAX_EVENT_BYTES."""
+            size = len(fragment.encode("utf-8", "surrogatepass")) + 1
+            if max(pending_bytes, event_bytes) + size > MAX_EVENT_BYTES:
                 raise ProviderError(
                     f"{httpx.URL(url).host}: one streamed event passed "
                     f"{MAX_EVENT_BYTES // 2**20} MB without ending, so the stream was refused"
                 )
+            return size
+
+        def buffer(fragment: str) -> None:
+            nonlocal pending_bytes, event_bytes
+            size = check_size(fragment)
+            pending_bytes += size
+            event_bytes += size
+            pending.append(fragment)
 
         async for data in _sse_data(resp, timing):
             if data is None:
-                if not pending:
-                    continue
-                raw = "\n".join(pending)
                 pending.clear()
                 pending_bytes = 0
-            elif pending:
-                buffer(data)
+                event_bytes = 0
                 continue
+            if pending:
+                check_size(data)
+                candidate = [*pending, data]
             else:
-                # Some compatible servers omit separators between complete objects.
-                raw = data
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                # Only an incomplete first line can continue after a newline.
-                if data is not None and exc.pos == len(raw):
+                candidate = [data]
+            event, can_continue = _parse_sse_lines(candidate)
+            if event is _UNPARSED:
+                if can_continue:
                     buffer(data)
-                continue
+                    continue
+                if not pending:
+                    event_bytes += check_size(data)
+                    continue
+                # An unseparated broken fragment may have ended before a new object started.
+                event, can_continue = _parse_sse_lines([data])
+                if event is _UNPARSED:
+                    if can_continue:
+                        pending.clear()
+                        pending_bytes = 0
+                        buffer(data)
+                    else:
+                        event_bytes += check_size(data)
+                    continue
+                pending.clear()
+                pending_bytes = 0
+                event_bytes = 0
+            else:
+                pending.clear()
+                pending_bytes = 0
+                event_bytes = 0
             if isinstance(event, dict):
                 yield event
+    except DEAD_CONNECTION:
+        await retire(c)
+        raise
+    finally:
+        await resp.aclose()
 
 
 def _parse_retry_after(value: str | None) -> float | None:

@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from contextlib import aclosing
+from functools import partial
 from pathlib import Path
 from typing import TextIO
 
@@ -263,6 +264,10 @@ def _local_server_status(r, url: str) -> str:
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     import httpx
 
+    from .redact import redact
+    from .system_proxy import async_client
+
+    remote_client = partial(httpx.AsyncClient, transport=transport) if transport else async_client
     out = []
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     # Keep connect fast (0.5 s) so closed ports do not stall doctor, while allowing
@@ -270,7 +275,7 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
     probe_timeout = httpx.Timeout(5.0, connect=0.5)
     async with (
         httpx.AsyncClient(timeout=probe_timeout, trust_env=False, transport=transport) as local_c,
-        httpx.AsyncClient(timeout=probe_timeout, transport=transport) as remote_c,
+        remote_client(timeout=probe_timeout) as remote_c,
     ):
         # Probe the well-known local servers AND the configured provider's
         # server: an oMLX/LM Studio box on a custom port (e.g. :8095) was
@@ -286,10 +291,15 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
             except ValueError as exc:
                 out.append((vendor, f"misconfigured: {exc}"))
                 continue
-            c = local_c if _is_loopback(url) else remote_c
+            loopback = _is_loopback(url)
+            c = local_c if loopback else remote_c
             try:
                 r = await c.get(f"{url}/models")
                 out.append((vendor, _local_server_status(r, url)))
+            except httpx.TransportError as exc:
+                # Not on this computer: the reason may be the proxy, which the message then names.
+                why = "" if loopback else f": {redact(str(exc))}"
+                out.append((vendor, f"not running ({url}){why}"))
             except Exception:
                 out.append((vendor, f"not running ({url})"))
     return out
@@ -813,6 +823,10 @@ def cmd_doctor(args) -> int:
         else:
             status = "missing (" + " | ".join(cfg.key_envs.get(vendor, [])) + ")"
         print(f"  {vendor:<18} {status}")
+    from .system_proxy import problems as proxy_problems
+
+    for line in proxy_problems():
+        print(f"\nProxy: {line} Model calls that need it will fail.")
     print("\nLocal OpenAI-compatible servers:")
     local = asyncio.run(_local_servers(cfg))
     for vendor, status in local:

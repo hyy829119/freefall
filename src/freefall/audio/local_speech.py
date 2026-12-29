@@ -794,8 +794,9 @@ def _raise_download_error(
         )
     if transport_errors:
         exc = transport_errors[-1]
+        proxy = f" {exc}" if "proxy in " in str(exc) else ""
         raise LocalSpeechError(
-            f"Download failed ({type(exc).__name__}). Check your connection and try again.{resume_note}"
+            f"Download failed ({type(exc).__name__}).{proxy} Check your connection and try again.{resume_note}"
         ) from exc
     if incomplete_transfers > 0:
         raise LocalSpeechError(
@@ -1101,8 +1102,10 @@ def install(
             high_water = clamped
             progress(clamped)
 
+    from ..system_proxy import sync_client
+
     bases = download_bases()
-    client = http or httpx.Client(
+    client = http or sync_client(
         follow_redirects=True,
         headers={"User-Agent": "freefall-speech-model/1.0"},
         event_hooks={"response": [_verify_download_redirect]},
