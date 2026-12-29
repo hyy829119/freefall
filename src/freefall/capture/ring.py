@@ -120,6 +120,49 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
+    async def wait_next_after(
+        self, seq: int, t: float, timeout: float, client_t: float | None, *, accepted: Frame | None = None
+    ) -> Frame | None:
+        """Wait for the newest post-input frame, including an unchanged heartbeat.
+
+        Rechecking an accepted frame can reuse its legacy grace interval.
+        """
+        loop = asyncio.get_running_loop()
+        grace: asyncio.TimerHandle | None = None
+        grace_elapsed = False
+
+        def wake() -> None:
+            nonlocal grace_elapsed
+            grace_elapsed = True
+            self.notify()
+
+        def ready(f: Frame) -> bool:
+            nonlocal grace
+            if f is not self._frames[-1] or f.seq <= seq or not shows_after(f, t, client_t):
+                return False
+            if (
+                client_t is None
+                or _finite_time(f.meta.get("captured")) is not None
+                or f.meta_received
+                or f.meta.get("meta_received")
+            ):
+                return True
+            if self._saw_meta:
+                return False
+            if f is accepted:
+                return True
+            # One grace interval for a legacy JPEG-only stream, even if a
+            # newer frame replaces this one before the timer fires.
+            if grace is None and timeout > 0:
+                grace = loop.call_later(META_GRACE_S, wake)
+            return grace_elapsed
+
+        try:
+            return await self.wait_for(ready, timeout)
+        finally:
+            if grace is not None:
+                grace.cancel()
+
     async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
 
