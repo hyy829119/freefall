@@ -1009,13 +1009,95 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def installed(spec: str) -> bool:
-    """Sizes only: the hashes were checked when the files were written."""
+# Parakeet detects these languages but accepts no forced language option (#3645).
+_PARAKEET_V3_LANGUAGES = frozenset("en es fr de bg hr cs da nl et fi el hu it lv lt mt pl pt ro sk sl sv ru uk".split())
+_QWEN_ASR_LANGUAGES = frozenset(
+    "zh yue en ja ko fr de es pt it ru ar vi th id tr hi nl pl sv cs ro hu el fi da no uk ms".split()
+)
+
+
+def _whisper_languages(spec: str) -> set[str]:
+    key = canonical_spec(spec)
+    tokens = json.loads((model_dir(key) / "added_tokens.json").read_text(encoding="utf-8"))
+    if not isinstance(tokens, dict):
+        raise ValueError("invalid Whisper token table")
+    return {t[2:-2] for t in tokens if re.fullmatch(r"<\|[a-z]{2,3}\|>", t)}
+
+
+def downloaded(exclude: str = "", *, language_hint: str = "") -> str | None:
+    """Prefer a ready local model covering the spoken language. Keep catalog
+    order on ties, on automatic detection and when no model matches (#3645)."""
+    from .stt import normalize_language
+
+    try:
+        code = normalize_language(language_hint)
+    except ValueError:
+        code = ""
+    skip = canonical_spec(exclude) if exclude else ""
+    first: str | None = None
+    for spec, model in MODELS.items():
+        if spec == skip or problem(spec) is not None:
+            continue
+        first = first or spec
+        if not code or code in model.languages:
+            return spec
+        if spec == "parakeet:v3" and code in _PARAKEET_V3_LANGUAGES:
+            return spec
+        if is_qwen_asr(spec) and code in _QWEN_ASR_LANGUAGES:
+            return spec
+        if model.kind == "whisper":
+            try:
+                if code in _whisper_languages(spec):
+                    return spec
+            except (OSError, ValueError):
+                continue
+    return first
+
+
+_FileState = tuple[tuple[Path, int, int, int, int], ...]
+
+
+def _file_state(spec: str) -> _FileState | None:
+    """Identify the installed files without rehashing weights on every utterance (#3475)."""
     key = canonical_spec(spec)
     folder = model_dir(key)
-    return all(
-        (folder / n).is_file() and (folder / n).stat().st_size == size for n, (_, size, _) in MODELS[key].files.items()
-    )
+    files: list[tuple[Path, int, int, int, int]] = []
+    for name, (_, size, _) in MODELS[key].files.items():
+        path = folder / name
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            return None
+        files.append((path, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(files)
+
+
+def installed(spec: str) -> bool:
+    """Sizes only: the hashes were checked when the files were written."""
+    return _file_state(spec) is not None
+
+
+def _mb_hint(size: int) -> str:
+    """Add a decimal estimate for large files alongside the exact byte count (#3472)."""
+    return f" ({size / 1_000_000:.1f} MB)" if size >= 1_000_000 else ""
+
+
+def _check_install_space(folder: Path, model: LocalModel) -> None:
+    """Reject a definite shortfall before copying or requesting the first file (#3472)."""
+    try:
+        free = shutil.disk_usage(folder).free
+        needed = sum(size for name, (_, size, _) in model.files.items() if not (folder / name).exists())
+    except OSError:
+        return
+    if free < needed:
+        shortfall = needed - free
+        raise LocalSpeechError(
+            f"Not enough disk space for the speech model. Missing files need {needed} bytes{_mb_hint(needed)}, "
+            f"{free} bytes{_mb_hint(free)} are free. Free at least {shortfall} more bytes{_mb_hint(shortfall)} "
+            "and try again."
+        )
 
 
 def partial_progress(spec: str) -> float:
@@ -1089,6 +1171,7 @@ def install(
         raise LocalSpeechError(f"Cannot create the speech model folder: {exc.strerror or exc}") from exc
     _cleanup_stale_parts(folder)
     _cleanup_obsolete_resumes(folder, model)
+    _check_install_space(folder, model)
     total = sum(size for _, size, _ in model.files.values())
     done = 0
     current_offset = 0
@@ -2192,6 +2275,7 @@ class Model:
 
 
 _model: Model | Qwen3ASRModelRunner | None = None
+_loaded_files: _FileState | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
@@ -2204,17 +2288,22 @@ def qwen_asr_on_cuda(spec: str) -> bool:
     return isinstance(loaded, Qwen3ASRModelRunner) and loaded.spec == key and loaded.is_cuda
 
 
+def _unload_locked() -> None:
+    global _model, _loaded_files
+    loaded, _model = _model, None
+    _loaded_files = None
+    if loaded is not None:
+        try:
+            loaded.close()
+        except Exception:
+            pass
+
+
 def unload() -> None:
     """Release the loaded local speech model and stop any worker process cleanly."""
-    global _model
     acquired = _lock.acquire(timeout=2.0)
     try:
-        loaded, _model = _model, None
-        if loaded is not None:
-            try:
-                loaded.close()
-            except Exception:
-                pass
+        _unload_locked()
     finally:
         if acquired:
             _lock.release()
@@ -2223,22 +2312,37 @@ def unload() -> None:
 atexit.register(unload)
 
 
+def _check_loaded_files(spec: str) -> None:
+    # An installer in another process can replace or delete files while loaded (#3475).
+    if _file_state(spec) != _loaded_files:
+        _unload_locked()
+        raise LocalSpeechError("Speech model changed. Try again.")
+
+
 def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "", context: str = "") -> str:
-    global _model
+    global _model, _loaded_files
     key = canonical_spec(spec)
     with _lock:
+        state = _file_state(key)
+        if _model is not None and _model.spec == key and state != _loaded_files:
+            _unload_locked()
         if _model is None or _model.spec != key:
             if why := problem(key):
                 raise LocalSpeechError(why)
-            if _model is not None:
-                _model.close()
-            _model = None  # free the other one first
+            if state is None:
+                raise LocalSpeechError("Speech model changed. Try again.")
+            _unload_locked()  # free the other one first
             _model = Qwen3ASRModelRunner(key) if is_qwen_asr(key) else Model(key)
+            _loaded_files = state
+            _check_loaded_files(key)
         if pcm is None:
             return ""
         if is_qwen_asr(key):
-            return _model.transcribe(pcm, rate, language_hint, context=context)
-        return _model.transcribe(pcm, rate, language_hint)
+            text = _model.transcribe(pcm, rate, language_hint, context=context)
+        else:
+            text = _model.transcribe(pcm, rate, language_hint)
+        _check_loaded_files(key)
+        return text
 
 
 def preload(spec: str, *, on_problem: Callable[[str], None] | None = None) -> None:

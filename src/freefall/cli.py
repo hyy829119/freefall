@@ -132,6 +132,44 @@ def _stt_has_valid_key(cfg: Config) -> bool:
 
 
 # ---------------------------------------------------------------------- doctor
+_MIC_QUERY_TIMEOUT_S = 5.0
+
+
+def _windows_mic_check() -> tuple[str, str]:
+    """Import sounddevice (initializing PortAudio) and verify 16 kHz mono PCM16 input (#2882)."""
+    try:
+        import sounddevice
+    except ImportError:
+        return "not checked", "--voice needs pip install 'freefall[voice]'"
+    except Exception:
+        return "unavailable", "--voice could not load PortAudio"
+
+    try:
+        sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16")
+    except TimeoutError:
+        raise
+    except Exception:
+        return "unavailable", "--voice needs a default input supporting 16 kHz mono PCM16"
+    return "ok", "--voice (default input supports 16 kHz mono PCM16)"
+
+
+def _call_with_timeout(fn, timeout_s: float) -> tuple[str, str]:
+    """Run a potentially blocking audio probe on a daemon thread with a hard deadline (#2882)."""
+    import threading
+    from concurrent.futures import Future
+
+    result: Future[tuple[str, str]] = Future()
+
+    def run() -> None:
+        try:
+            result.set_result(fn())
+        except BaseException as exc:  # noqa: BLE001 - handed back to caller
+            result.set_exception(exc)
+
+    threading.Thread(target=run, name="doctor-mic-query", daemon=True).start()
+    return result.result(timeout=timeout_s)
+
+
 def _perm_checks_windows() -> list[tuple[str, str, str]]:
     """Windows has no TCC-style permission prompts; report what applies."""
     rows = []
@@ -150,11 +188,14 @@ def _perm_checks_windows() -> list[tuple[str, str, str]]:
         )
     )
     try:
-        import sounddevice  # noqa: F401
-
-        rows.append(("Microphone", "ok", "--voice (optional extra installed)"))
-    except Exception:
-        rows.append(("Microphone", "not checked", "--voice needs pip install 'freefall[voice]'"))
+        status, hint = _call_with_timeout(_windows_mic_check, _MIC_QUERY_TIMEOUT_S)
+    except TimeoutError:
+        status = "unverified"
+        hint = (
+            f"--voice: the 16 kHz mono PCM16 check did not finish"
+            f" within {_MIC_QUERY_TIMEOUT_S:g} s (audio driver stuck?)"
+        )
+    rows.append(("Microphone", status, hint))
     return rows
 
 
@@ -244,7 +285,18 @@ def _is_loopback(url: str) -> bool:
         return False
 
 
-def _local_server_status(r, url: str) -> str:
+MODEL_NOT_LISTED = " (configured model not listed)"
+
+
+def _ollama_model_name(model: str) -> str:
+    """Normalize Ollama model tags: default `:latest` when omitted."""
+    parts = model.strip().split("/")
+    if ":" not in parts[-1]:
+        parts[-1] += ":latest"
+    return "/".join(parts)
+
+
+def _local_server_status(r, url: str, *, vendor: str = "", model: str = "") -> str:
     if r.status_code != 200:
         return f"HTTP {r.status_code} ({url})"
     try:
@@ -258,7 +310,16 @@ def _local_server_status(r, url: str) -> str:
         return f"reachable at {url} (0 models)"
     if not isinstance(data, list):
         return f"unexpected response ({url})"
-    return f"reachable at {url} ({len(data)} models)"
+    ids = [row["id"] for row in data if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()]
+    status = f"reachable at {url} ({len(ids)} models)"
+    if not model or not ids:
+        return status
+    if vendor == "ollama":
+        if not all(isinstance(item, dict) and isinstance(item.get("id"), str) for item in data):
+            return status
+        model = _ollama_model_name(model)
+        ids = [_ollama_model_name(name) for name in ids]
+    return status if model in ids else status + MODEL_NOT_LISTED
 
 
 async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
@@ -269,6 +330,10 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
 
     remote_client = partial(httpx.AsyncClient, transport=transport) if transport else async_client
     out = []
+    selected_vendor, selected_model = split_spec(cfg.provider)
+    tag = selected_model.rsplit("/", 1)[-1].partition(":")[2].lower()
+    if selected_vendor == "ollama" and (tag == "cloud" or tag.endswith("-cloud")):
+        selected_model = ""
     # Loopback servers skip HTTP(S)_PROXY: a proxy cannot reach this Mac's localhost.
     # Keep connect fast (0.5 s) so closed ports do not stall doctor, while allowing
     # up to 5 s to read large model catalogs (e.g. Ollama with hundreds of models, #1838).
@@ -282,9 +347,8 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
         # reachable yet doctor reported "no model reachable" because only
         # the three default ports were ever checked.
         vendors = ["ollama", "lmstudio", "vllm"]
-        cfg_vendor, _ = split_spec(cfg.provider)
-        if cfg_vendor not in vendors and cfg_vendor in LOCAL_SERVERS:
-            vendors.append(cfg_vendor)
+        if selected_vendor not in vendors and selected_vendor in LOCAL_SERVERS:
+            vendors.append(selected_vendor)
         for vendor in vendors:
             try:
                 url = cfg.base_url(vendor)
@@ -293,9 +357,16 @@ async def _local_servers(cfg: Config, transport=None) -> list[tuple[str, str]]:
                 continue
             loopback = _is_loopback(url)
             c = local_c if loopback else remote_c
+            model = selected_model if loopback and vendor == selected_vendor else ""
+            key = None
             try:
-                r = await c.get(f"{url}/models")
-                out.append((vendor, _local_server_status(r, url)))
+                key = cfg.api_key(vendor)
+            except ValueError:
+                pass
+            headers = {"authorization": f"Bearer {key}"} if key else None
+            try:
+                r = await c.get(f"{url}/models", headers=headers)
+                out.append((vendor, _local_server_status(r, url, vendor=vendor, model=model)))
             except httpx.TransportError as exc:
                 # Not on this computer: the reason may be the proxy, which the message then names.
                 why = "" if loopback else f": {redact(str(exc))}"
@@ -842,6 +913,8 @@ def cmd_doctor(args) -> int:
         how = "Freefall.app starts one by itself; by hand: freefall serve"
     print("Brain on 127.0.0.1:8765: " + ("running" if brain_up else f"not running ({how})"))
     failed_pings = []
+    selected = split_spec(cfg.provider)
+    selected_answered = False
     if args.ping:
         print("\nPing (tiny text requests, provider charges may apply):")
         specs = args.ping_spec or _ping_specs(cfg)
@@ -850,6 +923,8 @@ def cmd_doctor(args) -> int:
             print(f"  {spec:<40} {message}")
             if not ok:
                 failed_pings.append(spec)
+            elif split_spec(spec) == selected:
+                selected_answered = True
     point_line, point_fix = pointer_check(cfg)
     print(f"Pointer lane: {point_line}")
     for line in visibility_report(cfg, brain_up):
@@ -878,6 +953,23 @@ def cmd_doctor(args) -> int:
     fixes = doctor_fixes(perms, keys, up, cfg, _host_app(), selection)
     if failed_pings:
         fixes.append(f"Check the ping results above for {', '.join(failed_pings)}. Verify the model name and access.")
+    vendor, _ = selected
+    if dict(local).get(vendor, "").endswith(MODEL_NOT_LISTED):
+        server_name = LOCAL_SERVERS[vendor][0] if vendor in LOCAL_SERVERS else vendor
+        message = f"{server_name} did not list the configured model {cfg.provider}."
+        if vendor == "ollama":
+            fixes.append(
+                f"{message} Run ollama list to check the name and tag. Select a listed model or pull the one you want."
+            )
+        elif selected_answered:
+            print(f"\nNote: {message} It answered the text ping and may be an alias.")
+        elif cfg.provider in failed_pings:
+            fixes.append(f"{message} Its text ping failed. Check the exact ID or select a listed model.")
+        else:
+            fixes.append(
+                f"{message} Check the exact ID. To test a possible alias, run "
+                "freefall doctor --ping --ping-spec with the configured provider and model ID."
+            )
     if point_fix:
         fixes.append(point_fix)
     if voice_fix:

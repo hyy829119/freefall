@@ -20,6 +20,7 @@ from PIL import Image
 from .. import draw, instant
 from ..act.events import sync_held
 from ..app_notes import AppNotes
+from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, LocalURLError, MissingSTTKey, is_windows_speech, make_stt, voice_stays_local
@@ -804,7 +805,20 @@ class Session:
                     )
                     text = ""
                 else:
-                    text = await self.speech().transcribe(pcm, 24000)
+                    try:
+                        text = await self.speech().transcribe(pcm, 24000)
+                    except (AudioTooLong, SpeechSetting):
+                        raise
+                    except Exception:
+                        # Fall back to a downloaded local model matching the requested language (#3645).
+                        spec = await asyncio.to_thread(
+                            local_speech.downloaded,
+                            exclude=self.cfg.stt,
+                            language_hint=self.cfg.stt_language,
+                        )
+                        if spec is None:
+                            raise
+                        text = await make_stt(spec, self.cfg).transcribe(pcm, 24000)
             if self.live is not None or self._live_starting:
                 return
             # Drop noise tags, ASR silent-audio outro hallucinations, and decode loops
