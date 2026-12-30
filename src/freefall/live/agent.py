@@ -540,6 +540,18 @@ class LiveAgent:
             pass
 
     # ------------------------------------------------------------------- pumps
+    async def _send_failed(self, what: str, exc: Exception) -> None:
+        """End Live cleanly when an audio or screen pump send fails (#3180)."""
+        self.metrics.errors.append(f"{what}: {type(exc).__name__}: {redact(str(exc))[:200]}")
+        if self.s.live is not self:
+            return
+        reason = f"Live stopped: {what} could not be sent"
+        try:
+            await self.s.emit("live.state", on=False, provider=redact(self.backend.name), error=reason)
+        finally:
+            if self.s.live is self:
+                await self.s.live_stop(notify=False)
+
     async def _audio(self) -> None:
         while not self.closed:
             pcm = await self.audio_q.get()
@@ -548,7 +560,13 @@ class LiveAgent:
             self.metrics.audio_s += len(pcm) / 2 / 24000
             if voiced(pcm):
                 self.last_voice_t = self.s.clock.now()
-            await self.backend.send_audio(pcm, 24000)
+            try:
+                await self.backend.send_audio(pcm, 24000)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._send_failed("audio", exc)
+                return
 
     def frame_gap(self) -> float:
         """Seconds between frames right now (see __init__)."""
@@ -601,10 +619,16 @@ class LiveAgent:
                 self.metrics.frames_skipped += 1
                 continue
             send, note, screen, img = update
-            if send_screen is not None:
-                sent = await send_screen(f, img, self.frame_held)
-            else:
-                sent = await self.backend.send_frame(send, note)
+            try:
+                if send_screen is not None:
+                    sent = await send_screen(f, img, self.frame_held)
+                else:
+                    sent = await self.backend.send_frame(send, note)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._send_failed("screen", exc)
+                return
             if sent:
                 self.metrics.frames_sent += 1
                 if send_screen is None and send is not f:
@@ -1009,22 +1033,34 @@ class LiveAgent:
         )
         return {"ok": not failed, "done": out}
 
+    def _held_error(self) -> str:
+        msg = getattr(self.s, "held_message", None)
+        out = msg() if callable(msg) else None
+        return out if isinstance(out, str) else "held: screen frames are held"
+
     async def tool_check(self, question: str = "") -> dict:
-        if getattr(self.s, "frames_held", None) is not None:
-            return {"ok": False, "error": self.s.held_message()}
+        frame = self.s.ring.newest()
+        if getattr(self.s, "frames_held", None) is not None or (frame is not None and self.frame_held(frame)):
+            return {"ok": False, "error": self._held_error()}
         if self.act_lock.locked() or self.last_act_t is not None:
             # A backend can send act and check together. Wait for the action
-            # to finish without holding the action lock while the screen catches up.
+            # to finish without holding the action lock while the screen catches up,
+            # or wake immediately if a privacy hold starts (#3510).
             def ready(f: Frame) -> bool:
+                if getattr(self.s, "frames_held", None) is not None:
+                    return True
                 return not self.act_lock.locked() and (self.last_act_t is None or f.t > self.last_act_t + 0.15)
 
-            if await self.s.ring.wait_for(ready, timeout=1.2) is None:
+            waited = await self.s.ring.wait_for(ready, timeout=1.2)
+            frame = self.s.ring.newest()
+            if getattr(self.s, "frames_held", None) is not None or (frame is not None and self.frame_held(frame)):
+                return {"ok": False, "error": self._held_error()}
+            if waited is None:
                 return {"ok": False, "error": "no fresh screen frame after the action"}
-            if getattr(self.s, "frames_held", None) is not None:
-                return {"ok": False, "error": self.s.held_message()}
-        frame = self.s.ring.newest()
         if frame is None:
             return {"ok": False, "error": "no screen frame"}
+        if self.frame_held(frame):
+            return {"ok": False, "error": self._held_error()}
         q = Question(name="check", kind="predicate", instructions=question or "Is the task done?")
         async with asyncio.timeout(8):
             answers = await self.decider.decide([q], images=[frame])

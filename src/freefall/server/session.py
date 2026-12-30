@@ -450,6 +450,7 @@ class Session:
         # Accessibility access (client.state frames_held). Turns and Live
         # actions wait: the newest frame may be stale.
         self.frames_held: tuple[str, float] | None = None
+        self._frame_generation = 0
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -711,7 +712,7 @@ class Session:
                 h,
                 self.clock.now(),
                 changed=not prev or prev.jpeg != payload,
-                meta={"client_ts": ts, "display": self.display},
+                meta={"client_ts": ts, "display": self.display, "hold_generation": self._frame_generation},
             ),
             seq=seq,
         )
@@ -1071,7 +1072,7 @@ class Session:
                 # that app's elements and nothing else (PROTOCOL.md).
                 if not self.target_app or self.local:
                     raise ValueError("element tables need a client with a target app")
-                self.elements.receive(d)
+                self.elements.receive(d, ordered=True)
             case "task.activate" | "task.dismiss" | "task.finish":
                 key = int(d["task_id"])
                 if not self.tasks.get(key):
@@ -1416,13 +1417,25 @@ class Session:
         frames, absent once they flow again. Frames that arrived before now
         (brain time) may be stale."""
         if reason is None:
+            if self.frames_held is not None:
+                self._frame_generation += 1
             self.frames_held = None
+            self.ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
+        self.ring.notify()
+
+    def frame_hold(self, frame: Frame) -> bool:
+        """True while frames are held or `frame` predates the latest hold clear (#3510)."""
+        if self.frames_held is not None:
+            return True
+        return int(frame.meta.get("hold_generation", 0)) < self._frame_generation
 
     def held_message(self):
+        if self.frames_held is None:
+            return "held: waiting for a fresh screen frame after hold cleared"
         return f"held: the app is not sending the screen ({self.frames_held[0]}); wait until it does"
 
     @property

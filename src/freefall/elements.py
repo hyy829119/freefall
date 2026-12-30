@@ -214,9 +214,10 @@ class ElementStore:
         self._changed.set()
         self._replaced.set()
 
-    def receive(self, data: dict) -> None:
+    def receive(self, data: dict, *, ordered: bool = False) -> None:
         """An `ax.elements` payload: a full table, or `unchanged: true` saying
-        the table it names still holds for a newer frame."""
+        the table it names still holds for a newer frame. Ordered sessions
+        ignore delayed older updates until the store is explicitly cleared (#2676)."""
         if data.get("unchanged") is True:
             t, seq, frame = self.latest, data.get("frame_seq"), data.get("frame")
             if (
@@ -224,12 +225,16 @@ class ElementStore:
                 and data.get("table") == t.table
                 and _int(seq) is not None
                 and frame == [t.width, t.height]
+                and (not ordered or seq >= t.frame_seq)
             ):
                 t.frame_seq = max(t.frame_seq, seq)
                 self.received += 1
                 self._changed.set()
             return
-        self.put(parse_table(data))
+        table = parse_table(data)
+        if ordered and self.latest is not None and table.frame_seq < self.latest.frame_seq:
+            return
+        self.put(table)
 
     def clear(self) -> None:
         self.latest = None
