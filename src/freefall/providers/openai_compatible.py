@@ -12,7 +12,7 @@ from ..commands import model_space
 from ..config import DEFAULT_BASE_URLS, _is_loopback, check_base_url
 from ..redact import redact_provider_text
 from ._http import sse_json
-from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, stream_status
+from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, prompt_cache_key, stream_status
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -118,6 +118,10 @@ class OpenAICompatibleProvider:
         self.base_url = _normalize_http_base_url(base_url)
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
+        self.prompt_cache_key = prompt_cache_key()
+
+    def set_cache_key(self, seed: str | None) -> None:
+        self.prompt_cache_key = prompt_cache_key(seed)
 
     def headers(self) -> dict[str, str]:
         h = {"content-type": "application/json"}
@@ -284,13 +288,21 @@ class OpenAICompatibleProvider:
                         self.timing.input_tokens = usage.get("prompt_tokens")
                         self.timing.output_tokens = usage.get("completion_tokens")
                         prompt_details = usage.get("prompt_tokens_details")
-                        if isinstance(prompt_details, dict) and isinstance(prompt_details.get("cached_tokens"), int):
-                            self.timing.cached_tokens = prompt_details["cached_tokens"]
-                        elif isinstance(usage.get("prompt_cache_hit_tokens"), int):
-                            self.timing.cached_tokens = usage["prompt_cache_hit_tokens"]
+                        cached = prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None
+                        if cached is None:
+                            cached = usage.get("prompt_cache_hit_tokens")
+                        if cached is None:
+                            cached = usage.get("cache_read_input_tokens")
+                        if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                            self.timing.cached_tokens = cached
+                        created = usage.get("cache_creation_input_tokens")
+                        if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
+                            self.timing.cache_creation_tokens = created
                         details = usage.get("completion_tokens_details")
                         if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
-                            self.timing.reasoning_tokens = details["reasoning_tokens"]
+                            rt = details["reasoning_tokens"]
+                            if not isinstance(rt, bool) and rt >= 0:
+                                self.timing.reasoning_tokens = rt
                 self.timing.mark_done()
                 return
             except ProviderError as exc:

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from importlib.util import find_spec
 import json
 import math
 import re
@@ -63,7 +64,12 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
-        options = dict(timeout=timeout_for(base_url), headers={"user-agent": USER_AGENT}, limits=LIMITS)
+        options = dict(
+            timeout=timeout_for(base_url),
+            headers={"user-agent": USER_AGENT},
+            limits=LIMITS,
+            http2=find_spec("h2") is not None,
+        )
         if _is_loopback(httpx.URL(base_url).host):
             c = httpx.AsyncClient(trust_env=False, **options)
         else:

@@ -10,7 +10,7 @@ import httpx
 
 from . import _http
 from ._http import _parse_retry_after, _safe_error_text, client
-from .base import Frame, Message, ProviderError, StreamTiming
+from .base import Frame, Message, ProviderError, StreamTiming, prompt_cache_key
 
 # The reply is complete at response.completed. Its connection is kept for the
 # next turn only if the response is read to its end, which follows at once; a
@@ -54,6 +54,7 @@ class OpenAIResponses:
         api_key=None,
         base_url="https://api.openai.com/v1",
         reasoning_effort: str = "",
+        cache_key: str | None = None,
     ):
         self.model = model
         self.name = f"openai:{model}"
@@ -64,6 +65,10 @@ class OpenAIResponses:
         self.base_url = clean_base
         self.reasoning_effort = (reasoning_effort or "").strip()
         self._drop_reasoning = False
+        self.prompt_cache_key = prompt_cache_key(cache_key)
+
+    def set_cache_key(self, seed: str | None) -> None:
+        self.prompt_cache_key = prompt_cache_key(seed)
 
     @staticmethod
     def _is_reasoning_rejection(status: int, reason: str) -> bool:
@@ -105,6 +110,7 @@ class OpenAIResponses:
                 "stream": True,
                 "store": False,
                 "max_output_tokens": max_tokens,
+                "prompt_cache_key": self.prompt_cache_key,
             }
             if tools:
                 body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
@@ -168,6 +174,10 @@ class OpenAIResponses:
                             if isinstance(usage, dict):
                                 self.timing.input_tokens = usage.get("input_tokens")
                                 self.timing.output_tokens = usage.get("output_tokens")
+                                details = usage.get("input_tokens_details")
+                                cached = details.get("cached_tokens") if isinstance(details, dict) else None
+                                if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
+                                    self.timing.cached_tokens = cached
                             await _read_end(lines)
                             return
                         elif kind in (

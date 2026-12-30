@@ -801,6 +801,10 @@ class Brain:
         self.gate = gate
         self.clock = clock
         self.telemetry = telemetry
+        if hasattr(self.provider, "set_cache_key"):
+            session_seed = getattr(telemetry, "session_id", None)
+            if session_seed:
+                self.provider.set_cache_key(session_seed)
         self.tasks = tasks or TaskStore()
         self.note_task_id: int | None = None  # the CLI shares its database with other processes
         self.killswitch = killswitch or executor.killswitch
@@ -3020,6 +3024,8 @@ class Brain:
         ttft = None
         if pt is not None and pt.first_token_at is not None:
             ttft = (pt.first_token_at - pt.request_start) * 1000
+        cached_tokens = getattr(pt, "cached_tokens", None)
+        cache_creation_tokens = getattr(pt, "cache_creation_tokens", None)
         self._log(
             "turn_done",
             turn=turn,
@@ -3029,7 +3035,9 @@ class Brain:
             ttft_ms=ttft,
             input_tokens=getattr(pt, "input_tokens", None),
             output_tokens=getattr(pt, "output_tokens", None),
-            cached_tokens=getattr(pt, "cached_tokens", None),
+            cached_tokens=cached_tokens,
+            cache_read_input_tokens=cached_tokens,
+            cache_creation_input_tokens=cache_creation_tokens,
             repeated_chunks=guard.repeats,
             reordered_chunks=guard.reordered,
             restarts=guard.restarts,

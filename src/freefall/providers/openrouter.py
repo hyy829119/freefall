@@ -5,8 +5,39 @@ from __future__ import annotations
 
 from typing import Sequence
 
+from .anthropic import EPHEMERAL_CACHE, MAX_CACHE_BREAKPOINTS
 from .base import Frame, Message, ProviderError
 from .openai_compatible import OpenAICompatibleProvider
+
+
+def _apply_anthropic_cache_control(messages: list[dict]) -> None:
+    """Attach Anthropic ephemeral cache_control breakpoints (max 4) to the
+    system prompt and penultimate user turn on OpenRouter Anthropic routes."""
+    breakpoints = 0
+    for msg in messages:
+        if msg.get("role") != "system" or breakpoints >= MAX_CACHE_BREAKPOINTS:
+            continue
+        content = msg.get("content")
+        if isinstance(content, str) and content:
+            msg["content"] = [{"type": "text", "text": content, "cache_control": dict(EPHEMERAL_CACHE)}]
+            breakpoints += 1
+        elif isinstance(content, list):
+            for block in reversed(content):
+                if isinstance(block, dict) and block.get("text"):
+                    block["cache_control"] = dict(EPHEMERAL_CACHE)
+                    breakpoints += 1
+                    break
+    user_indices = [i for i, msg in enumerate(messages) if msg.get("role") == "user"]
+    if len(user_indices) >= 2 and breakpoints < MAX_CACHE_BREAKPOINTS:
+        target = messages[user_indices[-2]]
+        content = target.get("content")
+        if isinstance(content, str) and content:
+            target["content"] = [{"type": "text", "text": content, "cache_control": dict(EPHEMERAL_CACHE)}]
+        elif isinstance(content, list):
+            for block in reversed(content):
+                if isinstance(block, dict) and (block.get("type") != "text" or block.get("text")):
+                    block["cache_control"] = dict(EPHEMERAL_CACHE)
+                    break
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
@@ -27,6 +58,11 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         # Keep latency low: no reasoning tokens unless the model requires them.
         p["reasoning"] = {"enabled": False}
         p["usage"] = {"include": True}
+        route = self.model.lower()
+        if route.startswith("openai/") and self.prompt_cache_key:
+            p["prompt_cache_key"] = self.prompt_cache_key
+        elif route.startswith("anthropic/"):
+            _apply_anthropic_cache_control(p["messages"])
         return p
 
 
