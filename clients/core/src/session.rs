@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, TypedCheck};
 use crate::draw::{self, DrawSpec};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -174,6 +174,22 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+}
+
+/// Attach the read-back result of a typed text line to `observed`:
+/// `verified: true` when a fresh read showed the typed text, `verified: false`
+/// with `unverified: <reason>` when the text went out but nothing showed that
+/// it arrived, and unchanged when no check applies (public #3454).
+fn typed_observed(mut observed: Value, check: Option<TypedCheck>) -> Value {
+    match check {
+        Some(TypedCheck::Verified) => observed["verified"] = json!(true),
+        Some(TypedCheck::Unverified(why)) => {
+            observed["verified"] = json!(false);
+            observed["unverified"] = json!(why);
+        }
+        None => {}
+    }
+    observed
 }
 
 impl<T: Transport> Client<T> {
@@ -871,7 +887,7 @@ impl<T: Transport> Client<T> {
                 ) {
                     self.record_action();
                 }
-                Ok(json!({ "via": via }))
+                Ok(typed_observed(json!({ "via": via }), self.b.input.take_typed_check()))
             }
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
@@ -1257,5 +1273,26 @@ impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
         self.deny_pending_confirm();
         let _ = self.release_input();
+    }
+}
+
+#[cfg(test)]
+mod typed_observed_tests {
+    use serde_json::json;
+
+    use super::{TypedCheck, typed_observed};
+
+    #[test]
+    fn typed_observed_attaches_verified_and_unverified_codes() {
+        let base = || json!({ "via": "pid-events" });
+        assert_eq!(typed_observed(base(), None), json!({ "via": "pid-events" }));
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Verified)),
+            json!({ "via": "pid-events", "verified": true })
+        );
+        assert_eq!(
+            typed_observed(base(), Some(TypedCheck::Unverified("read_failed"))),
+            json!({ "via": "pid-events", "verified": false, "unverified": "read_failed" })
+        );
     }
 }

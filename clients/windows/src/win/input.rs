@@ -6,33 +6,37 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use freefall_client_core::backend::{Input, OpenOutcome};
+use freefall_client_core::backend::{Input, OpenOutcome, TypedCheck};
 use freefall_client_core::offthread::INTERRUPTED;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::{Mode, Point};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, VARIANT_TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationValuePattern, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationValuePattern, TreeScope_Subtree, UIA_IsPasswordPropertyId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
-    KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VkKeyScanExW,
+    GetAsyncKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, IsWindowEnabled,
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, MAPVK_VK_TO_VSC, MOUSE_EVENT_FLAGS, MOUSEINPUT, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VkKeyScanExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, GUITHREADINFO, GWL_STYLE,
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsHungAppWindow, PostMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx, EnumChildWindows, GUITHREADINFO,
+    GWL_STYLE, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsHungAppWindow, IsWindow, IsWindowVisible, PostMessageW, RealGetWindowClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
-use windows::core::Interface;
+use windows::core::{BOOL, Interface};
 
 use super::{monitor, probe};
 use crate::background::{self, Msg};
@@ -70,8 +74,12 @@ pub struct WinInput {
     /// with it too: by then another window, with another layout, may be in
     /// front, where a punctuation key maps to another key or to none.
     held_layout: Option<HKL>,
-    /// Lazily created for Drive-mode typing readback (#939 / #1072).
+    /// Lazily created for typing readback and fail-closed password checks (#939, #1072, #1155).
     uia: Option<IUIAutomation>,
+    /// Last background click/double-click target window (public #1155).
+    last_clicked: Option<(TargetBinding, isize)>,
+    /// Read-back verdict of the last background typed line (`Input::take_typed_check`, public #3454).
+    typed_check: Option<TypedCheck>,
     /// Live smooth-glide and interruption settings for Drive mode.
     controls: DriveControls,
 }
@@ -86,9 +94,9 @@ impl WinInput {
 }
 
 const MAX_ANCESTOR_DEPTH: usize = 40;
-/// Short COM timeout for Drive typing readback so a wedged window skips
-/// verification promptly instead of stalling for Windows' 20 s default.
-const READBACK_UIA_TIMEOUT_MS: u32 = 500;
+/// Bounded COM timeout for UIA readback and password checks so a wedged window
+/// fails closed promptly instead of stalling for Windows' 20 s default.
+const READBACK_UIA_TIMEOUT_MS: u32 = 2_000;
 
 #[derive(Clone, Copy)]
 enum TextSource {
@@ -223,57 +231,127 @@ impl Readback {
     }
 }
 
-fn is_password_style(h: HWND) -> bool {
-    if !winlist::is_text_control_class(&probe::class_name(h)) {
-        return false;
-    }
-    // SAFETY: plain read-only window style query.
-    let style = unsafe { GetWindowLongPtrW(h, GWL_STYLE) } as u32;
-    (style & winlist::ES_PASSWORD) != 0
+/// The class a window was made from: `Edit` for a WinForms
+/// (`WindowsForms10.EDIT...`) or VCL (`TEdit`) edit, whose own class is not.
+fn real_class_name(h: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: valid out buffer; stale handles return 0.
+    let n = unsafe { RealGetWindowClassW(h, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n.min(buf.len())])
 }
 
-/// UIA readback for background classic-edit `type #N` (`win::ax::type_into`, #1668).
-/// Unlike Drive's `Readback`, the target control does not need foreground focus.
+/// An `Edit` or `RichEdit*` control by its own class or the one it was made
+/// from, so its `ES_*` style bits mean what they say.
+fn is_text_control(h: HWND) -> bool {
+    winlist::is_text_control_class(&probe::class_name(h)) || winlist::is_text_control_class(&real_class_name(h))
+}
+
+fn edit_style(h: HWND) -> u32 {
+    // SAFETY: plain style query; stale handles return 0.
+    unsafe { GetWindowLongPtrW(h, GWL_STYLE) as u32 }
+}
+
+/// `ES_PASSWORD` on an edit of any class (`Edit`, WinForms, VCL, RichEdit).
+fn is_password_style(h: HWND) -> bool {
+    is_text_control(h) && (edit_style(h) & winlist::ES_PASSWORD) != 0
+}
+
+/// Whether UI Automation reports a password field at `h` or anywhere inside
+/// it, for every class. Fails closed: true when UIA is missing or the answer
+/// cannot be read (public #1155 review).
+fn uia_holds_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
+    let Some(uia) = uia else {
+        return true;
+    };
+    let truth = VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                Anonymous: VARIANT_0_0_0 { boolVal: VARIANT_TRUE },
+                ..Default::default()
+            }),
+        },
+    };
+    // SAFETY: read-only UIA queries on a window of the target; a VT_BOOL
+    // VARIANT owns nothing, so it needs no clear.
+    unsafe {
+        let Ok(el) = uia.ElementFromHandle(h) else {
+            return true;
+        };
+        if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+            return true;
+        }
+        let Ok(cond) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &truth) else {
+            return true;
+        };
+        match el.FindFirst(TreeScope_Subtree, &cond) {
+            Ok(_) => true,
+            // No match is an error with a null result in windows-rs.
+            Err(e) => e.code().is_err(),
+        }
+    }
+}
+
+/// Password, or possibly password, by style or by UI Automation.
+fn may_be_password(uia: Option<&IUIAutomation>, h: HWND) -> bool {
+    is_password_style(h) || uia_holds_password(uia, h)
+}
+
+/// UIA readback for background typing (`win::ax::type_into` #1668 and raw
+/// background `type` #1155 / #3454). Unlike Drive's `Readback`, the target
+/// control does not need foreground focus.
 pub(super) struct BackgroundReadback {
     hwnd: HWND,
     element: IUIAutomationElement,
+    control_type: i32,
     source: TextSource,
-    before: keys::FieldSnapshot,
+    before: background::FieldSnapshot,
 }
 
 impl BackgroundReadback {
+    fn begin_with_reason(
+        uia: &IUIAutomation,
+        h: HWND,
+        target: TargetBinding,
+    ) -> Result<BackgroundReadback, &'static str> {
+        use background::unverified::{OTHER_PROCESS, READ_FAILED};
+        if is_password_style(h) {
+            return Err(background::PASSWORD);
+        }
+        // SAFETY: read-only UIA queries; password fields and other processes are refused.
+        let el = unsafe { uia.ElementFromHandle(h) }.map_err(|_| READ_FAILED)?;
+        let pid = unsafe { el.CurrentProcessId() }.map_err(|_| READ_FAILED)? as u32;
+        if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
+            return Err(OTHER_PROCESS);
+        }
+        let control_type = unsafe { el.CurrentControlType() }.map_err(|_| READ_FAILED)?.0;
+        if let Some(why) = background::readback_refusal(control_type, is_password_or_under(uia, &el, pid)) {
+            return Err(why);
+        }
+        if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
+            let (text, selection) = read_text_pattern(&tp).ok_or(READ_FAILED)?;
+            return Ok(BackgroundReadback {
+                hwnd: h,
+                element: el,
+                control_type,
+                source: TextSource::TextPattern,
+                before: background::FieldSnapshot { text, selection },
+            });
+        }
+        let text = read_value_pattern(&el).ok_or(READ_FAILED)?;
+        Ok(BackgroundReadback {
+            hwnd: h,
+            element: el,
+            control_type,
+            source: TextSource::ValuePattern,
+            before: background::FieldSnapshot { text, selection: None },
+        })
+    }
+
     /// The text of `h` before typing, or `None` when it must not or cannot be
     /// read (a password field or one under it, another process, no text).
     pub(super) fn begin(uia: &IUIAutomation, h: HWND, target: TargetBinding) -> Option<BackgroundReadback> {
-        if is_password_style(h) {
-            return None;
-        }
-        // SAFETY: read-only UIA queries; password fields and other processes are refused.
-        let el = unsafe { uia.ElementFromHandle(h) }.ok()?;
-        let pid = unsafe { el.CurrentProcessId() }.ok()? as u32;
-        if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-            return None;
-        }
-        let control_type = unsafe { el.CurrentControlType() }.ok()?.0;
-        if !keys::reads_back_control(control_type) || is_password_or_under(uia, &el, pid) {
-            return None;
-        }
-        if let Ok(tp) = unsafe { el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) } {
-            let (text, selection) = read_text_pattern(&tp)?;
-            return Some(BackgroundReadback {
-                hwnd: h,
-                element: el,
-                source: TextSource::TextPattern,
-                before: keys::FieldSnapshot { text, selection },
-            });
-        }
-        let text = read_value_pattern(&el)?;
-        Some(BackgroundReadback {
-            hwnd: h,
-            element: el,
-            source: TextSource::ValuePattern,
-            before: keys::FieldSnapshot { text, selection: None },
-        })
+        Self::begin_with_reason(uia, h, target).ok()
     }
 
     /// The caret was just put after the text, with nothing selected: an
@@ -283,13 +361,16 @@ impl BackgroundReadback {
         self
     }
 
-    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
-        // SAFETY: non-blocking check before UIA COM calls.
-        if unsafe { IsHungAppWindow(self.hwnd) }.as_bool() || is_password_style(self.hwnd) {
-            return None;
-        }
-        // SAFETY: read-only UIA queries on the previously verified element.
+    fn read_snapshot(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<background::FieldSnapshot> {
+        // SAFETY: non-blocking validity/ownership/privacy checks before UIA COM calls.
         unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool()
+                || IsHungAppWindow(self.hwnd).as_bool()
+                || !owned_by(self.hwnd, target, &probe::start_time)
+                || is_password_style(self.hwnd)
+            {
+                return None;
+            }
             let pid = self.element.CurrentProcessId().ok()? as u32;
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
                 return None;
@@ -306,10 +387,16 @@ impl BackgroundReadback {
                         .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 }
                 .ok()?;
-                read_text_pattern(&tp).map(|(text, _)| text)
+                read_text_pattern(&tp).map(|(text, selection)| background::FieldSnapshot { text, selection })
             }
-            TextSource::ValuePattern => read_value_pattern(&self.element),
+            TextSource::ValuePattern => {
+                read_value_pattern(&self.element).map(|text| background::FieldSnapshot { text, selection: None })
+            }
         }
+    }
+
+    fn read_after(&self, uia: &IUIAutomation, target: TargetBinding) -> Option<String> {
+        self.read_snapshot(uia, target).map(|s| s.text)
     }
 
     fn thread_answers(&self) -> bool {
@@ -329,8 +416,12 @@ impl BackgroundReadback {
         .0 != 0
     }
 
-    /// `background::verify_typed` on this control.
+    /// `background::verify_typed` on this control for `win::ax::type_into` (#1668).
     pub(super) fn verify(&self, uia: &IUIAutomation, target: TargetBinding, expected: &str) -> Result<(), String> {
+        self.verify_checked(uia, target, expected).map(|_| ())
+    }
+
+    fn verify_checked(&self, uia: &IUIAutomation, target: TargetBinding, expected: &str) -> Result<TypedCheck, String> {
         background::verify_typed(
             &self.before,
             expected,
@@ -367,49 +458,155 @@ fn top_owned_by(h: HWND, target: TargetBinding, start_time: StartTimeSource<'_>)
     pid == target.pid && start_time(pid) == Some(target.start_time)
 }
 
-/// The target's control that takes keys: the thread's focused or caret child
-/// window (drilling into an editable child when it is a wrapper container),
-/// else the largest visible editable child belonging to the target (for
-/// example Windows 11 Notepad's `RichEditD2DPT`, #1966), else the thread's
-/// active window, else the topmost window. Every chosen handle must belong to
-/// the target.
-fn focus_window(target: TargetBinding, start_time: StartTimeSource<'_>) -> Result<HWND, String> {
+/// The bound instance owns the foreground window (Store-app-aware).
+fn in_front(target: TargetBinding, start_time: StartTimeSource<'_>) -> bool {
+    // SAFETY: GetForegroundWindow takes no arguments; the result is checked.
+    top_owned_by(unsafe { GetForegroundWindow() }, target, start_time)
+}
+
+unsafe extern "system" fn collect_child(h: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: lparam is &mut Vec<HWND> passed by child_windows below.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    out.push(h);
+    BOOL(1)
+}
+
+/// The target's child windows for the key target. The password state is read
+/// (fail closed) for every window the chooser can pick or that sits in the
+/// clicked one; any other is marked as one, so it is never picked.
+fn child_windows(
+    uia: Option<&IUIAutomation>,
+    top: HWND,
+    target: TargetBinding,
+    clicked: Option<isize>,
+    start_time: StartTimeSource<'_>,
+) -> Vec<winlist::ChildWindow> {
+    let mut hwnds: Vec<HWND> = Vec::new();
+    // SAFETY: callback pushes into hwnds which outlives the call.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(top),
+            Some(collect_child),
+            LPARAM(&mut hwnds as *mut Vec<HWND> as isize),
+        )
+    };
+    let clicked_hwnd = clicked.map(probe::hwnd);
+    hwnds
+        .into_iter()
+        .filter(|&c| owned_by(c, target, start_time))
+        .map(|c| {
+            let text_control = is_text_control(c);
+            let style = edit_style(c);
+            // SAFETY: plain read-only queries on an owned child window.
+            let (visible, enabled, rect, under_clicked) = unsafe {
+                let mut r = RECT::default();
+                let has_rect = GetWindowRect(c, &mut r).is_ok();
+                let under = clicked_hwnd.is_some_and(|ch| ch == c || IsChild(ch, c).as_bool());
+                (
+                    IsWindowVisible(c).as_bool(),
+                    IsWindowEnabled(c).as_bool(),
+                    if has_rect { r } else { RECT::default() },
+                    under,
+                )
+            };
+            let password = if text_control || under_clicked {
+                (text_control && (style & winlist::ES_PASSWORD) != 0) || uia_holds_password(uia, c)
+            } else {
+                true
+            };
+            winlist::ChildWindow {
+                hwnd: c.0 as isize,
+                text_control,
+                visible,
+                enabled,
+                has_area: rect.right > rect.left && rect.bottom > rect.top,
+                password,
+                read_only: text_control && (style & winlist::ES_READONLY) != 0,
+                under_clicked,
+            }
+        })
+        .collect()
+}
+
+/// Target window for background keys/chars: thread focus or caret first (each
+/// must be the target's; focus, caret or active in another process refuses the
+/// line), then the last clicked text control, then a unique visible writable
+/// text child (`RichEditD2DPT`, `Edit`), then the active/top fallback. Any
+/// window picked beyond focus and caret is re-checked for password state right
+/// before use (fail closed, public #1155).
+fn key_target(
+    uia: Option<&IUIAutomation>,
+    target: TargetBinding,
+    last_clicked: Option<(TargetBinding, isize)>,
+    start_time: StartTimeSource<'_>,
+) -> Result<winlist::KeyTarget, String> {
     let windows = probe::windows();
-    let top = winlist::paint_order(&windows, target)
-        .last()
-        .map(|(h, _)| probe::hwnd(*h))
-        .ok_or("off_target_window")?;
+    // File Explorer: its folder window, not the taskbar on top (public #3285).
+    let top = winlist::shared_windows(winlist::paint_order(&windows, target), |hwnd| {
+        probe::class_name(probe::hwnd(hwnd))
+    })
+    .last()
+    .map(|(h, _)| probe::hwnd(*h))
+    .ok_or("off_target_window")?;
     // A Store app's input thread is its CoreWindow's, not the frame host's.
     let top = probe::hwnd(probe::owner_of(top).1);
     // SAFETY: plain queries on a window of the target.
     unsafe {
-        let thread = GetWindowThreadProcessId(top, None);
+        let thread_id = GetWindowThreadProcessId(top, None);
         let mut gui = GUITHREADINFO {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
-        let (focus, caret, active) = if GetGUIThreadInfo(thread, &mut gui).is_ok() {
-            (
-                gui.hwndFocus.0 as isize,
-                gui.hwndCaret.0 as isize,
-                gui.hwndActive.0 as isize,
-            )
+        let thread = if GetGUIThreadInfo(thread_id, &mut gui).is_ok() {
+            let tag = |h: HWND| (h.0 as isize, !h.0.is_null() && owned_by(h, target, start_time));
+            winlist::ThreadFocus {
+                focus: tag(gui.hwndFocus),
+                caret: tag(gui.hwndCaret),
+                active: tag(gui.hwndActive),
+            }
         } else {
-            (0, 0, 0)
+            winlist::ThreadFocus::default()
         };
-        let children = probe::child_windows(top);
-        let h = probe::hwnd(winlist::key_target(
-            focus,
-            caret,
-            active,
-            top.0 as isize,
-            target.pid,
-            &children,
-        ));
+        let last_click = match last_clicked.filter(|(b, _)| *b == target) {
+            None => winlist::LastClick::None,
+            Some((_, raw)) => {
+                let h = probe::hwnd(raw);
+                if IsWindow(Some(h)).as_bool()
+                    && owned_by(h, target, start_time)
+                    && (h == top || IsChild(top, h).as_bool())
+                {
+                    winlist::LastClick::Window(raw)
+                } else {
+                    winlist::LastClick::Lost
+                }
+            }
+        };
+        let clicked = match last_click {
+            winlist::LastClick::Window(h) => Some(h),
+            _ => None,
+        };
+        // A hung app answers no UIA call: its password state is unknown.
+        let uia = if IsHungAppWindow(top).as_bool() { None } else { uia };
+        let children = if thread.focus.0 == 0 && thread.caret.0 == 0 {
+            child_windows(uia, top, target, clicked, start_time)
+        } else {
+            Vec::new()
+        };
+        let chosen = winlist::background_key_target(thread, last_click, &children, top.0 as isize)?;
+        let h = probe::hwnd(chosen.hwnd());
         if !owned_by(h, target, start_time) {
             return Err("off_target_window".into());
         }
-        Ok(h)
+        // Read once more right before use: the field may have changed since
+        // the list was read.
+        if matches!(
+            chosen,
+            winlist::KeyTarget::ClickedText(_) | winlist::KeyTarget::UniqueText(_) | winlist::KeyTarget::Clicked(_)
+        ) && may_be_password(uia, h)
+        {
+            return Err(winlist::MAY_BE_PASSWORD.into());
+        }
+        Ok(chosen)
     }
 }
 
@@ -494,64 +691,217 @@ fn elevated_owner_name(hwnd: HWND) -> Option<String> {
     elevated_pid_name(pid)
 }
 
-fn background(events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
-    if client_is_elevated() != Some(true)
-        && let Some(app) = elevated_pid_name(target.pid)
-    {
-        return Err(format!(
-            "uipi: {app} runs as administrator and blocks input from standard Freefall; \
-             act on it yourself or restart Freefall as administrator"
-        ));
+impl WinInput {
+    fn resolve_key_hwnd(
+        uia: Option<&IUIAutomation>,
+        focus: &mut Option<HWND>,
+        target: TargetBinding,
+        last_clicked: Option<(TargetBinding, isize)>,
+        reject_ambiguous: bool,
+        start_time: StartTimeSource<'_>,
+    ) -> Result<HWND, String> {
+        if let Some(h) = *focus {
+            return Ok(h);
+        }
+        let chosen = key_target(uia, target, last_clicked, start_time)?;
+        if reject_ambiguous && matches!(chosen, winlist::KeyTarget::AmbiguousText(_)) {
+            return Err("type_not_delivered: target window has multiple text fields; click one first".into());
+        }
+        Ok(*focus.insert(probe::hwnd(chosen.hwnd())))
     }
-    let msgs = background::messages(events)?;
-    // Remembered only between pauses: after a sleep the target may have
-    // exited and its pid been reused, so its start time is read again.
-    let mut start_time = probe::memo_start_time();
-    let mut focus: Option<HWND> = None;
-    for m in msgs {
-        match m {
-            Msg::Mouse { msg, x, y, wparam } => {
-                let (h, screen) = target_window_at(target, x, y, &start_time)?;
-                let mut client = screen;
-                // SAFETY: valid window and out pointer.
-                unsafe {
-                    let _ = ScreenToClient(h, &mut client);
-                }
-                post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+
+    /// The posted line `text` did not reach `rb`'s control, a document of a
+    /// target behind another window (`background::replace_sel_fallback`): write
+    /// it to that same control with a non-activating `EM_REPLACESEL` message
+    /// (public #3454). Password, ownership, and read-only states are re-checked
+    /// fail-closed right before the write; `Ok(None)` means no write started
+    /// and the posted line's `NOT_DELIVERED` stands.
+    fn write_replace_sel(
+        uia: &IUIAutomation,
+        rb: &BackgroundReadback,
+        text: &str,
+        target: TargetBinding,
+    ) -> Result<Option<TypedCheck>, String> {
+        let h = rb.hwnd;
+        // SAFETY: read-only Win32/UIA checks run before one EM_REPLACESEL
+        // message to the verified non-password text control of the bound
+        // target; `wide` outlives `SendMessageTimeoutW`.
+        unsafe {
+            // A hung app answers no UIA call: its password state is unknown.
+            if !IsWindow(Some(h)).as_bool() || !IsWindowEnabled(h).as_bool() || IsHungAppWindow(h).as_bool() {
+                return Ok(None);
             }
-            Msg::Wheel { msg, x, y, delta } => {
-                let (h, screen) = target_window_at(target, x, y, &start_time)?;
-                post(
-                    h,
-                    msg,
-                    ((delta as u16) as usize) << 16,
-                    background::point_lparam(screen.x, screen.y),
-                )?;
+            let el = &rb.element;
+            let pid = el.CurrentProcessId().ok().map(|p| p as u32);
+            let same_instance = owned_by(h, target, &probe::start_time)
+                && pid == Some(target.pid)
+                && probe::start_time(target.pid) == Some(target.start_time);
+            let password = is_password_style(h)
+                || uia_holds_password(Some(uia), h)
+                || pid.is_none_or(|p| is_password_or_under(uia, el, p));
+            let control_type = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
+            let text_control = is_text_control(h);
+            // EM_REPLACESEL can bypass ES_READONLY on RichEdit controls, so
+            // check both the Win32 style bit and UIA ValuePattern.IsReadOnly
+            // (failing closed whenever read-only cannot be read).
+            let uia_read_only = el
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .and_then(|p| p.CurrentIsReadOnly())
+                .map(|b| b.as_bool())
+                .unwrap_or(true);
+            let read_only = (edit_style(h) & winlist::ES_READONLY) != 0 || uia_read_only;
+            let field = background::ReplaceSelField {
+                control_type,
+                text_control,
+                password,
+                read_only,
+                same_instance,
+            };
+            if background::replace_sel_refusal(&field).is_some() {
+                return Ok(None);
             }
-            Msg::Key { msg, vk } => {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target, &start_time)?),
-                };
-                // SAFETY: a pure mapping call.
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
-                let extended = keys::EXTENDED_VKS.contains(&vk);
-                post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+            let Some(wide) = background::replace_sel_utf16(text) else {
+                return Ok(None);
+            };
+            let Some(before) = rb.read_snapshot(uia, target) else {
+                return Ok(None);
+            };
+            let mut result = 0usize;
+            let sent = SendMessageTimeoutW(
+                h,
+                background::EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(wide.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                background::SETTLE_TIMEOUT_MS,
+                Some(&mut result),
+            );
+            if sent.0 == 0 {
+                return Err("type_not_delivered: could not write the target control; \
+                     look at a new screenshot before typing it again"
+                    .to_string());
             }
-            Msg::Char { unit } => {
-                let h = match focus {
-                    Some(h) => h,
-                    None => *focus.insert(focus_window(target, &start_time)?),
-                };
-                post(h, background::WM_CHAR, unit as usize, 1)?;
-            }
-            Msg::Sleep { ms } => {
-                std::thread::sleep(Duration::from_millis(ms));
-                start_time = probe::memo_start_time();
-            }
+            let observed = rb.read_after(uia, target);
+            background::replace_sel_check(&before, text, observed.as_deref()).map(Some)
         }
     }
-    Ok("pid-events")
+
+    fn background(&mut self, events: &[PlannedEvent], target: TargetBinding) -> Result<&'static str, String> {
+        if client_is_elevated() != Some(true)
+            && let Some(app) = elevated_pid_name(target.pid)
+        {
+            return Err(format!(
+                "uipi: {app} runs as administrator and blocks input from standard Freefall; \
+                 act on it yourself or restart Freefall as administrator"
+            ));
+        }
+        let msgs = background::messages(events)?;
+        let expected = background::readback_target(events);
+        let has_unicode = background::has_unicode_text(events);
+        // Only a click or double line names the window keys go to next, as
+        // the core's `clicked` (a drag, hold or scroll leaves it).
+        let click_batch = background::is_click_batch(events);
+        let takes_keys = msgs.iter().any(|m| matches!(m, Msg::Key { .. } | Msg::Char { .. }));
+        let uia = if takes_keys { self.uia().cloned() } else { None };
+        let uia = uia.as_ref();
+        // Remembered only between pauses: after a sleep the target may have
+        // exited and its pid been reused, so its start time is read again.
+        let mut start_time = probe::memo_start_time();
+        let mut focus: Option<HWND> = None;
+        let mut readback: Option<BackgroundReadback> = None;
+        // Set once the whole click has posted: a refused button-up leaves the
+        // core's `clicked` where it was, so the key target stays too.
+        let mut clicked_now: Option<isize> = None;
+
+        // A line whose read-back cannot start is unverified (public #3454),
+        // except on a password field, which is never read.
+        let mut typed_check = None;
+        if has_unicode && expected.is_some() {
+            let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true, &start_time)?;
+            match uia {
+                Some(u) => match BackgroundReadback::begin_with_reason(u, h, target) {
+                    Ok(rb) => readback = Some(rb),
+                    Err(why) => typed_check = background::check_without_readback(why),
+                },
+                None => {
+                    if !is_password_style(h) {
+                        typed_check = background::check_without_readback(background::unverified::NO_UIA);
+                    }
+                }
+            }
+        }
+
+        for m in msgs {
+            match m {
+                Msg::Mouse { msg, x, y, wparam } => {
+                    let (h, screen) = target_window_at(target, x, y, &start_time)?;
+                    if matches!(
+                        msg,
+                        background::WM_LBUTTONDOWN | background::WM_RBUTTONDOWN | background::WM_MBUTTONDOWN
+                    ) {
+                        if click_batch {
+                            clicked_now = Some(h.0 as isize);
+                        }
+                        focus = None;
+                    }
+                    let mut client = screen;
+                    // SAFETY: valid window and out pointer.
+                    unsafe {
+                        let _ = ScreenToClient(h, &mut client);
+                    }
+                    post(h, msg, wparam, background::point_lparam(client.x, client.y))?;
+                }
+                Msg::Wheel { msg, x, y, delta } => {
+                    let (h, screen) = target_window_at(target, x, y, &start_time)?;
+                    post(
+                        h,
+                        msg,
+                        ((delta as u16) as usize) << 16,
+                        background::point_lparam(screen.x, screen.y),
+                    )?;
+                }
+                Msg::Key { msg, vk } => {
+                    let h =
+                        Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, has_unicode, &start_time)?;
+                    // SAFETY: a pure mapping call.
+                    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) };
+                    let extended = keys::EXTENDED_VKS.contains(&vk);
+                    post(h, msg, vk as usize, background::key_lparam(msg, scan, extended))?;
+                }
+                Msg::Char { unit } => {
+                    let h = Self::resolve_key_hwnd(uia, &mut focus, target, self.last_clicked, true, &start_time)?;
+                    post(h, background::WM_CHAR, unit as usize, 1)?;
+                }
+                Msg::Sleep { ms } => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    start_time = probe::memo_start_time();
+                }
+            }
+        }
+
+        if let Some(h) = clicked_now {
+            self.last_clicked = Some((target, h));
+        }
+        if let (Some(expected), Some(rb), Some(u)) = (expected.as_deref(), readback, uia) {
+            let posted = rb.verify_checked(u, target, expected);
+            typed_check = Some(match posted {
+                // Nothing arrived at a document behind another window: write
+                // to that same control with EM_REPLACESEL instead (public #3454).
+                Err(e)
+                    if e == background::NOT_DELIVERED
+                        && background::replace_sel_fallback(in_front(target, &start_time), rb.control_type) =>
+                {
+                    match Self::write_replace_sel(u, &rb, expected, target)? {
+                        Some(check) => check,
+                        None => return Err(e),
+                    }
+                }
+                posted => posted?,
+            });
+        }
+        self.typed_check = typed_check;
+        Ok("pid-events")
+    }
 }
 
 fn input(r: &Record) -> Option<INPUT> {
@@ -853,6 +1203,10 @@ impl Input for WinInput {
         "win32"
     }
 
+    fn take_typed_check(&mut self) -> Option<TypedCheck> {
+        self.typed_check.take()
+    }
+
     fn pointer(&self) -> Option<Point> {
         let mut p = POINT::default();
         // SAFETY: a valid out pointer. Per-monitor DPI aware: physical pixels.
@@ -869,8 +1223,9 @@ impl Input for WinInput {
         mode: Mode,
         target: Option<TargetBinding>,
     ) -> Result<&'static str, String> {
+        self.typed_check = None;
         match mode {
-            Mode::Background => background(events, target.ok_or("no_target_app")?),
+            Mode::Background => self.background(events, target.ok_or("no_target_app")?),
             Mode::Drive => self.drive(events, target),
             Mode::DryRun | Mode::Guide => Err("bad_command: nothing is posted in this mode".into()),
         }

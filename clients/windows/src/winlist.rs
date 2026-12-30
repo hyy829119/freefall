@@ -109,8 +109,10 @@ pub fn is_shell_window(class: &str) -> bool {
 /// Window classes of a File Explorer folder window.
 pub const FOLDER_CLASSES: [&str; 2] = ["CabinetWClass", "ExploreWClass"];
 
-/// Win32 `ES_PASSWORD` edit-control style flag (`0x0020`).
+/// Win32 edit-control style flags checked so background typing never targets
+/// a password field or read-only display box.
 pub const ES_PASSWORD: u32 = 0x0020;
+pub const ES_READONLY: u32 = 0x0800;
 
 /// True for classic Win32 `Edit` and `RichEdit*` controls (including Windows 11
 /// Notepad's `RichEditD2DPT`).
@@ -132,6 +134,15 @@ pub fn ax_windows(windows: &[(isize, &str)]) -> Vec<isize> {
         .filter(|(_, class)| !folder || !(class.is_empty() || is_shell_window(class)))
         .map(|(h, _)| *h)
         .collect()
+}
+
+/// Filter `paint_order` with [`ax_windows`] so Private File Explorer prefers
+/// its folder window over desktop/taskbar shell windows (public #3285).
+pub fn shared_windows(order: Vec<(isize, [f64; 4])>, class: impl Fn(isize) -> String) -> Vec<(isize, [f64; 4])> {
+    let classes: Vec<(isize, String)> = order.iter().map(|(h, _)| (*h, class(*h))).collect();
+    let named: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
+    let keep = ax_windows(&named);
+    order.into_iter().filter(|(h, _)| keep.contains(h)).collect()
 }
 
 /// The image path names the Store frame host (any folder, any case).
@@ -680,92 +691,165 @@ pub fn private_app_names(windows: &[(isize, WindowInfo)], image: &dyn Fn(u32) ->
     names.into_values().collect()
 }
 
-/// One child window of a target's top-level window (from EnumChildWindows),
-/// pure so background typing target resolution compiles and tests on any OS
-/// (#1966, #2069).
+/// One descendant child window under the target's topmost window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildWindow {
     pub hwnd: isize,
-    pub parent: isize,
-    pub pid: u32,
-    pub class: String,
+    /// An `Edit` or `RichEdit*` control by its own class or by the class it
+    /// was made from (`RealGetWindowClassW`: WinForms `WindowsForms10.EDIT...`
+    /// and VCL `TEdit` are edits underneath).
+    pub text_control: bool,
     pub visible: bool,
     pub enabled: bool,
-    pub area: i64,
+    pub has_area: bool,
+    /// True when this is, holds or may be a password field: `ES_PASSWORD` on
+    /// an edit, UI Automation `IsPassword` on it or anything inside it, for
+    /// every class. Fails closed: true whenever that could not be read, and
+    /// for windows the caller did not check.
+    pub password: bool,
+    pub read_only: bool,
+    /// True when this child is (or sits inside) the last clicked child window.
+    pub under_clicked: bool,
 }
 
-/// Known Win32 and Windows 11 text-editing child classes that consume posted
-/// WM_CHAR / WM_KEYDOWN messages when the outer frame ignores them (for
-/// example Windows 11 Notepad's `RichEditD2DPT` and classic `Edit`).
-pub fn is_edit_child_class(class: &str) -> bool {
-    let lower = class.to_ascii_lowercase();
-    matches!(lower.as_str(), "edit" | "scintilla") || lower.starts_with("richedit")
+impl ChildWindow {
+    /// True when this child is a visible, enabled, non-password, writable
+    /// text control with non-zero bounds (excludes hidden tabs and secrets).
+    pub fn is_writable_text(&self) -> bool {
+        self.visible && self.enabled && self.has_area && !self.password && !self.read_only && self.text_control
+    }
 }
 
-/// Choose the child or top-level window that receives background keyboard
-/// messages (#1966).
+/// The error when the window keys would go to beyond focus and caret (the
+/// clicked one, or the one picked for it) is, holds or may be a password field
+/// (public #1155 review): Background never types there, and never moves on to
+/// another field, where the secret would land in plain text.
+pub const MAY_BE_PASSWORD: &str = "type_not_delivered: the field these keys would go to is or may be a password \
+     field; Background mode types into a password field only when the app reports it has keyboard focus";
+
+/// The last click or double line's window, as the key target sees it now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastClick {
+    /// No click line since the session began (or on another target).
+    None,
+    /// A live window of the target under its topmost window.
+    Window(isize),
+    /// Gone, or no longer under the topmost window.
+    Lost,
+}
+
+/// The target thread's `GUITHREADINFO` windows, each with whether it belongs
+/// to the target app instance (0 = none reported).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreadFocus {
+    pub focus: (isize, bool),
+    pub caret: (isize, bool),
+    pub active: (isize, bool),
+}
+
+/// Target window chosen for background key/char messages (public #1155).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyTarget {
+    /// `GUITHREADINFO` reported an active focus or caret control.
+    Focus(isize),
+    /// A prior click landed on (or inside a wrapper around) this writable text control.
+    ClickedText(isize),
+    /// The window has a single visible writable text control (e.g. Notepad).
+    UniqueText(isize),
+    /// A prior click hit this non-top-level child (e.g. a custom editor pane).
+    Clicked(isize),
+    /// Multiple writable text controls exist and none was focused or clicked.
+    AmbiguousText(isize),
+    /// No child editor found; fell back to `hwndActive` or `top`.
+    TopFallback(isize),
+}
+
+impl KeyTarget {
+    pub fn hwnd(self) -> isize {
+        match self {
+            KeyTarget::Focus(h)
+            | KeyTarget::ClickedText(h)
+            | KeyTarget::UniqueText(h)
+            | KeyTarget::Clicked(h)
+            | KeyTarget::AmbiguousText(h)
+            | KeyTarget::TopFallback(h) => h,
+        }
+    }
+}
+
+/// Choose the target window for background keyboard input (public #1155).
 ///
-/// When `focus` or `caret` already names a child control (not the outer
-/// `top`), keep it unless it is a container directly wrapping a visible,
-/// enabled editable child of `target_pid` (such as Notepad's `NotepadTextBox`
-/// wrapping `RichEditD2DPT`). When drilling from a wrapper into multiple
-/// editable children, an eligible child reported as `caret` takes priority over
-/// area; otherwise the largest eligible child wins, keeping the first child in
-/// `children` (topmost `EnumChildWindows` Z-order) on equal-area ties. When
-/// neither `focus` nor `caret` names a child control (the usual state for a
-/// background window), prefer the largest visible, enabled, non-zero-area
-/// editable child belonging to `target_pid` before falling back to `active` or
-/// `top`.
-pub fn key_target(
-    focus: isize,
-    caret: isize,
-    active: isize,
-    top: isize,
-    target_pid: u32,
+/// When an app is in the background, `GetGUIThreadInfo` reports null
+/// `hwndFocus` and `hwndCaret`, and `hwndActive` is the outer frame window
+/// (`Notepad`, `FreefallFixture`, etc.) which discards `WM_CHAR`. Prefer a
+/// focused/caret control first, then a clicked text child, then a unique
+/// visible writable text child (`RichEditD2DPT`, `Edit`), never guessing
+/// blindly when multiple writable fields exist.
+///
+/// Never laxer than `first_window` with its ownership check: focus, caret or
+/// active in another process (a WebView2 or browser embed, a preview
+/// handler) refuses the line with `off_target_window`; a focus or caret of the
+/// target's own is used as is; with neither, the active window (else `top`)
+/// stays the fallback. `last_click` is the window under the last click or
+/// double line only (as the core's `clicked`); when it is, holds or may be a
+/// password field the line is refused rather than sent elsewhere, and when it
+/// is lost (closed, or outside `top`) nothing is guessed: main's fallback.
+pub fn background_key_target(
+    thread: ThreadFocus,
+    last_click: LastClick,
     children: &[ChildWindow],
-) -> isize {
-    let best_edit = |parent_filter: Option<isize>| -> Option<isize> {
-        let mut best: Option<(i64, isize)> = None;
-        for c in children {
-            if c.hwnd == 0
-                || c.pid != target_pid
-                || !c.visible
-                || !c.enabled
-                || c.area <= 0
-                || !is_edit_child_class(&c.class)
-            {
-                continue;
-            }
-            if let Some(p) = parent_filter
-                && c.parent != p
-            {
-                continue;
-            }
-            if caret != 0 && caret != top && c.hwnd == caret {
-                return Some(c.hwnd);
-            }
-            if best.is_none_or(|(area, _)| c.area > area) {
-                best = Some((c.area, c.hwnd));
-            }
-        }
-        best.map(|(_, h)| h)
+    top: isize,
+) -> Result<KeyTarget, &'static str> {
+    let ThreadFocus { focus, caret, active } = thread;
+    if [focus, caret, active].iter().any(|&(h, own)| h != 0 && !own) {
+        return Err("off_target_window");
+    }
+    if let Some(h) = [focus.0, caret.0].into_iter().find(|h| *h != 0) {
+        return Ok(KeyTarget::Focus(h));
+    }
+    let fallback = if active.0 != 0 { active.0 } else { top };
+    let clicked = match last_click {
+        LastClick::None => None,
+        // The click went to the top window itself (a field it draws without
+        // a window of its own, maybe a password box the gate asked about), to
+        // a window that is gone or to one no longer under `top`: whatever it
+        // was, never pick another field; main's fallback instead.
+        LastClick::Window(c) if c == 0 || c == top => return Ok(KeyTarget::TopFallback(fallback)),
+        LastClick::Lost => return Ok(KeyTarget::TopFallback(fallback)),
+        LastClick::Window(c) => Some(c),
     };
-
-    for specific in [focus, caret] {
-        if specific != 0 && specific != top {
-            if let Some(edit) = best_edit(Some(specific)) {
-                return edit;
-            }
-            return specific;
+    let writable: Vec<&ChildWindow> = children.iter().filter(|c| c.is_writable_text()).collect();
+    let mut clicked_window = None;
+    if let Some(clicked) = clicked {
+        // A window this list does not hold could not be checked: fail closed.
+        let Some(exact) = children.iter().find(|c| c.hwnd == clicked) else {
+            return Err(MAY_BE_PASSWORD);
+        };
+        if exact.password || children.iter().any(|c| c.under_clicked && c.password) {
+            return Err(MAY_BE_PASSWORD);
         }
+        if exact.is_writable_text() {
+            return Ok(KeyTarget::ClickedText(clicked));
+        }
+        let under: Vec<isize> = writable.iter().filter(|c| c.under_clicked).map(|c| c.hwnd).collect();
+        if under.len() == 1 {
+            return Ok(KeyTarget::ClickedText(under[0]));
+        }
+        clicked_window = Some(exact);
     }
-    if let Some(edit) = best_edit(None) {
-        return edit;
+    if writable.len() == 1 {
+        return Ok(KeyTarget::UniqueText(writable[0].hwnd));
     }
-    if active != 0 {
-        return active;
+    if writable.len() > 1 {
+        return Ok(KeyTarget::AmbiguousText(fallback));
     }
-    top
+    if let Some(c) = clicked_window
+        && c.visible
+        && c.enabled
+    {
+        return Ok(KeyTarget::Clicked(c.hwnd));
+    }
+    Ok(KeyTarget::TopFallback(fallback))
 }
 
 /// Only the file name belongs in the session. A directory supplied to
@@ -1681,130 +1765,236 @@ mod layout_tests {
 
 #[cfg(test)]
 mod key_target_tests {
-    use super::{ChildWindow, is_edit_child_class, key_target};
+    use super::{
+        ChildWindow, KeyTarget, LastClick, MAY_BE_PASSWORD, ThreadFocus, background_key_target, is_text_control_class,
+        shared_windows,
+    };
 
-    fn child(hwnd: isize, parent: isize, pid: u32, class: &str, area: i64) -> ChildWindow {
+    fn child(hwnd: isize, class: &str) -> ChildWindow {
         ChildWindow {
             hwnd,
-            parent,
-            pid,
-            class: class.to_string(),
+            text_control: is_text_control_class(class),
             visible: true,
             enabled: true,
-            area,
+            has_area: true,
+            password: false,
+            read_only: false,
+            under_clicked: false,
+        }
+    }
+
+    fn bg(active: isize) -> ThreadFocus {
+        ThreadFocus {
+            active: (active, active != 0),
+            ..ThreadFocus::default()
         }
     }
 
     #[test]
-    fn background_notepad_routes_to_visible_richedit_child_instead_of_top_frame() {
-        let mut hidden_tab = child(11, 10, 42, "RichEditD2DPT", 900_000);
+    fn background_key_target_selects_writable_child_and_skips_passwords() {
+        let focus = ThreadFocus {
+            focus: (7, true),
+            active: (1, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(focus, LastClick::Window(9), &[child(10, "RichEditD2DPT")], 1),
+            Ok(KeyTarget::Focus(7))
+        );
+        let caret = ThreadFocus {
+            caret: (8, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(caret, LastClick::None, &[child(10, "RichEditD2DPT")], 1),
+            Ok(KeyTarget::Focus(8))
+        );
+
+        let mut hidden_tab = child(11, "RichEditD2DPT");
         hidden_tab.visible = false;
-        let children = vec![
-            child(10, 1, 42, "NotepadTextBox", 800_000),
+        let notepad_children = vec![
+            child(10, "NotepadTextBox"),
+            child(12, "RichEditD2DPT"),
             hidden_tab,
-            child(12, 10, 42, "RichEditD2DPT", 800_000),
+            child(13, "Windows.UI.Composition.DesktopWindowContentBridge"),
         ];
-        // Background window: hwndFocus=0, hwndCaret=0, hwndActive=top(1).
-        assert_eq!(key_target(0, 0, 1, 1, 42, &children), 12);
-        // Focus on the outer top frame still routes into the visible editor child.
-        assert_eq!(key_target(1, 0, 1, 1, 42, &children), 12);
-        // Focus on the NotepadTextBox container drills into its RichEditD2DPT child.
-        assert_eq!(key_target(10, 0, 1, 1, 42, &children), 12);
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &notepad_children, 1),
+            Ok(KeyTarget::UniqueText(12))
+        );
+
+        let mut clicked_wrapper = notepad_children.clone();
+        clicked_wrapper[0].under_clicked = true;
+        clicked_wrapper[1].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(10), &clicked_wrapper, 1),
+            Ok(KeyTarget::ClickedText(12))
+        );
+
+        let mut pw = child(21, "EDIT");
+        pw.password = true;
+        let mut ro = child(22, "Edit");
+        ro.read_only = true;
+        let fixture_children = vec![child(20, "EDIT"), pw, ro, child(23, "BUTTON")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &fixture_children, 1),
+            Ok(KeyTarget::UniqueText(20))
+        );
+
+        let two_fields = vec![child(30, "EDIT"), child(31, "EDIT")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &two_fields, 1),
+            Ok(KeyTarget::AmbiguousText(1))
+        );
+        let mut clicked_31 = two_fields.clone();
+        clicked_31[1].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(31), &clicked_31, 1),
+            Ok(KeyTarget::ClickedText(31))
+        );
+
+        let mut custom = vec![child(40, "CustomEditorPane")];
+        custom[0].under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(40), &custom, 1),
+            Ok(KeyTarget::Clicked(40))
+        );
+        assert_eq!(
+            background_key_target(bg(99), LastClick::None, &custom, 1),
+            Ok(KeyTarget::TopFallback(99))
+        );
+        assert_eq!(
+            background_key_target(bg(0), LastClick::Window(1), &custom, 1),
+            Ok(KeyTarget::TopFallback(1))
+        );
     }
 
     #[test]
-    fn foreign_pid_and_disabled_or_zero_area_children_are_skipped() {
-        let mut disabled = child(21, 1, 42, "Edit", 500_000);
-        disabled.enabled = false;
-        let foreign = child(22, 1, 99, "RichEditD2DPT", 900_000);
-        let empty = child(23, 1, 42, "Edit", 0);
-        let real = child(24, 1, 42, "Edit", 10_000);
-        assert_eq!(key_target(0, 0, 1, 1, 42, &[disabled, foreign, empty, real]), 24);
-        // Foreign-only children fall back to active/top rather than leaving target pid.
-        let foreign_only = vec![child(22, 1, 99, "RichEditD2DPT", 900_000)];
-        assert_eq!(key_target(0, 0, 5, 1, 42, &foreign_only), 5);
-        assert_eq!(key_target(0, 0, 0, 1, 42, &foreign_only), 1);
+    fn a_click_on_the_top_window_never_moves_keys_to_another_field() {
+        let plain = [child(52, "Edit")];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::None, &plain, 9),
+            Ok(KeyTarget::UniqueText(52))
+        );
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(9), &plain, 9),
+            Ok(KeyTarget::TopFallback(1))
+        );
+        assert_eq!(
+            background_key_target(bg(0), LastClick::Window(9), &plain, 9),
+            Ok(KeyTarget::TopFallback(9))
+        );
     }
 
     #[test]
-    fn focused_non_container_child_is_never_hijacked() {
-        let children = vec![
-            child(30, 1, 42, "Button", 4_000),
-            child(31, 1, 42, "Edit", 2_000),
-            child(32, 1, 42, "RichEditD2DPT", 800_000),
+    fn background_key_target_refuses_focus_in_another_process() {
+        let notepad = [child(10, "RichEditD2DPT")];
+        let foreign_focus = ThreadFocus {
+            focus: (77, false),
+            active: (1, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_focus, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        assert_eq!(
+            background_key_target(foreign_focus, LastClick::Window(10), &notepad, 1),
+            Err("off_target_window")
+        );
+        let foreign_caret = ThreadFocus {
+            caret: (78, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_caret, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        let foreign_active = ThreadFocus {
+            active: (79, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(foreign_active, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+        let mixed = ThreadFocus {
+            focus: (7, true),
+            caret: (78, false),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(mixed, LastClick::None, &notepad, 1),
+            Err("off_target_window")
+        );
+    }
+
+    #[test]
+    fn background_key_target_refuses_a_clicked_password_field_of_any_class() {
+        let mut winforms_pw = child(50, "WindowsForms10.EDIT.app.0.141b42a_r6_ad1");
+        winforms_pw.text_control = false;
+        winforms_pw.password = true;
+        winforms_pw.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(50), &[winforms_pw.clone()], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        let mut vcl_pw = child(51, "TEdit");
+        vcl_pw.password = true;
+        vcl_pw.under_clicked = true;
+        let login = vec![child(52, "Edit"), vcl_pw];
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(51), &login, 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Lost, &login, 1),
+            Ok(KeyTarget::TopFallback(1))
+        );
+        let mut panel = child(60, "TPanel");
+        panel.under_clicked = true;
+        let mut inner_pw = child(61, "Edit");
+        inner_pw.password = true;
+        inner_pw.under_clicked = true;
+        let mut inner_user = child(62, "Edit");
+        inner_user.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(60), &[panel, inner_pw, inner_user], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(70), &[child(52, "Edit")], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        let mut unread = child(80, "CustomEditorPane");
+        unread.password = true;
+        unread.under_clicked = true;
+        assert_eq!(
+            background_key_target(bg(1), LastClick::Window(80), &[unread], 1),
+            Err(MAY_BE_PASSWORD)
+        );
+        let focused = ThreadFocus {
+            focus: (50, true),
+            ..ThreadFocus::default()
+        };
+        assert_eq!(
+            background_key_target(focused, LastClick::Window(50), &[winforms_pw], 1),
+            Ok(KeyTarget::Focus(50))
+        );
+    }
+
+    #[test]
+    fn private_file_explorer_shared_windows_prefers_folder_window() {
+        let rect = |w: f64, h: f64| [0.0, 0.0, w, h];
+        let order = vec![
+            (1, rect(1536.0, 864.0)),
+            (3, rect(753.0, 420.0)),
+            (2, rect(1536.0, 72.0)),
         ];
-        // Focused button keeps focus (Space/Return presses it).
-        assert_eq!(key_target(30, 0, 1, 1, 42, &children), 30);
-        // Focused smaller Find Edit keeps focus over the larger main document.
-        assert_eq!(key_target(31, 0, 1, 1, 42, &children), 31);
-        // Caret in Find Edit keeps focus over the larger main document.
-        assert_eq!(key_target(0, 31, 1, 1, 42, &children), 31);
-        assert!(is_edit_child_class("RichEditD2DPT"));
-        assert!(is_edit_child_class("RICHEDIT50W"));
-        assert!(is_edit_child_class("Edit"));
-        assert!(is_edit_child_class("Scintilla"));
-        assert!(!is_edit_child_class("NotepadTextBox"));
-        assert!(!is_edit_child_class("Button"));
-    }
-
-    #[test]
-    fn caret_child_beats_area_when_focus_is_wrapper() {
-        let wrapper = child(10, 1, 42, "NotepadTextBox", 800_000);
-        let find = child(11, 10, 42, "Edit", 2_000);
-        let doc = child(12, 10, 42, "RichEditD2DPT", 800_000);
-        let button = child(30, 1, 42, "Button", 4_000);
-
-        for children in [
-            vec![wrapper.clone(), find.clone(), doc.clone(), button.clone()],
-            vec![wrapper.clone(), doc.clone(), find.clone(), button.clone()],
-        ] {
-            // Caret in smaller Find Edit wins whether focus is absent or on its wrapper.
-            assert_eq!(key_target(0, 11, 1, 1, 42, &children), 11);
-            assert_eq!(key_target(10, 11, 1, 1, 42, &children), 11);
-            // Without a caret, wrapper focus still falls back to the larger editor.
-            assert_eq!(key_target(10, 0, 1, 1, 42, &children), 12);
-            // A focused non-container sibling is never hijacked by a caret elsewhere.
-            assert_eq!(key_target(30, 11, 1, 1, 42, &children), 30);
-        }
-
-        // An ineligible caret child (disabled, hidden, or foreign PID) falls back to area.
-        for bad_find in [
-            {
-                let mut c = find.clone();
-                c.enabled = false;
-                c
-            },
-            {
-                let mut c = find.clone();
-                c.visible = false;
-                c
-            },
-            {
-                let mut c = find;
-                c.pid = 99;
-                c
-            },
-        ] {
-            let children = vec![wrapper.clone(), bad_find, doc.clone()];
-            assert_eq!(key_target(10, 11, 1, 1, 42, &children), 12);
-        }
-    }
-
-    #[test]
-    fn equal_area_children_keep_topmost_enumeration_order() {
-        let wrapper = child(10, 1, 42, "NotepadTextBox", 800_000);
-        let first = child(41, 10, 42, "RichEditD2DPT", 500_000);
-        let second = child(42, 10, 42, "RichEditD2DPT", 500_000);
-
-        let forward = vec![wrapper.clone(), first.clone(), second.clone()];
-        let reversed = vec![wrapper, second, first];
-        // Equal-area ties preserve EnumChildWindows topmost-first Z-order.
-        assert_eq!(key_target(10, 0, 1, 1, 42, &forward), 41);
-        assert_eq!(key_target(10, 0, 1, 1, 42, &reversed), 42);
-        assert_eq!(key_target(0, 0, 1, 1, 42, &forward), 41);
-        assert_eq!(key_target(0, 0, 1, 1, 42, &reversed), 42);
-        // Caret still overrides Z-order on equal-area ties.
-        assert_eq!(key_target(10, 42, 1, 1, 42, &forward), 42);
+        let class = |h: isize| ["", "Progman", "Shell_TrayWnd", "CabinetWClass"][h as usize].to_string();
+        assert_eq!(shared_windows(order.clone(), class), vec![(3, rect(753.0, 420.0))]);
+        let desktop = vec![order[0], order[2]];
+        assert_eq!(shared_windows(desktop.clone(), class), desktop);
     }
 }
 
