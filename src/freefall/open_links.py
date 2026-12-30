@@ -18,7 +18,7 @@ def instant_link(name: str) -> str | None:
     domain, _, port = host.partition(":")
     # Preserve bundle identifiers and common local names such as Notes.app.
     local = domain.lower().startswith(("com.", "org.", "net.", "io.")) and domain.count(".") >= 2
-    local |= domain.lower().endswith((".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"))
+    local |= domain.lower().endswith((".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx", ".zip", ".mov"))
     if not local and _DOMAIN.fullmatch(domain) and (not port or port.isdecimal()):
         return "https://" + name
     if SCHEME.match(name):

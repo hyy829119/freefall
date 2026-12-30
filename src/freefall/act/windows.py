@@ -11,7 +11,7 @@ import time
 from ctypes import wintypes
 
 from .._win32 import OUR_TAG, ensure_dpi_aware
-from .events import OSEvent
+from .events import OSEvent, grapheme_clusters
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
@@ -321,14 +321,14 @@ class WindowsBackend:
         if e.kind == "unicode":
             text = (e.text or "").replace("\r\n", "\n")
             hkl = self._foreground_hkl()
-            for n, ch in enumerate(text):
+            for n, cluster in enumerate(grapheme_clusters(text)):
                 if n:
                     time.sleep(TYPE_GAP_S)
-                vk = VK_NAMES["return"] if ch in ("\n", "\r") else VK_NAMES["tab"] if ch == "\t" else None
+                vk = VK_NAMES["return"] if cluster in ("\n", "\r") else VK_NAMES["tab"] if cluster == "\t" else None
                 if vk is not None:
                     inputs = self._vk_inputs(vk, up=False) + self._vk_inputs(vk, up=True)
                 else:
-                    inputs = self._char_inputs(ch, hkl)
+                    inputs = self._char_inputs(cluster, hkl)
                 self._dispatch(inputs)
             if text:
                 time.sleep(0.004)

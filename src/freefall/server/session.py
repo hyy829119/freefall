@@ -54,6 +54,7 @@ HEADER = struct.Struct(">BdI")
 ACTION_TIMES_KEPT = 200
 MODES = {"dry-run", "background", "drive", "guide"}
 GUIDE_HISTORY = 6  # earlier question/answer pairs a Guide follow-up sees
+GUIDE_REPLY_CHARS = 600
 # Planners with a local process to start before the first request (Codex's
 # app-server). HTTP providers connect when the user starts to talk (talk_hosts).
 WARM_VENDORS = {"chatgpt", "codex"}
@@ -62,6 +63,30 @@ RECONNECT_S = 4.0  # while the user talks; under the 5 s httpx keeps an idle con
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+
+
+def guide_reply(confirmed: list[str]) -> str:
+    """Keep the end of a long explanation and the last acknowledged pointer
+    label. An element number belongs to the old table, not the next question (#3646)."""
+    lines: list[str] = []
+    last_label: int | None = None
+    for line in confirmed:
+        if line.startswith("point #"):
+            if not line.endswith(" (ok)"):
+                continue
+            parts = line.removesuffix(" (ok)").split(maxsplit=2)
+            if len(parts) != 3:
+                continue
+            line = f"pointed to {parts[2]}"
+            last_label = len(lines)
+        lines.append(line)
+    shown = "; ".join(lines)
+    if len(shown) <= GUIDE_REPLY_CHARS:
+        return shown or "(nothing)"
+    label = "; " + lines.pop(last_label) if last_label is not None else ""
+    marker = "[earlier text omitted] "
+    room = max(1, GUIDE_REPLY_CHARS - len(marker) - len(label))
+    return marker + "; ".join(lines)[-room:] + label
 
 
 def talk_hosts(cfg) -> list[str]:
@@ -971,7 +996,10 @@ class Session:
                     raise ValueError("unknown routine")
                 # Typed by the user, unless it is a History replay: a replayed
                 # title may be model text, so it never becomes a user task.
-                await self.start(d["text"], user=not replay)
+                if not replay and not required and self.turn_busy() and is_stop(d["text"]):
+                    await self.stop()  # typed "stop" while a task runs: as when it is said (#3627)
+                else:
+                    await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1478,8 +1506,7 @@ class Session:
                 finally:
                     self.planning = None
             if b.cfg.guide:
-                shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                self.guide_history.append((t.title[:300], guide_reply(b.confirmed)))
                 del self.guide_history[:-GUIDE_HISTORY]
             else:
                 said = " ".join(b.said[-2:])

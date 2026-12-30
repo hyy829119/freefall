@@ -71,8 +71,19 @@ def test_malformed_link_is_rejected(address):
 
 
 def test_app_folder_and_longer_tasks_keep_their_meaning():
-    for name in ["Safari.app", "com.apple.Safari", "README.md", "Downloads", "~/example.com", "/tmp/example.org"]:
+    for name in [
+        "Safari.app",
+        "com.apple.Safari",
+        "README.md",
+        "invoice.zip",
+        "clip.mov",
+        "Downloads",
+        "~/example.com",
+        "/tmp/example.org",
+    ]:
         assert instant.match("open " + name).text == name
+    assert instant.match("open https://example.zip").text == "https://example.zip"
+    assert instant.match("open https://example.mov").text == "https://example.mov"
     assert instant.match("open example.com and find the docs") is None
 
 

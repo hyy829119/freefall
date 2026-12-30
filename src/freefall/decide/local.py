@@ -86,6 +86,11 @@ RISKY_I18N_PLAIN = re.compile(
     "लॉग इन|लॉगिन|साइन इन|सदस्यता रद्द|अनसब्सक्राइब|ऑर्डर करें|"  # hi
     "发送|删除|购买|付款|支付|发布|转账|提交|登录|登入|密码|退订|取消订阅|下单|移除|清空回收站|清空废纸篓|"
     "發送|刪除|購買|轉帳|密碼|取消訂閱|"  # zh (simplified, traditional)
+    # Chinese Trash, Erase, Reply, Forward, Submit, Publish and Hong Kong Unsubscribe (#2877).
+    "回复|转发|废纸篓|抹掉|擦除|回覆|轉寄|垃圾桶|送出|發佈|取消訂閲|"
+    # 清除 is Erase in Traditional Chinese and also Clear ("Clear Queue",
+    # "Clear search"), so it counts only with what it erases.
+    "永久清除|清除(?:此|這個|這|整個)?(?:mac|磁碟|卷宗|容器|分割區|群組)|清除[「“]?垃圾[邮郵]件|"
     "送信|送って|削除|購入|支払|投稿|送金|提出|ログイン|サインイン|パスワード|配信停止|購読解除|登録解除|"
     "注文する|注文を確定|注文確定|消去|"  # ja
     "보내|전송|삭제|구매|결제|게시|송금|제출|로그인|비밀번호|암호(?!화)|구독 취소|구독취소|수신 거부|수신거부|"

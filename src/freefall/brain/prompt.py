@@ -43,6 +43,14 @@ _LINUX_SHORTCUTS = """- Press win (the Super key) to open the app search, ctrl+l
 - Use ctrl+c and ctrl+v for the clipboard. press del removes the next character, press backspace the previous one.
 - Shift+Delete deletes files permanently in file managers. Never use destructive shell commands."""
 
+_MAC_SETTINGS = """- To answer about a system setting (dark or light mode, the Dock, volume, Wi-Fi), open the system settings at that page and read the selected value: a menu bar icon or the wallpaper does not tell you the setting.
+- Function keys arrive as F1-F12, not as volume or brightness keys: set the volume with the Output volume slider in System Settings > Sound, never the Alert volume slider (that one sets only alert sounds).
+- Do Not Disturb (or any Focus) turns on only in Control Center: click the Control Center icon in the menu bar, click the Focus tile, then click "Do Not Disturb" in the Focus list that opens in its place. System Settings > Focus only sets a Focus up. Its Focus list takes a moment to draw: if the next picture still shows the tiles, write wait 500, never click the tile again (once the list is open, a click outside it closes Control Center)."""
+_GENERAL_SETTINGS = (
+    "- To answer about a system setting (dark or light mode, volume, Wi-Fi), "
+    "open its settings page and read the selected value. Do not infer it from an icon or wallpaper."
+)
+
 _TEMPLATE = """You are Freefall, an agent that operates a {os_name} computer for the user by emitting short command lines. Each line is executed the moment you finish writing it, while you keep writing.
 
 Reply with command lines ONLY: one command per line, no prose, no numbering, no markdown, no code fences.
@@ -73,6 +81,7 @@ How to work:
 - Freefall automatically waits for the screen to react after each turn and sends you a fresh screenshot, so do NOT emit long wait lines (wait 2000-5000) after ordinary clicks, key presses, or opens unless a visible loading spinner/progress bar is still animating; only use short waits (300-500 ms) between two lines in the same reply.
 - To open a specific web page or article, open its exact URL directly (for example open "https://de.wikipedia.org/wiki/One_Piece"). Never open a site home page or use its search box when the user named a specific page or article, and only write done once the screenshot shows that page loaded.
 {shortcuts}
+{settings}
 - Click the center of targets. Never guess coordinates outside the screenshot.
 {draw_in_app}
 - Never send, delete, buy, post or submit anything the user did not clearly ask for.
@@ -112,13 +121,28 @@ answer "text"                             (a written answer card: full detail, \
 
 _PROMPTS = {
     "macos": _TEMPLATE.format(
-        os_name="macOS", modifier="cmd", shortcuts=_MAC_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="macOS",
+        modifier="cmd",
+        shortcuts=_MAC_SHORTCUTS,
+        settings=_MAC_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
     "windows": _TEMPLATE.format(
-        os_name="Windows", modifier="ctrl", shortcuts=_WINDOWS_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Windows",
+        modifier="ctrl",
+        shortcuts=_WINDOWS_SHORTCUTS,
+        settings=_GENERAL_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
     "linux": _TEMPLATE.format(
-        os_name="Linux", modifier="ctrl", shortcuts=_LINUX_SHORTCUTS, draw=DRAW_SECTION, draw_in_app=DRAW_IN_APP
+        os_name="Linux",
+        modifier="ctrl",
+        shortcuts=_LINUX_SHORTCUTS,
+        settings=_GENERAL_SETTINGS,
+        draw=DRAW_SECTION,
+        draw_in_app=DRAW_IN_APP,
     ),
 }
 

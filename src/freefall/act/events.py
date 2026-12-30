@@ -4,6 +4,7 @@ what live mode would post."""
 from __future__ import annotations
 
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 
 from ..commands import Command
@@ -70,6 +71,82 @@ class HeldState:
 # Pixels per scroll "line" in the screenshot space the model sees.
 SCROLL_PX_PER_LINE = 40
 TYPE_CHUNK = 20  # CGEventKeyboardSetUnicodeString handles up to 20 UTF-16 units
+_JOINER = "\u200d"
+_VARIATION = {"\ufe0e", "\ufe0f"}
+_SKIN_TONES = range(0x1F3FB, 0x1F400)
+_REGIONAL = range(0x1F1E6, 0x1F200)
+
+
+def _units(text: str) -> int:
+    """UTF-16 code units, what CGEventKeyboardSetUnicodeString counts."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text)
+
+
+def grapheme_clusters(text: str) -> list[str]:
+    """Split into the glyphs the client draws: an accent stays with its base,
+    an emoji with its joiner, tone or variation selector, two regional
+    indicators are one flag, and CRLF stays together (#3626, #3609, #1262).
+    Any Unicode mark category (`M*`) counts, including keycap U+20E3 and
+    spacing vowel signs such as Devanagari U+093F."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] == "\r" and i + 1 < n and text[i + 1] == "\n":
+            out.append("\r\n")
+            i += 2
+            continue
+        j = i + 1
+        while j < n:
+            ch = text[j]
+            if (
+                ch == _JOINER
+                or ch in _VARIATION
+                or ord(ch) in _SKIN_TONES
+                or unicodedata.category(ch)[0] == "M"
+                or text[j - 1] == _JOINER
+            ):
+                j += 1
+                continue
+            break
+        if j == i + 1 and ord(text[i]) in _REGIONAL and i + 1 < n and ord(text[i + 1]) in _REGIONAL:
+            j = i + 2
+        out.append(text[i:j])
+        i = j
+    return out
+
+
+_clusters = grapheme_clusters
+typing_clusters = grapheme_clusters
+
+
+def type_chunks(text: str, limit: int = TYPE_CHUNK) -> list[str]:
+    """The chunks one `type` posts: at most `limit` UTF-16 units each, cut
+    between glyphs so no emoji, accented letter, or CRLF arrives in halves."""
+    out: list[str] = []
+    current: list[str] = []
+    used = 0
+    for cluster in grapheme_clusters(text):
+        size = _units(cluster)
+        if size > limit:
+            if current:
+                out.append("".join(current))
+                current, used = [], 0
+            for ch in cluster:
+                units = _units(ch)
+                if used + units > limit and current:
+                    out.append("".join(current))
+                    current, used = [], 0
+                current.append(ch)
+                used += units
+            continue
+        if used + size > limit and current:
+            out.append("".join(current))
+            current, used = [], 0
+        current.append(cluster)
+        used += size
+    if current:
+        out.append("".join(current))
+    return out
 
 
 def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[OSEvent]:
@@ -130,20 +207,7 @@ def plan_events(cmd: Command, mapping: Mapping | None, held: HeldState) -> list[
         return [OSEvent("mouse_move", x, y, flags=f), OSEvent("scroll", x, y, dx=lines_x, dy=lines_y, flags=f)]
 
     if v == "type":
-        text = a["text"]
-        evs = []
-        start = units = 0
-        for i, char in enumerate(text):
-            width = 2 if ord(char) > 0xFFFF else 1
-            # Reserve both units before a CRLF. Windows folds it into one Return per event (#1262).
-            needed = 2 if text.startswith("\r\n", i) else width
-            if units + needed > TYPE_CHUNK:
-                evs.append(OSEvent("unicode", text=text[start:i], flags=f))
-                start, units = i, 0
-            units += width
-        if start < len(text):
-            evs.append(OSEvent("unicode", text=text[start:], flags=f))
-        return evs
+        return [OSEvent("unicode", text=chunk, flags=f) for chunk in type_chunks(a["text"])]
 
     if v == "press":
         keys = a["keys"]
