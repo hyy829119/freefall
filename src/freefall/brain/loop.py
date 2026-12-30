@@ -786,6 +786,7 @@ class Brain:
         self._focus_carried_app: str | None = None  # frontmost app when carried focus was captured
         self._focus_not_run_gen = 0  # incremented when a focus-moving line does not run
         self._carried_plans: dict[int, tuple[int, dict, str | None]] = {}  # id(cmd) -> (gen, el, app)
+        self._local_focus_plans: dict[int, tuple[tuple[int, int, int] | None, dict]] = {}
         self._client_stale = False  # a line planned this turn moves focus: the client's report is old
         self._planned_held: set[str] = set()  # keys held once the planned lines have run
         self._hold_points: dict[int, tuple[int, int] | None] = {}  # id(hold mouse line) -> where it presses
@@ -1280,10 +1281,33 @@ class Brain:
         el = self._hit(cmd.args["x"], cmd.args["y"])
         return element_describe(el) if el else ""
 
+    def _read_local_focus_snapshot(self) -> tuple[tuple[int, int, int] | None, dict] | None:
+        """Read the local focus probe once and normalize it to `(identity, element)`.
+
+        Supports both `WinFocusSnapshot` (carrying `(fg_hwnd, focus_hwnd, pid)`)
+        and plain element dicts used by offline tests.
+        """
+        if self._focus_reader is None:
+            return None
+        try:
+            raw = self._focus_reader()
+        except Exception:
+            return None
+        if raw is None:
+            return None
+        if isinstance(raw, dict):
+            return (None, dict(raw))
+        el = getattr(raw, "element", None)
+        ident = getattr(raw, "identity", None)
+        if isinstance(el, dict):
+            return (ident, dict(el))
+        return None
+
     def client_focus(self) -> dict | None:
         """The element with keyboard focus as the client last reported it
         (client.state `ax_focus`), or from a local focus probe (Windows CLI)."""
-        return self._focus_reader() if self._focus_reader is not None else None
+        snap = self._read_local_focus_snapshot()
+        return snap[1] if snap is not None else None
 
     def _focus_app(self) -> str | None:
         """The client's currently reported frontmost app name, or None."""
@@ -1336,7 +1360,10 @@ class Brain:
         held = frozenset(self._planned_held)
         out: list[dict | None] = []
         used_carried_focus = False
+        local_snap: tuple[tuple[int, int, int] | None, dict] | None = None
+        local_read = False
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
+        pressing_return = (v == "press" and "return" in a["keys"]) or (v == "hold" and a.get("key") == "return")
         if v in ("click", "double") and "x" in a:
             out.append(self._hit(a["x"], a["y"]))
         elif v == "drag":
@@ -1349,7 +1376,24 @@ class Brain:
             out.append(self._hit(*self._pointer_at))
         elif focus_key or v == "type":
             used_carried_focus = self._focus_from_client and self._focus is not None
-            out += self._focused()
+            if self._focus_reader is not None:
+                if self._focus is not None:
+                    out.append(self._focus)
+                if not self._client_stale:
+                    local_read = True
+                    local_snap = self._read_local_focus_snapshot()
+                    if local_snap is not None:
+                        _, local_el = local_snap
+                        is_pw = local_el.get("role") == "password_field"
+                        # Keep Return fail-closed everywhere for classic Win32 edit
+                        # controls (e.g. Win+R Run dialog), while preserving
+                        # password_field always-ask on every key.
+                        if is_pw or not pressing_return:
+                            out.append(local_el)
+                            if not is_pw:
+                                self._local_focus_plans[id(cmd)] = local_snap
+            else:
+                out += self._focused()
         targets = [e for e in out if e]
         if used_carried_focus and self._focus is not None:
             self._carried_plans[id(cmd)] = (self._focus_not_run_gen, self._focus, self._focus_carried_app)
@@ -1395,7 +1439,10 @@ class Brain:
                 elif (
                     self._focus is None
                     and not was_stale
-                    and (cf := self.client_focus()) is not None
+                    and (
+                        cf := (local_snap[1] if local_snap is not None else None) if local_read else self.client_focus()
+                    )
+                    is not None
                     and search_or_address_field(cf)
                     and not cf.get("dialog")
                 ):
@@ -1749,6 +1796,24 @@ class Brain:
         self._refocus_due = True
         return self._refuse_keys(cmd, "moved_before_send")
 
+    async def _check_local_focus_before_send(
+        self,
+        cmd: Command,
+        planned: tuple[tuple[int, int, int] | None, dict] | None,
+    ) -> str | None:
+        """Re-read the local focus probe right before sending a live keyboard
+        line that relied on it at `_plan` time, closing the TOCTOU window where
+        another window, menu, or field steals focus during risk assessment."""
+        if planned is None or self._focus_reader is None or self.cfg.dry_run:
+            return None
+        current = await asyncio.to_thread(self._read_local_focus_snapshot)
+        if current == planned:
+            return None
+        msg = "keyboard focus moved after the line was checked; nothing was sent"
+        self._log("focus_moved", line=cmd.verb)
+        self.print(f"  REFUSED {cmd.verb} line: {msg}")
+        return msg
+
     def _refuse_keys(self, cmd: Command, result: str | None) -> str:
         if result is not None:
             self._log("refocus", line=cmd.verb, result=result)
@@ -1980,6 +2045,7 @@ class Brain:
             self._stop_on_refused(cmd, f"{cmd.verb} denied")  # after the let-go above, which a stop would skip
             return
         self._send_to = None
+        planned_local_focus = self._local_focus_plans.pop(id(cmd), None)
         refocus_error = await self._refocus(cmd)
         if self._stopping():
             # Stopped while the gate ran (a decider call, a confirmation):
@@ -1987,6 +2053,11 @@ class Brain:
             self._skip_stopped(cmd, timing, held)
             return
         refocus_error = refocus_error or await self._still_in_front(cmd)
+        if refocus_error is None:
+            refocus_error = await self._check_local_focus_before_send(cmd, planned_local_focus)
+            if self._stopping():
+                self._skip_stopped(cmd, timing, held)
+                return
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
         t = getattr(self.elements, "latest", None)
@@ -2030,6 +2101,11 @@ class Brain:
                 return
             elif refocus_error := await self._still_in_front(cmd):
                 res = ExecResult(cmd, error=refocus_error)
+            elif refocus_error := await self._check_local_focus_before_send(cmd, planned_local_focus):
+                res = ExecResult(cmd, error=refocus_error)
+            elif self._stopping():
+                self._skip_stopped(cmd, timing, held)
+                return
             else:
                 res = await self.executor.execute(cmd, frame)
                 if res.error == STOPPED_BEFORE_SEND:
@@ -2449,6 +2525,7 @@ class Brain:
             self._focus_from_client = False
             self._focus_carried_app = None
         self._carried_plans.clear()
+        self._local_focus_plans.clear()
         self._client_stale = False
         self._planned_held = set(self.gate.held)
         table = self.table
