@@ -315,4 +315,5 @@ def test_msi_uninstall_is_in_finally_after_readiness():
     assert "-AllowAbsent:(-not $Installed)" in script
     assert "get-filehash -algorithm sha256" in script.lower()
     assert "machine PATH still has $BinDir after uninstall" in script
-    assert '@("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd")' in script
+    assert '@("freefall.cmd", "freefall-brain.cmd")' in script
+    assert '@("freefall.exe", "freefall-brain.exe", "freefall-windows.exe")' in script
