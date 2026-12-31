@@ -1079,10 +1079,13 @@ class LiveAgent:
         if op == "delegate":
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
-            text = full_delegate_text(text, getattr(self, "user_text", ""))
-            url = wikipedia_url_hint(text)
-            if url:
-                text = f"{text}\nOpen this exact URL directly first: {url}"
+            from ..tasks import queue as task_queue
+
+            if task_queue.split(text) is None:
+                text = full_delegate_text(text, getattr(self, "user_text", ""))
+                url = wikipedia_url_hint(text)
+                if url:
+                    text = f"{text}\nOpen this exact URL directly first: {url}"
             try:
                 # The live model wrote this text: never a user task for memory.
                 t = await s.start(text, user=False)
@@ -1116,15 +1119,19 @@ class LiveAgent:
                     ),
                 }
             self._delegate = s.job
-            watcher = asyncio.create_task(self._watch_delegate(t["task_id"], s.job))
+            self._delegate_list = getattr(s, "list_job", None) if t.get("list") else None
+            watcher = asyncio.create_task(self._watch_delegate(t["task_id"], s.job, listed=t.get("list")))
             self.tasks.add(watcher)
             watcher.add_done_callback(self.tasks.discard)
-            return {
+            out = {
                 "ok": True,
                 "task_id": t["task_id"],
                 "state": t["state"],
                 "note": "the planner is working; you will get a note when it ends",
             }
+            if t.get("list"):
+                out["list"] = t["list"]
+            return out
         if op == "add":
             t = s.tasks.add(text)
             await s.publish_tasks()
@@ -1158,15 +1165,42 @@ class LiveAgent:
         self._delegate = getattr(s, "job", None)
         await self._watch_delegate(t["task_id"], self._delegate)
 
-    async def _watch_delegate(self, task_id: int, job: asyncio.Task | None = None) -> None:
-        if job is None:
-            job = self.s.job
-        if job is not None:
-            # Only the session should cancel the job, not the watcher.
-            await asyncio.shield(asyncio.gather(job, return_exceptions=True))
-        d = self.s.describe(self.s.tasks.get(task_id))
-        note = (d.get("notes") or [""])[-1]
-        await self.backend.send_text(f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+    async def _watch_delegate(
+        self, task_id: int, job: asyncio.Task | None = None, listed: list[int] | None = None
+    ) -> None:
+        s = self.s
+        if not listed:
+            if job is None:
+                job = s.job
+            if job is not None:
+                # Only the session should cancel the job, not the watcher.
+                await asyncio.shield(asyncio.gather(job, return_exceptions=True))
+            d = s.describe(s.tasks.get(task_id))
+            note = (d.get("notes") or [""])[-1]
+            await self.backend.send_text(
+                f"[Freefall note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500]
+            )
+            return
+        runner = getattr(s, "list_job", None)
+        try:
+            if runner is not None:
+                await asyncio.shield(runner)
+        except asyncio.CancelledError:
+            if runner is not None and not runner.done():
+                runner.cancel()
+            if getattr(s, "list_job", None) is runner and s.job is not None and not s.job.done():
+                s.job.cancel()
+            raise
+        except Exception:
+            pass
+        parts = []
+        for tid in listed:
+            if (t := s.tasks.get(tid)) is None:
+                continue
+            d = s.describe(t)
+            note = (d.get("notes") or [""])[-1]
+            parts.append(f"#{tid} {d['state']}" + (f": {note}" if note else ""))
+        await self.backend.send_text(("[Freefall note] Delegated task list ended. " + "; ".join(parts))[:500])
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

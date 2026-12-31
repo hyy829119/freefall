@@ -29,6 +29,7 @@ from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgra
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 from .. import redact
+from ..tasks import queue
 from ..private_fs import require_private_dir
 
 _CONTROL_LINE_LIMIT = 2 << 20  # 2 MiB: holds a 6-30 s PCM16 mic-test clip as base64
@@ -167,6 +168,8 @@ class Hub:
                     await s.emit("error", code="dry_run_only", message=str(exc))
                 except MissingKey as exc:
                     await s.emit("error", code="missing_key", message=str(exc))
+                except queue.AllChecked as exc:
+                    await s.emit("error", code="nothing_to_do", message=str(exc))
                 except (
                     ValueError,
                     TypeError,

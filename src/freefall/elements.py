@@ -109,6 +109,7 @@ class ElementTable:
     elements: dict[int, dict]
     truncated: bool = False
     t: float = field(default_factory=time.monotonic)
+    offscreen: list[dict] = field(default_factory=list)
     app: str | None = None
 
     def get(self, n: int) -> dict | None:
@@ -174,18 +175,21 @@ def parse_table(data: dict) -> ElementTable:
         raise ValueError("invalid element table frame size")
     if not isinstance(els, list) or len(els) > MAX_WIRE_ELEMENTS:
         raise ValueError("invalid or oversized element list")
+    hidden = data.get("offscreen", [])
+    if not isinstance(hidden, list) or len(hidden) > MAX_WIRE_ELEMENTS:
+        raise ValueError("invalid or oversized offscreen element list")
     w, h = frame
-    out: dict[int, dict] = {}
-    for e in els:
+
+    def _parse_el(e: Any) -> dict[str, Any] | None:
         if not isinstance(e, dict):
             raise ValueError("invalid element")
-        n, role = _int(e.get("n")), _clean_text(e.get("role"))
+        role = _clean_text(e.get("role"))
         box = [_int(e.get(k)) for k in ("x", "y", "w", "h")]
-        if n is None or n < 1 or role is None or None in box or n in out:
+        if role is None or None in box:
             raise ValueError("invalid element")
         x, y, ew, eh = box
         if ew <= 0 or eh <= 0 or not (0 <= x + ew // 2 < w and 0 <= y + eh // 2 < h):
-            continue  # not on the frame: the model cannot see it, so it does not get it
+            return None
         el: dict[str, Any] = {"role": role[:64], "x": x, "y": y, "w": ew, "h": eh}
         for k in TEXT_KEYS:
             v = _clean_text(e.get(k))
@@ -195,12 +199,39 @@ def parse_table(data: dict) -> ElementTable:
             el["enabled"] = False
         if e.get("layer") in LAYERS:
             el["layer"] = e["layer"]
+        return el
+
+    out: dict[int, dict] = {}
+    for e in els:
+        if not isinstance(e, dict):
+            raise ValueError("invalid element")
+        n = _int(e.get("n"))
+        if n is None or n < 1 or n in out:
+            raise ValueError("invalid element")
+        el = _parse_el(e)
+        if el is None:
+            continue  # not on the frame: the model cannot see it, so it does not get it
         out[n] = el
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
+    offscreen: list[dict] = []
+    for e in hidden:
+        el = _parse_el(e)
+        if el is not None:
+            el["offscreen"] = True
+            offscreen.append(el)
+            if len(offscreen) >= MAX_ELEMENTS:
+                break
     return ElementTable(
-        table, seq, w, h, out, truncated=data.get("truncated") is True or capped, app=_clean_text(data.get("app"))
+        table,
+        seq,
+        w,
+        h,
+        out,
+        truncated=data.get("truncated") is True or capped,
+        offscreen=offscreen,
+        app=_clean_text(data.get("app")),
     )
 
 

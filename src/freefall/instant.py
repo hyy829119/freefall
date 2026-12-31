@@ -30,13 +30,15 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
-from .commands import MAX_TYPE_CHARS, quote
+from .commands import MAX_TYPE_CHARS, element_name, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
+from .elements import SECURE_ROLES
 from .open_links import instant_link, link_error
 
 REPEAT_WINDOW_S = 15.0
@@ -888,6 +890,64 @@ def match(
     if m and (repeat := _repeat(last_scroll, now, app)) is not None:
         return Intent("repeat", dx=repeat[0], dy=repeat[1], scale=0.5 if m.group(2) else 1.0)
     return None
+
+
+PRESSABLE_ROLES = frozenset(
+    {
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXMenuItem",
+        "AXMenuButton",
+        "AXPopUpButton",
+        "AXLink",
+        "AXTab",
+        "AXDisclosureTriangle",
+        # The Windows and Linux clients' roles (elements.ACTIONABLE).
+        "button",
+        "link",
+        "tab",
+        "menuitem",
+        "checkbox",
+        "radio",
+    }
+)
+_CHROME_NAMES = frozenset({"WindowSharingSessionButton"})
+
+
+def is_chrome(el: dict) -> bool:
+    return any(el.get(k) in _CHROME_NAMES for k in ("title", "label", "id"))
+
+
+def _same_name(name: str) -> str:
+    """A name as it is compared: NFC, case-folded, one space between words,
+    without a trailing ellipsis ("Save…" is what "save" names)."""
+    s = " ".join(unicodedata.normalize("NFC", name).casefold().split())
+    return s.removesuffix("…").removesuffix("...").rstrip()
+
+
+def named_control(table, name: str) -> int | None:
+    """The id of the one pressable control called `name` in `table`, or None."""
+    if table is None or table.truncated or not name:
+        return None
+    want = _same_name(name)
+    if not want:
+        return None
+    elements = {n: el for n, el in table.elements.items() if not is_chrome(el)}
+    hits = [
+        (n, el)
+        for n, el in elements.items()
+        if el.get("role") in PRESSABLE_ROLES and _same_name(element_name(el)) == want
+    ]
+    hidden = any(_same_name(element_name(el)) == want for el in table.offscreen)
+    if len(hits) != 1 or hidden:
+        return None
+    n, el = hits[0]
+    if el.get("role") in SECURE_ROLES or el.get("enabled") is False:
+        return None
+    if any(e.get("layer") for e in elements.values()) and not el.get("layer"):
+        return None
+    return n
 
 
 def _scaled(v: int, k: float) -> int:

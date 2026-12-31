@@ -8,6 +8,7 @@ from typing import AsyncIterator, Sequence
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, stream_status
+from .planner_tools import commands, has_planner_tools
 
 
 def default_thinking(model: str) -> dict | None:
@@ -66,6 +67,7 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
 
 
 class GeminiProvider:
+    planner_tools = True
     supports_images = True
     supports_audio_in = True  # via inline audio parts; the MVP streams text only
     # Gemini writes points on a 0-1000 grid whatever the prompt asks; the brain
@@ -95,9 +97,23 @@ class GeminiProvider:
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming(finished=False)
         payload = build_payload(messages, images, max_tokens, self.thinking)
+        planner = has_planner_tools(tools)
+        if tools:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {"name": t.name, "description": t.description, "parametersJsonSchema": t.parameters}
+                        for t in tools
+                    ]
+                }
+            ]
+        if planner:
+            payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
         retried = False
         while True:
             yielded = False
+            calls: list[tuple] = []
+            finished = False
             try:
                 async for ev in sse_json(
                     url, headers=headers, payload=payload, timing=self.timing, base_url=self.base_url
@@ -112,9 +128,18 @@ class GeminiProvider:
                         )
                     for cand in ev.get("candidates", []):
                         self.timing.mark_stop(cand.get("finishReason"))
+                        if cand.get("finishReason"):
+                            finished = cand["finishReason"] == "STOP"
                         if cand.get("finishReason") == "MAX_TOKENS":
                             self.timing.truncated = True
                         for part in cand.get("content", {}).get("parts", []):
+                            if planner:
+                                if "functionCall" in part and not part.get("thought"):
+                                    call = part["functionCall"]
+                                    calls.append((call.get("name"), call.get("args")))
+                                    self.timing.mark_token()
+                                    yielded = True
+                                continue
                             text = part.get("text")
                             if text and not part.get("thought"):
                                 self.timing.mark_token()
@@ -139,6 +164,8 @@ class GeminiProvider:
             if retried and yielded:
                 self.thinking = None
             self.timing.mark_done()
+            if planner:
+                yield commands(calls, finished and not self.timing.truncated)
             return
 
 

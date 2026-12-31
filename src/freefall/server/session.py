@@ -44,7 +44,7 @@ from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
 from ..safety.gate import TypedLine
-from ..tasks import TaskStore
+from ..tasks import TaskStore, queue
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
@@ -392,6 +392,15 @@ class Session:
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
         self.job = None
+        # A task list (tasks/queue.py) runs its tasks one after another from
+        # this job; each task still runs as `job`. Busy while it runs.
+        self.list_job = None
+        self.list = None
+        self.list_typed: set[int] = set()
+        self.last_planned = None
+        self.ends: dict[int, str] = {}
+        self.asked: set[int] = set()
+        self.closing = False
         # A Live `act` or `draw` batch holds the turn (live_turn). idle()
         # watches this as well as `job`: Live does not use `job`, and a second
         # turn would share one cmd_id. acting_owner is the Live tool task that
@@ -491,6 +500,7 @@ class Session:
         # here; it reaches only the planner prompt.
         self.memory = ""
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
+        self.typed_tasks: set[int] = set()  # task ids typed via text box / CLI
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy, app) of the last scroll that ran: "again"
@@ -1014,7 +1024,7 @@ class Session:
                 if not replay and not required and self.turn_busy() and is_stop(d["text"]):
                     await self.stop()  # typed "stop" while a task runs: as when it is said (#3627)
                 else:
-                    await self.start(d["text"], user=not replay)
+                    await self.start(d["text"], user=not replay, typed=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1110,18 +1120,33 @@ class Session:
         elif (line := draw.feedback_line(kind, ids, by)) not in self.draw_notes:
             self.draw_notes = (self.draw_notes + [line])[-4:]
 
+    def task_state(self, t) -> str:
+        if t.status == "done" and t.id == self.current:
+            return "active"
+        return t.status
+
     def describe(self, t):
         if t is None:
             raise ValueError("unknown task")
         return dict(
             task_id=t.id,
             title=t.title,
-            state="stopped" if t.id in self.stopped else t.status,
+            state="stopped" if t.id in self.stopped else self.task_state(t),
             notes=self.tasks.notes(t.id),
             # "user": typed, spoken or re-activated in the app. The app's
             # memory keeps only these, never a task the model added.
             origin="user" if t.id in self.user_tasks else "model",
         )
+
+    def describe_mcp(self, t):
+        d = self.describe(t)
+        if d["state"] == "stopped":
+            d["outcome"] = "stopped"
+        elif d["state"] == "done":
+            d["outcome"] = "needs_input" if t.id in self.asked else "completed"
+        else:
+            d["outcome"] = None
+        return d
 
     async def publish_tasks(self, completed=None, candidate=None):
         if self.ws is None:
@@ -1201,11 +1226,18 @@ class Session:
                 decision = get_decider(decider or cfg.decider, cfg)
             except Exception:
                 decision = None  # no key yet: the gate's offline checker answers
-        sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider), mode=task_mode)
+        spec = provider or cfg.provider
+        planned = planning and model is None
+        sink = WireSink(self, scripted=planning and scripted(spec), mode=task_mode)
         sync_held(sink.held, self.state.get("held", []))
         guide = task_mode == "guide"
         b = SessionBrain(
-            provider=model or get_provider(provider or cfg.provider, cfg),
+            provider=model or get_provider(spec, cfg),
+            escalation_provider=(
+                get_provider(cfg.escalate_model, cfg)
+                if planned and spec == cfg.provider and cfg.escalate_model and not scripted(spec)
+                else None
+            ),
             decider=decision,
             ring=self.ring,
             executor=sink,
@@ -1220,6 +1252,7 @@ class Session:
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self._frame_ready(f, self._fresh_cutoff),
             config=BrainConfig(
+                planner_tools=cfg.planner_tools if planned else "off",
                 dry_run=task_mode == "dry-run",
                 max_turns=cfg.turns_for(task_mode),
                 max_seconds=cfg.max_seconds,
@@ -1316,9 +1349,16 @@ class Session:
         self._history.append((self.clock.now(), task_mode, t.title[:300], outcome[:400], t.id in self.user_tasks))
         del self._history[:-TASK_HISTORY]
 
+    def planning_busy(self):
+        return (self.job is not None and not self.job.done()) or (
+            self.list_job is not None and not self.list_job.done()
+        )
+
     def turn_busy(self):
-        """True while a planner task or a Live `act` owns the single turn."""
-        return self.stopping or self.acting or (self.job is not None and not self.job.done())
+        """True while a planner task or a Live `act` owns the single turn, and
+        between the tasks of a task list (except for the list's own runner)."""
+        listing = self.list_job is not None and not self.list_job.done() and asyncio.current_task() is not self.list_job
+        return self.stopping or self.acting or listing or (self.job is not None and not self.job.done())
 
     def idle(self):
         if self.turn_busy():
@@ -1361,13 +1401,26 @@ class Session:
         front = self.state.get("frontmost_app")
         return self.target_app or (front if isinstance(front, str) else None)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, carry=None, typed=False):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        if (
+            user
+            and key is None
+            and text.strip()
+            and self.planning_busy()
+            and not (self.stopping or self.acting)
+            and self.plain_request(text, provider)
+        ):
+            return await self.queue_next(text, mode, provider, decider, user, typed)
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
+        if key is None and (listed := queue.split(text)) is not None:
+            if not listed.items:
+                raise queue.AllChecked()
+            return await self.start_list(listed, mode, provider, decider, user, typed)
         task_mode = mode or self.mode
         self.validate_mode(task_mode)
         routine = None
@@ -1399,18 +1452,165 @@ class Session:
             raise DryRunOnly()
         # Keep self.mode as the user's session mode only; pass task_mode down
         # to the task's brain and executor (#2268 candidate 2).
-        b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None, mode=task_mode)
+        brain_kw = {"mode": task_mode} if task_mode != self.mode else {}
+        b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None, **brain_kw)
+        if carry is not None and hasattr(b, "carry_sends"):
+            b.carry_sends(carry)
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=task_mode)
         if user:
             self.user_tasks.add(t.id)
+        if typed:
+            self.typed_tasks.add(t.id)
+        b.typed_task = t.id in self.typed_tasks
         self.stopped.discard(t.id)
+        self.asked.discard(t.id)
         self.current = t.id
         if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self._start_job(self.plan, b, t, routine)
         return self.describe(t)
+
+    async def start_list(self, listed, mode=None, provider=None, decider=None, user=False, typed=False):
+        """Run a parsed task list one task after another."""
+        self.validate_mode(mode or self.mode)
+        self.require_key(provider or self.cfg.provider)
+        entries = [(self.tasks.add(text).id, mode, provider, decider, user) for text in listed.items]
+        ids = [e[0] for e in entries]
+        if user:
+            self.user_tasks.update(ids)
+        if typed:
+            self.typed_tasks.update(ids)
+        try:
+            first = await self.start(listed.items[0], mode, provider, decider, key=ids[0], user=user, typed=typed)
+        except Exception:
+            for tid in ids:
+                self.tasks.done(tid)
+                self.stopped.add(tid)
+            await self.publish_tasks()
+            raise
+        self.list = (listed, entries)
+        self.list_job = asyncio.create_task(self.run_list())
+        return {**first, "list": ids}
+
+    def plain_request(self, text, provider=None):
+        if routines.match(self.routines, text):
+            return False
+        if provider is not None:
+            return True
+        app = self.input_app()
+        return (
+            instant.match(text, last_scroll=self.last_scroll, now=self.clock.now(), platform=self.platform, app=app)
+            is None
+        )
+
+    async def queue_next(self, text, mode=None, provider=None, decider=None, user=False, typed=False):
+        if queue.KEEP_GOING.match(text):
+            more = queue.TaskList([], keep_going=True)
+        else:
+            more = queue.split(text) or queue.TaskList([text.strip()])
+            if not more.items:
+                raise queue.AllChecked()
+        if self.list is None:
+            if self.list_job is not None and not self.list_job.done():
+                await asyncio.wait([self.list_job])
+                return await self.start(text, mode, provider, decider, user=user, typed=typed)
+            if self.current is None or (running := self.tasks.get(self.current)) is None:
+                raise ValueError("busy, stop the active task first")
+            self.list = (queue.TaskList([running.title]), [(running.id, None, None, None, False)])
+            self.list_job = asyncio.create_task(self.run_list())
+        listed, entries = self.list
+        if len(entries) + len(more.items) > queue.MAX_ITEMS:
+            raise ValueError(f"busy: a task list has at most {queue.MAX_ITEMS} tasks")
+        self.validate_mode(mode or self.mode)
+        listed.keep_going = listed.keep_going or more.keep_going
+        added = []
+        for item in more.items:
+            before = entries[-1][0]
+            t = self.tasks.add(item)
+            if user:
+                self.user_tasks.add(t.id)
+                if before == self.current or before in self.asked:
+                    self.list_typed.add(t.id)
+            if typed:
+                self.typed_tasks.add(t.id)
+            listed.items.append(item)
+            entries.append((t.id, mode, provider, decider, user))
+            added.append(t)
+        log(f"queued {len(added)} task(s) after the running one")
+        await self.publish_tasks()
+        shown = added[0].id if added else entries[-1][0]
+        return {**self.describe(self.tasks.get(shown)), "list": [e[0] for e in entries]}
+
+    def list_status(self, tid):
+        status = self.ends.pop(tid, None)
+        if tid in self.asked:
+            return "asked"
+        if tid in self.stopped:
+            return "stopped" if self.stopping or self.closing or status == "stopped" else "failed"
+        return "done"
+
+    async def run_list(self):
+        listed, entries = self.list
+
+        async def run_one(i, text):
+            tid, mode, provider, decider, user = entries[i]
+            if i:
+                t = self.tasks.get(tid)
+                if t is None or t.status == "done":
+                    return "skipped"
+                earlier = {e[0] for e in entries[:i]}
+                carry = self.last_planned[1] if self.last_planned and self.last_planned[0] in earlier else None
+                try:
+                    await self.start(t.title, mode, provider, decider, key=tid, user=user, carry=carry)
+                except Exception as exc:
+                    message = f"Task did not start: {error_text(exc)}"[:300]
+                    self.tasks.note(message, tid)
+                    self.tasks.done(tid)
+                    self.stopped.add(tid)
+                    log(f"task {tid} refused at start: {message}")
+                    await self.emit("error", code="task", message=message)
+                    return "failed"
+            if self.job is not None:
+                await asyncio.wait([self.job])
+            return self.list_status(tid)
+
+        try:
+            ended = await queue.run_list(
+                listed,
+                run_one,
+                stopped=lambda: self.stopping or self.closing,
+                answers=lambda i: i < len(entries) and entries[i][0] in self.list_typed,
+            )
+        except asyncio.CancelledError:
+            self.list = None
+            self.end_list_tasks(entries)
+            raise
+        except Exception as exc:
+            ended = queue.ListResult(not_run=[], why=f"failed: {error_text(exc)}")
+            log(f"task list failed: {ended.why}")
+        self.list = None
+        ids = [e[0] for e in entries]
+        self.list_typed.difference_update(ids)
+        message = queue.report(ended, len(ids))
+        log(message)
+        for tid in ids[len(ended.ran) :]:
+            if (t := self.tasks.get(tid)) is not None and t.status != "done":
+                self.tasks.note(f"Not started: {ended.why or 'the list ended'}", tid)
+                self.tasks.done(tid)
+                self.stopped.add(tid)
+        if ended.not_run and ended.why != "stopped":
+            await self.emit("error", code="task_list", message=message[:300])
+        await self.publish_tasks()
+
+    def end_list_tasks(self, entries):
+        for tid, *_ in entries:
+            self.list_typed.discard(tid)
+            self.ends.pop(tid, None)
+            if (t := self.tasks.get(tid)) is not None and t.status != "done":
+                self.tasks.done(tid)
+                self.stopped.add(tid)
 
     def note_frames_held(self, reason):
         """client.state's frames_held: a short reason while the client holds
@@ -1548,15 +1748,20 @@ class Session:
             # "asked": the model put a question to the user (spoken as a say
             # line); the user answers with a new request. Not a failure.
             if result.status in ("done", "asked"):
+                self.ends[t.id] = result.status
+                if result.status == "asked":
+                    self.asked.add(t.id)
                 self.tasks.note(result.summary or result.status, t.id)
                 if getattr(b, "recording", None) is not None:
                     candidate = b.recording.candidate(result.status)
             else:
+                self.ends[t.id] = result.status
                 message = failure_message(result)
                 self.tasks.note(failure_note(result, message), t.id)
                 self.stopped.add(t.id)
                 log(f"task {t.id} {result.status}: {message}")
                 await self.emit("error", code=result.status, message=message)
+            self.last_planned = (t.id, b)
         except TimeoutError:
             message = "Task exceeded its time limit"
             self.stopped.add(t.id)
@@ -1672,6 +1877,16 @@ class Session:
                 and isinstance(failed[0].extra.get("error"), str)
                 else ""
             )
+            if err_code == "open_not_found" and intent.kind == "open":
+                from ..open_sites import site_for
+
+                site = site_for(intent.text) if not self.private_capture else None
+                if site is not None:
+                    b = self.brain(decider=decider, model=NoModel(), mode=task_mode)
+                    lines = instant.plan(replace(intent, text=site), frame.width, frame.height, None)
+                    await b.raw(lines)
+                    failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
+                    err_code = ""
             if err_code == "open_not_found" and self._can_fallback_instant_open(intent, task_mode):
                 log(f"task {t.id} instant open_not_found ({intent.text!r}); falling back to planner")
                 handoff = self.brain(decider=decider, planning=True, mode=task_mode)
@@ -1993,7 +2208,7 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.transcription, self.list_job, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
@@ -2007,6 +2222,10 @@ class Session:
                 # hold that send for tens of seconds: stop waits for it only briefly.
                 waits.append(asyncio.wait(tools, timeout=LIVE_TOOL_STOP_WAIT_S))
             await asyncio.gather(*waits)
+            if self.list is not None:
+                _, entries = self.list
+                self.list = None
+                self.end_list_tasks(entries)
             if self.current:
                 self.stopped.add(self.current)
                 self.tasks.done(self.current)
@@ -2024,6 +2243,7 @@ class Session:
                 await self.label("Paused")
 
     async def close(self):
+        self.closing = True
         async with AsyncExitStack() as cleanup:
             if self.telemetry:
                 cleanup.callback(self.telemetry.close)
@@ -2044,6 +2264,8 @@ class Session:
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
+            if args.get("key") is None and (listed := queue.split(args.get("text") or "")) and not listed.items:
+                raise queue.AllChecked()
         if self.local and op in ("observe", "run_task", "act", "decide") and not self.capture:
             from ..capture.backends import make_backend
             from ..capture.capturer import Capturer
@@ -2085,14 +2307,14 @@ class Session:
                         out["elements"] = table.lines()
                 return out
             case "tasks":
-                return [self.describe(t) for t in self.tasks.list()]
+                return [self.describe_mcp(t) for t in self.tasks.list()]
             case "task_status":
                 t = self.tasks.get(args["id"])
                 if t is None:
                     # Ids are unique per brain, so this is an id from an
                     # earlier app session (or none at all): never another task.
                     raise ValueError("unknown task: not started in this app session")
-                return self.describe(t)
+                return self.describe_mcp(t)
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])

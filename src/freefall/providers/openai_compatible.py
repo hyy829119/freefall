@@ -13,6 +13,7 @@ from ..config import DEFAULT_BASE_URLS, _is_loopback, check_base_url
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, prompt_cache_key, stream_status
+from .planner_tools import commands, has_planner_tools
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -252,9 +253,17 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        planner = has_planner_tools(tools)
         for attempt in range(3):
             self.timing = StreamTiming(finished=False)
             body = self.payload(messages, images, max_tokens, reasoning_effort)
+            if tools:
+                body["tools"] = [{"type": "function", "function": vars(t)} for t in tools]
+            if planner:
+                body.update(tool_choice="required", parallel_tool_calls=False)
+            name = arguments = ""
+            call_id = None
+            finished = False
             yielded = False
             try:
                 async for ev in sse_json(
@@ -278,11 +287,27 @@ class OpenAICompatibleProvider:
                         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                         if isinstance(reasoning, str) and reasoning:
                             self.timing.record_reasoning(reasoning)
-                        text = delta.get("content")
-                        if text:
-                            yielded = True
-                            self.timing.mark_token()
-                            yield text
+                        if planner:
+                            for part in delta.get("tool_calls") or []:
+                                if finished or choice.get("index", 0) != 0 or part.get("index", 0) != 0:
+                                    raise ProviderError("Unexpected additional planner call")
+                                if part.get("id"):
+                                    if call_id is not None and part["id"] != call_id:
+                                        raise ProviderError("Unexpected additional planner call")
+                                    call_id = part["id"]
+                                fn = part.get("function") or {}
+                                name += fn.get("name") or ""
+                                arguments += fn.get("arguments") or ""
+                                yielded = True
+                                self.timing.mark_token()
+                            if choice.get("finish_reason"):
+                                finished = choice["finish_reason"] == "tool_calls"
+                        else:
+                            text = delta.get("content")
+                            if text:
+                                yielded = True
+                                self.timing.mark_token()
+                                yield text
                     usage = ev.get("usage")
                     if isinstance(usage, dict):
                         self.timing.input_tokens = usage.get("prompt_tokens")
@@ -298,12 +323,17 @@ class OpenAICompatibleProvider:
                         created = usage.get("cache_creation_input_tokens")
                         if isinstance(created, int) and not isinstance(created, bool) and created >= 0:
                             self.timing.cache_creation_tokens = created
+                        cost = usage.get("cost")
+                        if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0:
+                            self.timing.cost_usd = float(cost)
                         details = usage.get("completion_tokens_details")
                         if isinstance(details, dict) and isinstance(details.get("reasoning_tokens"), int):
                             rt = details["reasoning_tokens"]
                             if not isinstance(rt, bool) and rt >= 0:
                                 self.timing.reasoning_tokens = rt
                 self.timing.mark_done()
+                if planner:
+                    yield commands([(name, arguments)], finished and not self.timing.truncated)
                 return
             except ProviderError as exc:
                 if (

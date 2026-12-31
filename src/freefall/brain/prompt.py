@@ -294,6 +294,14 @@ Your own drawings (orange outlines, arrows, numbered badges, labels and cards wi
 """
 
 
+# `press "Name"` (named_press.py): added to ELEMENT_PROMPT when it is on.
+NAMED_PRESS_PROMPT = """press "Name"              (press the one control called exactly Name, found when the line runs; press button "Name" also names its role: button, link, tab, checkbox, radio, menuitem, popup, field, row or item)
+- Write the steps you can already foresee in one reply: after an open, a click or a press that brings up a control you know, press it by name on the next line (open "Maps", then press "Directions"; type a menu's filter, then press the option's label). Each press "Name" waits up to 6 s for its control to appear.
+- On a search results page name a result by the first two or more words of its title (press "How to boil"), never by one; for a video ad, press "Skip Ad" waits for its button.
+- Use #N for anything in this turn's list; use press "Name" only for a control that is not on screen yet. A name that matches no control or more than one does not run, and the rest of the reply is skipped.
+"""
+
+
 def _language_hint(language: str) -> str:
     if not language:
         return ""
@@ -320,6 +328,7 @@ def system_prompt(
     app_client: bool = False,
     draw: bool = True,
     draw_visible: bool = False,
+    named: bool = False,
 ) -> str:
     """The planner prompt in the coordinate space the model writes.
 
@@ -359,7 +368,11 @@ def system_prompt(
     if guide:
         el = (GUIDE_ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
         return prompt + el + seen + _language_hint(language)
-    el = (ELEMENT_PROMPT + (DRAW_ELEMENT_PROMPT if draw else "")) if elements else ""
+    el = (
+        (ELEMENT_PROMPT + (NAMED_PRESS_PROMPT if named else "") + (DRAW_ELEMENT_PROMPT if draw else ""))
+        if elements
+        else ""
+    )
     return prompt + el + (POINT_PROMPT if pointer else "") + seen + _language_hint(language)
 
 

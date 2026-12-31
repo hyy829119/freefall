@@ -56,10 +56,7 @@ from typing import Any
 from ..commands import SHOW_VERBS, element_names
 from ..decide.base import Question
 
-try:
-    from ..named_press import AD_MARK
-except ImportError:
-    AD_MARK = re.compile(r"^\s*(?:sponsored|skip\s+ads?|ad(?:\s*[·•]|\s+\d+\s+of\s+\d+)?|advertisement)\b", re.I)
+from ..named_press import AD_MARK
 from ..safety.gate import has_line_break
 from . import table_proof
 

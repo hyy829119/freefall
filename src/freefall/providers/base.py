@@ -255,6 +255,7 @@ class StreamTiming:
     output_tokens: int | None = None
     cached_tokens: int | None = None
     cache_creation_tokens: int | None = None
+    cost_usd: float | None = None
     reasoning_tokens: int | None = None
     reasoning_chars: int = 0
     reasoning_tail: str = ""

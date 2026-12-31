@@ -645,6 +645,31 @@ WINDOWS_SEND_COMBOS = [{"control", "return"}, {"option", "s"}]
 # client's `ax_focus` report).
 FOCUS_KEYS = {"return", "space"}
 SAFE_KEYS = {"up", "down", "left", "right", "tab", "escape", "pageup", "pagedown", "home", "end"}
+DELETE_KEYS = frozenset({"delete", "forwarddelete"})
+DELETE_REASON = "where Delete may delete what is selected"
+TEXT_INPUT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"}
+
+
+def text_input(el: object) -> bool:
+    """A text input on any client, a password field included."""
+    return isinstance(el, dict) and (
+        el.get("role") in TEXT_INPUT_ROLES or el.get("role") in TEXT_FIELD_ROLES or secure_field(el)
+    )
+
+
+def deletes_selection(keys: set[str], focus: Sequence[dict]) -> str:
+    """Why a line that puts down Delete or Forward Delete asks whatever the score."""
+    if not keys & DELETE_KEYS:
+        return ""
+    if not focus:
+        return f"the focused element is unknown, {DELETE_REASON}"
+    for el in focus:
+        if not text_input(el):
+            what = element_describe(el) if isinstance(el, dict) else "unknown"
+            return f"{what}, {DELETE_REASON}"
+    return ""
+
+
 SINGLE_LINE_ROLES = {"AXTextField", "AXSearchField", "AXComboBox", "field", "combobox"}
 ADDRESS_BAR_IDS = frozenset({"web_browser_address_and_search_field", "urlbar-input"})
 ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address"})
@@ -1571,7 +1596,8 @@ class SafetyGate:
         # Control characters are visible so neither can add a prompt line (#2304).
         what = visible_controls(self._describe(cmd, under, targets))
         target = f"\nTarget element (untrusted app text): {what}" if what else ""
-        action = f"Proposed action: {visible_controls(cmd.raw)}{target}"
+        raw_line = f"{cmd.raw} {cmd.comment}" if getattr(cmd, "comment", None) else cmd.raw
+        action = f"Proposed action: {visible_controls(raw_line)}{target}"
         text = f"{action}\n{context}".strip()
         images = [frame] if frame is not None else []
         t0 = time.perf_counter()
@@ -1648,6 +1674,7 @@ class SafetyGate:
         app: str | None = None,
         screen: Sequence[dict] = (),
         request: str | None = None,
+        focus: Sequence[dict] = (),
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -1701,6 +1728,10 @@ class SafetyGate:
                 # Tab moves focus mid-text; the space or line break after it
                 # presses whatever took focus.
                 floor = "the focused element is unknown"
+            if not floor and cmd.verb in ("press", "hold"):
+                del_why = deletes_selection(self.keys_down(cmd, held), focus or targets)
+                if del_why:
+                    floor = del_why
             if score is None:
                 # No usable score (a broken decider, see risk()): ask rather
                 # than read nothing as "no risk".

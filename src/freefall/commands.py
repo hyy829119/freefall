@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Union
 
 from . import draw
@@ -98,7 +98,11 @@ VERB_ALIASES = {
 # Element commands (internal verbs; the wire line is `press #N`, `type #N "..."`,
 # `focus #N`). They act on an accessibility element by its id in the table.
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
-MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
+# `press "Name"` (named_press.py): a control by name, resolved by the brain on
+# the table it has when the line runs, then sent as `el_press`. Only the
+# planner's parser reads it (`named=True`); it never reaches a client.
+NAMED_VERB = "el_named"
+MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy", NAMED_VERB} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
 # Mouse drawing in one turn, enforced by the brain where lines run (not only
 # said in the prompt): at most this many strokes (a `drag` line, or a `hold
@@ -258,6 +262,7 @@ class Command:
     # The line as the model wrote it, when `raw` was rewritten (coordinates
     # converted from the model's grid). Shown back to that model.
     source: str | None = None
+    comment: str = ""
 
     def summary(self) -> str:
         return self.raw
@@ -449,6 +454,74 @@ def _unquoted_line_break(text: str) -> bool:
     return False
 
 
+_NAMED_LINE = re.compile(r"(?:([A-Za-z][A-Za-z _-]{0,20}?)\s+)?(\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*')\s*$", re.S)
+
+
+def _named_line(verb_raw: str, rest: str, raw: str, index: int) -> Parsed | None:
+    """`press "Name"`, `press button "Name"`, `click "Name"`: a control by
+    name (named_press.py). None when `rest` is not one quoted name with an
+    optional role word before it (the line is read as before)."""
+    m = _NAMED_LINE.fullmatch(rest.strip())
+    if not m:
+        return None
+    from .named_press import ROLE_WORDS, role_word
+
+    def bad(reason: str) -> Rejected:
+        return Rejected(raw=raw, reason=reason, index=index)
+
+    role = None
+    if m.group(1):
+        role = role_word(m.group(1))
+        if role is None:
+            return bad(f"unknown role {m.group(1).strip()!r} in a named press; use one of {', '.join(ROLE_WORDS)}")
+    if verb_raw in {"rightclick", "right_click"}:
+        return bad('a right click needs coordinates or #N; press "Name" presses a control')
+    name = " ".join(_unquote(m.group(2)).split())
+    if not name:
+        return bad('press "Name" needs a name')
+    if len(name) > MAX_LABEL_CHARS or not name.isprintable():
+        return bad(f'press "Name" takes one control name of 1-{MAX_LABEL_CHARS} printable chars')
+    line = "press " + (f"{role} " if role else "") + quote(name)
+    return Command(NAMED_VERB, {"name": name, "role": role}, line, index, source=raw if raw != line else None)
+
+
+def _drop_comment(s: str) -> str:
+    """The line without a trailing `# comment` or `// comment`.
+    The cut comment stays on Command.comment for the safety gate only."""
+    m = re.match(r"([A-Za-z_]+)\b(.*)$", s, re.S)
+    if m is None:
+        return s
+    verb = m.group(1).lower()
+    if VERB_ALIASES.get(verb, verb) in STRING_VERBS:
+        text = m.group(2).strip()
+        text = text[1:].strip() if text.startswith(":") else text
+        if not text or text[0] not in "\"'":
+            return s
+    words = 0
+    i = m.end(1)
+    gap = True
+    while i < len(s):
+        ch = s[i]
+        if ch.isspace():
+            gap = True
+            i += 1
+            continue
+        if gap:
+            words += 1
+            gap = False
+            digit = s[i + 1 : i + 2] in tuple("0123456789")
+            if words >= 2 and (s.startswith("//", i) or (ch == "#" and not digit)):
+                return s[:i].rstrip()
+        if ch in "\"'":
+            end = _quote_end(s[i:])
+            if end < 0:
+                return s
+            i += end + 1
+            continue
+        i += 1
+    return s
+
+
 def parse_line(
     line: str,
     *,
@@ -457,6 +530,7 @@ def parse_line(
     index: int = 0,
     elements=None,
     platform: str | None = None,
+    named: bool = False,
 ) -> Parsed | None:
     """Parse one line. Returns None for blank lines and prose.
 
@@ -469,6 +543,23 @@ def parse_line(
         return None
     if _unquoted_line_break(s):
         return Rejected(raw=s, reason=LINE_BREAK_REASON, index=index)
+    cut = _drop_comment(s)
+    out = _parse_cut(cut, width=width, height=height, index=index, elements=elements, platform=platform, named=named)
+    if isinstance(out, Command) and cut != s:
+        out = replace(out, comment=s[len(cut) :].strip())
+    return out
+
+
+def _parse_cut(
+    s: str,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+    index: int = 0,
+    elements=None,
+    platform: str | None = None,
+    named: bool = False,
+) -> Parsed | None:
     # The guard above rejects structural breaks. Keep a quoted LF in
     # the argument so the gate can assess the full text (#2304).
     m = re.match(r"([A-Za-z_]+)\b(.*)$", s, re.S)
@@ -502,6 +593,10 @@ def parse_line(
 
     if verb == "focus" or (verb in {"press", "click", "type", "point"} and rest.startswith("#")):
         return _element_line(verb, verb_raw, m.group(1), rest, raw, index, elements)
+
+    if named and verb_raw in {"press", "click", "rightclick", "right_click"}:
+        if (p := _named_line(verb_raw, rest, raw, index)) is not None:
+            return p
 
     if verb == "point" and re.match(_NUM, rest):
         # Guide mode: show a place (the pointer overlay flies there with a label).
@@ -804,6 +899,7 @@ class LineParser:
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
     platform: str | None = None  # session OS so Windows `delete` -> `forwarddelete` (#2273)
+    named: bool = False  # read press "Name" as a named press (the planner's brain only)
 
     def __post_init__(self) -> None:
         if self.space not in COORDINATE_SPACES:
@@ -859,6 +955,7 @@ class LineParser:
                 index=self.count,
                 elements=self.elements,
                 platform=self.platform,
+                named=self.named,
             )
             if isinstance(p, Command):
                 p = grid_to_frame(p, self.width, self.height)
@@ -870,6 +967,7 @@ class LineParser:
                 index=self.count,
                 elements=self.elements,
                 platform=self.platform,
+                named=self.named,
             )
         if p is None:
             if stripped:

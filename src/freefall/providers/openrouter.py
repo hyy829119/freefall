@@ -3,11 +3,25 @@ e.g. openrouter:google/gemini-3.1-flash-lite or openrouter:qwen/qwen2.5-vl-72b-i
 
 from __future__ import annotations
 
-from typing import Sequence
+import logging
+from typing import AsyncIterator, Sequence
 
 from .anthropic import EPHEMERAL_CACHE, MAX_CACHE_BREAKPOINTS
-from .base import Frame, Message, ProviderError
+from .base import Frame, Message, ProviderError, ToolSpec
 from .openai_compatible import OpenAICompatibleProvider
+
+log = logging.getLogger(__name__)
+
+# Reasoning tokens a mandatory-reasoning model may spend at effort "low" on
+# top of the turn's own max_tokens. Billed only when used.
+REASONING_HEADROOM = 2048
+MANDATORY_REASONING = {"effort": "low", "exclude": True}
+
+
+def reasoning_mandatory(exc: ProviderError) -> bool:
+    """OpenRouter refused `reasoning: {enabled: false}` for this model."""
+    text = str(exc)
+    return text.startswith("HTTP 400 from ") and "reasoning is mandatory" in text.lower()
 
 
 def _apply_anthropic_cache_control(messages: list[dict]) -> None:
@@ -41,7 +55,9 @@ def _apply_anthropic_cache_control(messages: list[dict]) -> None:
 
 
 class OpenRouterProvider(OpenAICompatibleProvider):
+    planner_tools = True
     vendor = "openrouter"
+    reasoning_required = False
 
     def headers(self) -> dict[str, str]:
         if not self._key:
@@ -53,10 +69,14 @@ class OpenRouterProvider(OpenAICompatibleProvider):
     def payload(
         self, messages: list[Message], images: Sequence[Frame], max_tokens: int, reasoning_effort: str | None = None
     ) -> dict:
-        # OpenRouter never sends reasoning_effort; keep reasoning disabled explicitly.
-        p = super().payload(messages, images, max_tokens)
-        # Keep latency low: no reasoning tokens unless the model requires them.
-        p["reasoning"] = {"enabled": False}
+        # OpenRouter never sends reasoning_effort; keep reasoning disabled unless required.
+        if self.reasoning_required:
+            p = super().payload(messages, images, max_tokens + REASONING_HEADROOM)
+            p["reasoning"] = dict(MANDATORY_REASONING)
+        else:
+            p = super().payload(messages, images, max_tokens)
+            # Keep latency low: no reasoning tokens unless the model requires them.
+            p["reasoning"] = {"enabled": False}
         p["usage"] = {"include": True}
         route = self.model.lower()
         if route.startswith("openai/") and self.prompt_cache_key:
@@ -64,6 +84,31 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         elif route.startswith("anthropic/"):
             _apply_anthropic_cache_control(p["messages"])
         return p
+
+    async def stream(
+        self,
+        messages: list[Message],
+        *,
+        images: Sequence[Frame] = (),
+        tools: Sequence[ToolSpec] = (),
+        max_tokens: int = 800,
+        reasoning_effort: str | None = None,
+    ) -> AsyncIterator[str]:
+        try:
+            async for text in super().stream(
+                messages, images=images, tools=tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort
+            ):
+                yield text
+            return
+        except ProviderError as exc:
+            if self.reasoning_required or not reasoning_mandatory(exc):
+                raise
+        self.reasoning_required = True
+        log.warning("openrouter: %s refused reasoning off; asking once more with low reasoning effort", self.model)
+        async for text in super().stream(
+            messages, images=images, tools=tools, max_tokens=max_tokens, reasoning_effort=reasoning_effort
+        ):
+            yield text
 
 
 async def list_models(base_url: str = "https://openrouter.ai/api/v1") -> list[dict]:

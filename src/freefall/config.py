@@ -69,6 +69,8 @@ DEFAULT_BASE_URLS: dict[str, str] = {
 }
 
 FREEFALL_ENVS = {
+    "FREEFALL_ESCALATE_MODEL": "escalate_model",
+    "FREEFALL_PLANNER_TOOLS": "planner_tools",
     "FREEFALL_POINTER": "pointer",
     "FREEFALL_DEXTER_URL": "dexter_url",
     "FREEFALL_POINTER_GUARD_BOX": "pointer_guard_box",
@@ -117,6 +119,7 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Where the screen and the voice go: a cloned repo must not pick
         # another company than the one the user chose.
         "provider",
+        "escalate_model",
         "stt",
         "stt_base_url",
         "stt_early",
@@ -313,6 +316,8 @@ DRIVE_MAX_TURNS = 10
 @dataclass
 class Config:
     provider: str = "openrouter:google/gemini-3.1-flash-lite"
+    escalate_model: str = ""
+    planner_tools: str = "off"
     decider: str = "openai:gpt-6-luna"
     dry_run: bool = True
 
@@ -788,6 +793,14 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             "(check FREEFALL_POINTER_SPACE or the config file)"
         )
     cfg.pointer_grounding_space = gspace
+    ptools = str(cfg.planner_tools or "off").strip().lower()
+    if ptools not in ("off", "auto", "on"):
+        raise ConfigError(
+            f"planner_tools must be off, auto or on, not {cfg.planner_tools!r} "
+            "(check --planner-tools, FREEFALL_PLANNER_TOOLS or the config file)"
+        )
+    cfg.planner_tools = ptools
+    cfg.escalate_model = str(cfg.escalate_model or "").strip()
     return cfg
 
 

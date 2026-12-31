@@ -11,6 +11,9 @@ import httpx
 from . import _http
 from ._http import _parse_retry_after, _safe_error_text, client
 from .base import Frame, Message, ProviderError, StreamTiming, prompt_cache_key
+from .planner_tools import commands, has_planner_tools
+
+_DEFAULT_HTTP_CLIENT = client
 
 # The reply is complete at response.completed. Its connection is kept for the
 # next turn only if the response is read to its end, which follows at once; a
@@ -44,6 +47,7 @@ def inputs(messages, images):
 
 
 class OpenAIResponses:
+    planner_tools = True
     supports_images = True
     supports_audio_in = False
 
@@ -102,6 +106,7 @@ class OpenAIResponses:
         if any(ord(c) <= 32 or ord(c) >= 127 for c in key):
             raise ProviderError("OPENAI_API_KEY must contain printable ASCII characters only (no spaces)")
         effort = (reasoning_effort if reasoning_effort is not None else self.reasoning_effort).strip()
+        planner = has_planner_tools(tools)
         for attempt in range(2):
             self.timing = StreamTiming()
             body = {
@@ -114,9 +119,13 @@ class OpenAIResponses:
             }
             if tools:
                 body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
+            if planner:
+                for tool in body["tools"]:
+                    tool["strict"] = False
+                body.update(tool_choice="required", parallel_tool_calls=False)
             if effort and not self._drop_reasoning:
                 body["reasoning"] = {"effort": effort}
-            c = client(self.base_url)
+            c = client(self.base_url) if client is not _DEFAULT_HTTP_CLIENT else _http.client(self.base_url)
             try:
                 async with c.stream(
                     "POST",
@@ -149,6 +158,8 @@ class OpenAIResponses:
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
+                            if planner:
+                                raise ProviderError("Missing completed tool response")
                             self.timing.mark_done()
                             return
                         try:
@@ -159,7 +170,9 @@ class OpenAIResponses:
                             raise ProviderError("OpenAI Responses: malformed SSE event")
                         saw_event = True
                         kind = event["type"]
-                        if kind == "response.output_text.delta":
+                        if planner and kind == "response.function_call_arguments.delta":
+                            self.timing.mark_token()
+                        elif kind == "response.output_text.delta" and not planner:
                             delta = event.get("delta")
                             if not isinstance(delta, str):
                                 raise ProviderError("OpenAI Responses: malformed text delta event")
@@ -179,6 +192,13 @@ class OpenAIResponses:
                                 if isinstance(cached, int) and not isinstance(cached, bool) and cached >= 0:
                                     self.timing.cached_tokens = cached
                             await _read_end(lines)
+                            if planner:
+                                calls = [
+                                    (item.get("name"), item.get("arguments"))
+                                    for item in resp.get("output", [])
+                                    if item.get("type") == "function_call"
+                                ]
+                                yield commands(calls, resp.get("status", "completed") == "completed")
                             return
                         elif kind in (
                             "error",

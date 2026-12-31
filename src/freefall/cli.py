@@ -42,6 +42,8 @@ def _apply_key_envs(cfg: Config, pairs: list[str] | None) -> None:
 def _config_from_args(args) -> Config:
     overrides = {
         "provider": getattr(args, "provider", None),
+        "escalate_model": getattr(args, "escalate_model", None),
+        "planner_tools": getattr(args, "planner_tools", None),
         "decider": getattr(args, "decider", None),
         "max_turns": getattr(args, "max_turns", None),
         "fps": getattr(args, "fps", None),
@@ -1040,7 +1042,7 @@ def watch_user_input(brain, executor, loop):
 async def _run_async(args, cfg: Config) -> int:
     from .act.backend import make_input_backend
     from .act.executor import Executor
-    from .brain import Brain, BrainConfig, Printer, timing_table
+    from .brain import Brain, BrainConfig, Printer, RunResult, timing_table
     from .capture.backends import make_backend
     from .capture.capturer import Capturer
     from .capture.displays import cursor_position, pick_display
@@ -1051,7 +1053,7 @@ async def _run_async(args, cfg: Config) -> int:
     from .providers import get_provider
     from .providers._http import aclose_all
     from .safety import KillSwitch, SafetyGate, terminal_confirm
-    from .tasks import TaskStore
+    from .tasks import TaskStore, queue
     from .telemetry import Telemetry
 
     live = bool(args.live)
@@ -1120,16 +1122,18 @@ async def _run_async(args, cfg: Config) -> int:
     )
     capturer.start()
 
-    gate = SafetyGate(
-        decider,
-        threshold=cfg.risk_threshold,
-        timeout_s=cfg.risk_timeout_s,
-        mode=cfg.risk_check,
-        confirm=terminal_confirm,
-        live=live,
-        confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
-        fast_path=cfg.risk_fast_path,
-    )
+    def new_gate() -> SafetyGate:
+        return SafetyGate(
+            decider,
+            threshold=cfg.risk_threshold,
+            timeout_s=cfg.risk_timeout_s,
+            mode=cfg.risk_check,
+            confirm=terminal_confirm,
+            live=live,
+            confirmations=cfg.confirmations and not getattr(args, "no_confirm", False),
+            fast_path=cfg.risk_fast_path,
+        )
+
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
@@ -1140,57 +1144,68 @@ async def _run_async(args, cfg: Config) -> int:
     if cfg.pointer and not pointer_requires_private(cfg.pointer):
         cli_pointer = get_pointer(cfg.pointer, cfg)
 
-    brain = Brain(
-        provider=provider,
-        decider=decider,
-        ring=ring,
-        executor=executor,
-        gate=gate,
-        clock=clock,
-        telemetry=tele,
-        tasks=tasks,
-        killswitch=killswitch,
-        printer=out,
-        pointer=cli_pointer,
-        cursor=cursor_position,
-        ax_chain=None if sys.platform == "win32" else element_chain,
-        # Keyboard lines after a terminal confirmation go back to the target
-        # app first (issue #236). Live only: dry-run never asks.
-        front_app=make_front_app() if live else None,
-        focus_reader=read_windows_focus_snapshot if sys.platform == "win32" else None,
-        config=BrainConfig(
-            max_turns=cfg.turns_for("drive" if live else "dry-run"),
-            max_seconds=cfg.max_seconds,
-            max_tokens=cfg.max_tokens,
-            frames_per_turn=cfg.frames_per_turn,
-            app_response_timeout_s=cfg.app_response_timeout_s,
-            coordinate_space=cfg.coordinate_space,
-            language=cfg.stt_language,
-            dry_run=not live,
-            show_events=not args.quiet,
-            adaptive_reasoning=getattr(cfg, "adaptive_reasoning", False),
-            reasoning_effort=getattr(cfg, "reasoning_effort", ""),
-            reasoning_effort_high=getattr(cfg, "reasoning_effort_high", "medium"),
-            turn_history=getattr(cfg, "turn_history", 4),
-            compare_prev_frame=getattr(cfg, "compare_prev_frame", True),
-            single_frame_crosshair=getattr(cfg, "single_frame_crosshair", True),
-            state_diff=getattr(cfg, "state_diff", True),
-            post_reflect=getattr(cfg, "post_reflect", "auto"),
-            reflect_effort=getattr(cfg, "reflect_effort", "low"),
-            reflect_max_tokens=getattr(cfg, "reflect_max_tokens", 2048),
-            fast_burst_max_turns=getattr(cfg, "fast_burst_max_turns", 8),
-            rolling_memory=getattr(cfg, "rolling_memory", True),
-            memory_max_tokens=getattr(cfg, "memory_max_tokens", 32768),
-            reasoning_rescue=getattr(cfg, "reasoning_rescue", True),
-        ),
-    )
+    def new_brain() -> Brain:
+        return Brain(
+            provider=provider,
+            escalation_provider=get_provider(cfg.escalate_model, cfg) if cfg.escalate_model else None,
+            decider=decider,
+            ring=ring,
+            executor=executor,
+            gate=new_gate(),
+            clock=clock,
+            telemetry=tele,
+            tasks=tasks,
+            killswitch=killswitch,
+            printer=out,
+            pointer=cli_pointer,
+            cursor=cursor_position,
+            ax_chain=None if sys.platform == "win32" else element_chain,
+            # Keyboard lines after a terminal confirmation go back to the target
+            # app first (issue #236). Live only: dry-run never asks.
+            front_app=make_front_app() if live else None,
+            focus_reader=read_windows_focus_snapshot if sys.platform == "win32" else None,
+            config=BrainConfig(
+                planner_tools=cfg.planner_tools,
+                max_turns=cfg.turns_for("drive" if live else "dry-run"),
+                max_seconds=cfg.max_seconds,
+                max_tokens=cfg.max_tokens,
+                frames_per_turn=cfg.frames_per_turn,
+                app_response_timeout_s=cfg.app_response_timeout_s,
+                coordinate_space=cfg.coordinate_space,
+                language=cfg.stt_language,
+                dry_run=not live,
+                show_events=not args.quiet,
+                adaptive_reasoning=getattr(cfg, "adaptive_reasoning", False),
+                reasoning_effort=getattr(cfg, "reasoning_effort", ""),
+                reasoning_effort_high=getattr(cfg, "reasoning_effort_high", "medium"),
+                turn_history=getattr(cfg, "turn_history", 4),
+                compare_prev_frame=getattr(cfg, "compare_prev_frame", True),
+                single_frame_crosshair=getattr(cfg, "single_frame_crosshair", True),
+                state_diff=getattr(cfg, "state_diff", True),
+                post_reflect=getattr(cfg, "post_reflect", "auto"),
+                reflect_effort=getattr(cfg, "reflect_effort", "low"),
+                reflect_max_tokens=getattr(cfg, "reflect_max_tokens", 2048),
+                fast_burst_max_turns=getattr(cfg, "fast_burst_max_turns", 8),
+                rolling_memory=getattr(cfg, "rolling_memory", True),
+                memory_max_tokens=getattr(cfg, "memory_max_tokens", 32768),
+                reasoning_rescue=getattr(cfg, "reasoning_rescue", True),
+            ),
+        )
 
+    brain = new_brain()
+    active_brain = [brain]
     monitor = None
     if not args.no_tap:
         from .act.interrupt import UserInputMonitor
 
         loop = asyncio.get_running_loop()
-        on_user_input = watch_user_input(brain, executor, loop)
+        executor.user_event_count = lambda: active_brain[0].takeovers
+
+        def on_user_input(kind, keycode=None, at=None):
+            loop.call_soon_threadsafe(
+                active_brain[0].interrupt, f"user {kind}", keycode, time.monotonic() if at is None else at
+            )
+
         monitor = UserInputMonitor(
             killswitch,
             on_user_input=on_user_input if live else None,
@@ -1213,7 +1228,9 @@ async def _run_async(args, cfg: Config) -> int:
                 + ("; your input pauses the agent" if live else "")
             )
 
-    task_text = args.text
+    texts = _task_texts(args)
+    task_text = texts[0] if texts else None
+    listed = queue.from_texts(texts) if texts else queue.TaskList([])
     voice_task = None
     from .act.console_exit import ConsoleExitRelease
 
@@ -1224,6 +1241,9 @@ async def _run_async(args, cfg: Config) -> int:
         # console closes is waited for and let go, and nothing posts after.
         executor.backend = console_exit.gate(executor.backend)
     console_exit.start()
+    results: list[RunResult] = []
+    ended = queue.ListResult()
+    n = 0
     try:
         if args.voice or args.voice_file:
             from .audio.voice import TranscriptionFailed, VoiceDecisionFailed
@@ -1248,22 +1268,52 @@ async def _run_async(args, cfg: Config) -> int:
                 out("no utterance addressed to the agent; nothing to do")
                 return 1
             voice_task = brain._voice_task  # type: ignore[attr-defined]
+            listed = queue.TaskList([task_text])
         if not task_text:
             out("nothing to do: pass --text or --voice/--voice-file")
             return 2
-        # The database outlives this process. A new request owns its notes,
-        # even if a previous command left an unfinished task active.
-        request = tasks.add(task_text, activate=True)
-        brain.note_task_id = request.id
-        out(f"task: {task_text}")
-        result = await brain.run(task_text)
+        if not listed.items:
+            out(queue.ALL_CHECKED)
+            return 2
+        if listed.checked:
+            out(f"already checked, not run: {'; '.join(listed.checked)}")
+        n = len(listed.items)
+        if n > 1:
+            out(f"task list: {n} tasks" + (" (keep going if one fails)" if listed.keep_going else ""))
+
+        prev_brain: list[Brain | None] = [None]
+
+        async def run_one(i: int, text: str) -> str:
+            b = brain if i == 0 else new_brain()
+            if monitor is not None:
+                b.user_idle = monitor.idle_for
+            if prev_brain[0] is not None:
+                b.carry_sends(prev_brain[0])
+            active_brain[0] = b
+            prev_brain[0] = b
+            request = None
+
+            def register() -> None:
+                nonlocal request
+                request = tasks.add(text, activate=True)
+                b.note_task_id = request.id
+                out(f"task {i + 1}/{n}: {text}" if n > 1 else f"task: {text}")
+
+            b.typed_task = not (args.voice or args.voice_file)
+            res = await b.run(text, under_lock=register)
+            results.append(res)
+            assert request is not None
+            if res.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
+                tasks.done(request.id)
+            if n > 1:
+                _print_result(out, res)
+            return "done" if res.status == "unverified" and not live else res.status
+
+        ended = await queue.run_list(listed, run_one, stopped=lambda: killswitch.stopped)
+        result = results[-1] if results else RunResult("stopped", summary=killswitch.reason or "stopped")
     except KeyboardInterrupt:
         killswitch.trigger("Ctrl+C")
         raise
-    else:
-        # The planner can activate another task or finish this one explicitly.
-        if result.status == "done" and (record := tasks.get(request.id)) and record.status != "done":
-            tasks.done(request.id)
     finally:
         console_exit.release()
         console_exit.close()
@@ -1274,6 +1324,37 @@ async def _run_async(args, cfg: Config) -> int:
             voice_task.cancel()
         await aclose_all()
 
+    if n > 1:
+        out(queue.report(ended, n))
+    else:
+        _print_result(out, result)
+    print(
+        "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
+        "disp=dispatch app=app response fb=feedback"
+    )
+    print(timing_table([t for r in results for t in r.timings]))
+    cs = capturer.stats
+    print(
+        f"\ncapture: {cs['grabs']} grabs, {cs['kept']} kept by change gate, last grab {cs['grab_ms']} ms, "
+        f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
+    )
+    print(f"log: {tele.path}")
+    tele.close()
+    tasks.close()
+    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
+    if n > 1:
+        return 0 if not ended.not_run and all(r.status in ok for r in results) else 1
+    return 0 if result.status in ok else 1
+
+
+def _task_texts(args) -> list[str]:
+    """`--text` once per task (a task list), or one text."""
+    text = getattr(args, "text", None)
+    texts = text if isinstance(text, list) else [text] if text else []
+    return [t for t in texts if t and t.strip()]
+
+
+def _print_result(out, result) -> None:
     if result.status == "unverified":
         out(
             f"result: unverified after {result.turns} turn(s), {result.commands} command(s); "
@@ -1286,21 +1367,20 @@ async def _run_async(args, cfg: Config) -> int:
             + (f": {result.summary}" if result.summary else "")
             + (f" [{result.error}]" if result.error else "")
         )
-    print(
-        "\nPer-action clocks (ms): obs=observation net=transport inf=inference line=writing the line "
-        "disp=dispatch app=app response fb=feedback"
-    )
-    print(timing_table(result.timings))
-    cs = capturer.stats
-    print(
-        f"\ncapture: {cs['grabs']} grabs, {cs['kept']} kept by change gate, last grab {cs['grab_ms']} ms, "
-        f"encode {cs['encode_ms']} ms" + (f", errors {cs['errors']} ({capturer.last_error})" if cs["errors"] else "")
-    )
-    print(f"log: {tele.path}")
-    tele.close()
-    tasks.close()
-    ok = {"done", "asked", "max_turns"} | ({"unverified"} if not live else set())  # dry-run cannot verify
-    return 0 if result.status in ok else 1
+
+
+class _TextAction(argparse.Action):
+    """`--text`: one task is the text as given (a str, as before); given again,
+    the tasks of a task list (a list, in order)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        before = getattr(namespace, self.dest, None)
+        if before is None:
+            setattr(namespace, self.dest, values)
+        elif isinstance(before, list):
+            before.append(values)
+        else:
+            setattr(namespace, self.dest, [before, values])
 
 
 async def _voice_start(args, cfg: Config, decider, brain, out):
@@ -1422,9 +1502,21 @@ def cmd_run(args) -> int:
             print("Windows live input requires the Esc and user-input hooks. Remove --no-tap.")
             return 2
     # Before the live confirmation and before capture starts.
-    if not (args.voice or args.voice_file or (args.text or "").strip()):
+    if not (args.voice or args.voice_file or _task_texts(args)):
         print("nothing to do: pass --text or --voice/--voice-file")
         return 2
+    from .tasks.queue import MAX_ITEMS, from_texts
+
+    texts = _task_texts(args)
+    if len(texts) > MAX_ITEMS:
+        print(f"a task list has at most {MAX_ITEMS} tasks; nothing was run")
+        return 2
+    if texts:
+        try:
+            from_texts(texts)
+        except ValueError as exc:
+            print(f"{exc}; nothing was run")
+            return 2
     if args.live:
         cfg.dry_run = False
         if not args.yes_live:
@@ -1635,9 +1727,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
-    r.add_argument("--provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite")
+    r.add_argument(
+        "--provider", "--model", dest="provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite"
+    )
+    r.add_argument("--escalate-model", help="stronger vendor:model to escalate to when stuck")
+    r.add_argument("--planner-tools", choices=("off", "auto", "on"), help="native batch planner tools")
     r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev | nemotron")
-    r.add_argument("--text", help="task text")
+    r.add_argument("--text", action=_TextAction, help="task text (repeat for a task list)")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
     r.add_argument(
