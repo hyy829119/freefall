@@ -9,8 +9,12 @@ reads keys from) and common token shapes with `[redacted]`, and keeps the rest
 
 from __future__ import annotations
 
+import io
+import logging
 import os
 import re
+import sys
+from typing import Any, TextIO
 
 MARK = "[redacted]"
 
@@ -48,19 +52,28 @@ def _scrub_url_credentials(match: re.Match[str]) -> str:
     return token[:start] + "://" + MARK + token[at:]
 
 
+# A quote around a header name or its value: JSON writes `"`, a Python dict
+# repr (an httpx or requests error quoting the headers it sent) writes `'`.
+_Q = "[\"']?"
+
 _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Authorization: Bearer <token>, Basic <token>
     (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), r"\1 " + MARK),
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
-    (re.compile(r"(authorization\"?\s*[:=]\s*\"?" + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I), r"\1" + MARK),
+    (
+        re.compile(r"(authorization" + _Q + r"\s*[:=]\s*" + _Q + _AUTH_SCHEMES + r"\s+)[^\s\"',;&}]{6,}", re.I),
+        r"\1" + MARK,
+    ),
     # Authorization: a scheme not listed above. An unknown scheme cannot be
     # told apart from the token, so nothing of the value survives (checking
     # only the first word let a long scheme be eaten and its token stay).
     (
         re.compile(
-            r"(authorization\"?\s*[:=]\s*\"?)"
-            r"(?!\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
+            r"(authorization" + _Q + r"\s*[:=]\s*" + _Q + ")"
+            # The quote in the lookahead: without it the match backs off the
+            # opening quote and scrubs the space before a known scheme.
+            r"(?!\s*" + _Q + r"\s*(?:(?:Bearer|Basic)|" + _AUTH_SCHEMES + r")\b)[^\r\n\"']+",
             re.I,
         ),
         r"\1" + MARK,
@@ -80,7 +93,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # api-key: ..., x-api-key=..., "api_key": "...", Authorization: <raw token>
     (
         re.compile(
-            r"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)\"?\s*[:=]\s*\"?)"
+            r"((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)" + _Q + r"\s*[:=]\s*" + _Q + ")"
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
         ),
@@ -92,7 +105,10 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)\"?\s*=\s*\"?)[^\s\"',;&}]{6,}",
+            # "=", or ":" after a quoted name (a dict repr or JSON key): a bare
+            # "signature: expected ..." is a sentence, not a secret.
+            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)"
+            r"(?:" + _Q + r"\s*=|[\"']\s*:)\s*" + _Q + r")[^\s\"',;&}]{6,}",
             re.I,
         ),
         r"\1" + MARK,
@@ -107,6 +123,24 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    # Tokens a tool or connector error can quote, each told apart by its vendor
+    # prefix and a long body; a bare prefix ("npm", "pypi-server") stays. Every
+    # pattern is a literal then one character class, so matching stays linear.
+    # GitHub: ghp_ (classic PAT), gho_ (OAuth), ghu_, ghs_, ghr_; github_pat_ (fine-grained)
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}"), MARK),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}"), MARK),
+    # Google OAuth client secrets
+    (re.compile(r"\bGOCSPX-[A-Za-z0-9_\-]{24,}"), MARK),
+    # AWS access key ids: AKIA (long-lived), ASIA (temporary, STS)
+    (re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"), MARK),
+    # GitLab personal access tokens
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{20,}"), MARK),
+    # npm access tokens
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36,}"), MARK),
+    # PyPI API tokens (a macaroon, well over a hundred characters)
+    (re.compile(r"\bpypi-[A-Za-z0-9_\-]{40,}"), MARK),
+    # Docker Hub personal and organization access tokens
+    (re.compile(r"\bdckr_(?:pat|oat)_[A-Za-z0-9_\-]{24,}"), MARK),
 ]
 
 
@@ -125,15 +159,21 @@ def _secret_env_names() -> set[str]:
 
 
 def configured_secrets() -> list[str]:
-    """Values of every key env var that is set (raw and stripped), longest first."""
+    """Values of every key env var that is set, longest first.
+
+    A pasted key often carries a stray space or newline. Errors show such a
+    value escaped (`b' AQ...\\n'`), where the raw value no longer matches, so
+    the trimmed value is scrubbed too. A key quoted in a URL is percent-encoded
+    (`+`, `/`, `=` in a base64 key), so that form is scrubbed as well."""
+    from urllib.parse import quote
+
     values: set[str] = set()
-    for n in _secret_env_names():
-        v = os.environ.get(n, "")
-        if v:
-            values.add(v)
-            s = v.strip()
-            if s:
-                values.add(s)
+    for name in _secret_env_names():
+        value = os.environ.get(name, "")
+        for v in (value, value.strip()):
+            if v:
+                values.add(v)
+                values.add(quote(v, safe=""))
     return sorted((v for v in values if len(v) >= _MIN_SECRET_LEN), key=len, reverse=True)
 
 
@@ -165,29 +205,214 @@ def proxy_passwords() -> list[str]:
     return sorted(out)
 
 
-def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
-    """`text` with configured key values, the passwords of the proxies in use,
-    `extra` values, URL credentials and token shapes scrubbed."""
-    if not text:
-        return text
-    text = text[:MAX_SCAN]
-    if "://" in text:
-        text = _TOKEN.sub(_scrub_url_credentials, text)
+def _secret_values(extra: tuple[str, ...] | list[str] = ()) -> list[str]:
     # Longest first across ALL sources: replacing a short prefix value first
     # would leave the tail of a longer secret it prefixes visible. Configured
     # env vars keep the _MIN_SECRET_LEN floor (configured_secrets), while proxy
     # passwords and caller-provided `extra` values are known credentials and
-    # are scrubbed at any non-empty length (public #2074). A single-pass regex
-    # that includes MARK prevents short secrets (e.g. "red") from rewriting
-    # already-inserted "[redacted]" markers.
+    # are scrubbed at any non-empty length (public #2074).
     candidates = (*proxy_passwords(), *extra)
-    values = sorted({*configured_secrets(), *(v for v in candidates if v)}, key=len, reverse=True)
+    return sorted({*configured_secrets(), *(v for v in candidates if v)}, key=len, reverse=True)
+
+
+# A key cut short: at least this many of its first (or last) characters.
+_CUT_LEN = 12
+_KEY_SHAPED = re.compile(r"(?=.*[0-9])(?=.*[A-Za-z])[A-Za-z0-9._~+/=\-]{16,}")
+
+
+def _scrub_cut(text: str, value: str) -> str:
+    """A secret cut short by a caller that truncated before scrubbing: its
+    first (or last) _CUT_LEN characters and as many more as match. Only for
+    key-shaped values, so a path in a *_KEY variable does not scrub every
+    path that shares its first characters."""
+    n = _CUT_LEN
+    head, tail = value[:n], value[-n:]
+    i = text.find(head)
+    while i >= 0:
+        j = i + n
+        while j < len(text) and j - i < len(value) and text[j] == value[j - i]:
+            j += 1
+        text = text[:i] + MARK + text[j:]
+        i = text.find(head, i + len(MARK))
+    i = text.find(tail)
+    while i >= 0:
+        j = i  # start of the run that matches the end of `value`
+        k = len(value) - n - 1
+        while j > 0 and k >= 0 and text[j - 1] == value[k]:
+            j, k = j - 1, k - 1
+        text = text[:j] + MARK + text[i + n :]
+        i = text.find(tail, j + len(MARK))
+    return text
+
+
+def _scrub(text: str, values: list[str], *, keep_tail: bool = False, lowered: list[str] | None = None) -> str:
+    """`lowered`: `values` lowercased, when the caller scrubs many strings
+    with the same values."""
+    if not text:
+        return text
+    rest = ""
+    if len(text) > MAX_SCAN:
+        text, rest = text[:MAX_SCAN], (text[MAX_SCAN:] if keep_tail else "")
+    if "://" in text:
+        text = _TOKEN.sub(_scrub_url_credentials, text)
     if values:
-        tokens = sorted({MARK, *values}, key=len, reverse=True)
-        text = re.compile("|".join(re.escape(v) for v in tokens)).sub(lambda _: MARK, text)
+        # Single-pass replacement including MARK prevents short secrets (e.g.
+        # "red") from rewriting already-inserted "[redacted]" markers, while
+        # still scrubbing long secrets case-insensitively and longest-first.
+        lows = lowered if lowered is not None else [v.lower() for v in values]
+        long_vals = [v for v in values if len(v) >= _MIN_SECRET_LEN]
+        short_vals = [v for v in values if 0 < len(v) < _MIN_SECRET_LEN]
+        if long_vals:
+            folded = text.lower()
+            long_lows = [low for v, low in zip(values, lows) if len(v) >= _MIN_SECRET_LEN]
+            if any(low in folded for low in long_lows):
+                tokens = sorted({MARK, *long_vals}, key=len, reverse=True)
+                text = re.compile("|".join(re.escape(t) for t in tokens), re.I).sub(lambda _: MARK, text)
+            if rest:
+                rest_folded = rest.lower()
+                if any(low in rest_folded for low in long_lows):
+                    tokens = sorted({MARK, *long_vals}, key=len, reverse=True)
+                    rest = re.compile("|".join(re.escape(t) for t in tokens), re.I).sub(lambda _: MARK, rest)
+        if short_vals:
+            if any(v in text for v in short_vals):
+                tokens = sorted({MARK, *short_vals}, key=len, reverse=True)
+                text = re.compile("|".join(re.escape(t) for t in tokens)).sub(lambda _: MARK, text)
+            if rest and any(v in rest for v in short_vals):
+                tokens = sorted({MARK, *short_vals}, key=len, reverse=True)
+                rest = re.compile("|".join(re.escape(t) for t in tokens)).sub(lambda _: MARK, rest)
+        for value in long_vals:
+            if (value[:_CUT_LEN] in text or value[-_CUT_LEN:] in text) and _KEY_SHAPED.fullmatch(value):
+                text = _scrub_cut(text, value)
     for pattern, repl in _PATTERNS:
         text = pattern.sub(repl, text)
-    return text
+    return text + rest
+
+
+def redact(text: str, extra: tuple[str, ...] | list[str] = ()) -> str:
+    """`text` with configured key values (in any case, trimmed,
+    percent-encoded or cut short), the passwords of the proxies in use,
+    `extra` values, URL credentials and token shapes scrubbed. Only the first
+    MAX_SCAN characters are kept."""
+    if not text:
+        return text
+    return _scrub(text, _secret_values(extra))
+
+
+def redact_value(value: Any, extra: tuple[str, ...] | list[str] = ()) -> Any:
+    """`value` (a JSON-like dict, list or string) with every string in it,
+    keys included, scrubbed like `redact`. Nothing is cut: a string longer
+    than MAX_SCAN keeps its tail, where only the configured values are
+    replaced. For records written to the run log, the task history and the
+    client: scrubbing each string, not the dumped JSON, keeps the JSON valid
+    and matches a key however JSON would escape it."""
+    found: list[tuple[list[str], list[str]]] = []
+
+    def scrub(s: str) -> str:
+        if not s:
+            return s
+        if not found:
+            values = _secret_values(extra)
+            found.append((values, [v.lower() for v in values]))
+        values, lowered = found[0]
+        return _scrub(s, values, keep_tail=True, lowered=lowered)
+
+    def walk(v: Any) -> Any:
+        if isinstance(v, str):
+            return scrub(v)
+        if isinstance(v, dict):
+            return {walk(k) if isinstance(k, str) else k: walk(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [walk(x) for x in v]
+        if isinstance(v, BaseException):
+            return scrub(f"{type(v).__name__}: {v}")
+        return v
+
+    return walk(value)
+
+
+class RedactingStream(io.TextIOBase):
+    """A text stream (stdout, stderr) that scrubs every write: prints, the
+    CLI's output, warnings and tracebacks of uncaught exceptions included.
+    `buffer` and the rest are the wrapped stream's, so binary protocols
+    (the MCP stdio server) pass through untouched."""
+
+    def __init__(self, stream: TextIO):
+        self._stream = stream
+
+    def write(self, s: str) -> int:
+        self._stream.write(redact_value(s) if s else s)
+        return len(s)
+
+    def flush(self) -> None:
+        if not getattr(self._stream, "closed", False):
+            self._stream.flush()
+
+    def close(self) -> None:
+        """Leaves the wrapped stream open: it is not ours (a test harness
+        swaps and closes stdout under us)."""
+
+    def isatty(self) -> bool:
+        return self._stream.isatty()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    def writable(self) -> bool:
+        return True
+
+    @property
+    def encoding(self):  # type: ignore[override]
+        return getattr(self._stream, "encoding", "utf-8")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+class RedactingFilter(logging.Filter):
+    """Scrubs a log record's message and traceback before any handler
+    formats it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            msg = str(record.msg)
+        record.msg, record.args = redact_value(msg), ()
+        if record.exc_info and record.exc_info[1] is not None:
+            import traceback
+
+            record.exc_text = redact_value("".join(traceback.format_exception(*record.exc_info)).rstrip("\n"))
+        if record.stack_info:
+            record.stack_info = redact_value(record.stack_info)
+        return True
+
+
+def install_output_redaction() -> None:
+    """Scrub everything this process prints or logs: wrap stdout and stderr
+    and put a RedactingFilter on every record (a logger's own handler is
+    reached through the record factory)."""
+    if not isinstance(sys.stdout, RedactingStream) and sys.stdout is not None:
+        sys.stdout = RedactingStream(sys.stdout)  # type: ignore[assignment]
+    if not isinstance(sys.stderr, RedactingStream) and sys.stderr is not None:
+        sys.stderr = RedactingStream(sys.stderr)  # type: ignore[assignment]
+    factory = logging.getLogRecordFactory()
+    if getattr(factory, "_redacting", False):
+        return
+    scrub = RedactingFilter()
+
+    def make_record(*args: Any, **kwargs: Any) -> logging.LogRecord:
+        record = factory(*args, **kwargs)
+        scrub.filter(record)
+        return record
+
+    make_record._redacting = True  # type: ignore[attr-defined]
+    logging.setLogRecordFactory(make_record)
+
+
+def describe_error(exc: BaseException, limit: int = 300, *, with_type: bool = True) -> str:
+    """`Type: message` of any exception, scrubbed, then cut to `limit`."""
+    text = f"{type(exc).__name__}: {exc}" if with_type else str(exc)
+    return redact(text)[:limit]
 
 
 # A run of key characters, or one with a "****" mask in it (a server echoing

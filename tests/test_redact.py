@@ -215,15 +215,22 @@ def test_short_proxy_password_and_extra_are_scrubbed_outside_urls(monkeypatch):
     assert redact("plain message", extra=("",)) == "plain message"
 
 
-@pytest.mark.parametrize("unit", ["http://a/", "://", "a@", "http://u:p@h/"])
+@pytest.mark.parametrize(
+    "unit", ["http://a/", "://", "a@", "http://u:p@h/", "gh" + "p_", "py" + "pi-", "AK" + "IA", "dckr" + "_pat_"]
+)
 def test_redact_stays_fast_on_long_text_without_spaces(unit):
     # A provider can return a huge error body; the URL scrub must stay linear.
     import time
 
+    # Best of three, as in the other timing tests, so one stall of a busy
+    # runner does not fail it; a non-linear scrub is slow every time.
     text = unit * (200_000 // len(unit))
-    start = time.perf_counter()
-    out = redact(text)
-    assert time.perf_counter() - start < 0.2
+    took = []
+    for _ in range(3):
+        start = time.perf_counter()
+        out = redact(text)
+        took.append(time.perf_counter() - start)
+    assert min(took) < 0.2, took
     assert len(out) <= len(text)
 
 
@@ -232,3 +239,67 @@ def test_redact_scans_only_the_first_64_kb():
 
     out = redact("x" * MAX_SCAN + "tail")
     assert len(out) == MAX_SCAN and "tail" not in out
+
+
+def test_ollama_api_key_is_scrubbed_from_provider_errors(mock, monkeypatch):
+    # public #1276, #1283: a gateway that echoes the Ollama key back.
+    odd_ollama = "-".join(["zz9ollama", "synthetic", "777"])
+    monkeypatch.setenv("OLLAMA_API_KEY", odd_ollama)
+    mock(lambda r: httpx.Response(401, json={"error": {"message": f"bad key {odd_ollama}"}}))
+    err = fail_with(get_provider("ollama:llava", Config()))
+    assert odd_ollama not in err and MARK in err
+
+
+# Synthetic tokens with distinctive vendor prefixes. Each is assembled at
+# runtime from a prefix and filler, so no token-shaped literal sits in the
+# source for secret scanners.
+_A, _D = "Ab3" * 30, "7" * 30
+PREFIXED_TOKENS = {
+    "github classic": "gh" + "p_" + _A[:36],
+    "github oauth": "gh" + "o_" + _A[:36],
+    "github server": "gh" + "s_" + _A[:36],
+    "github fine-grained": "github" + "_pat_" + _A[:22] + "_" + _A[:59],
+    "google oauth secret": "GOC" + "SPX-" + _A[:28],
+    "aws access key id": "AK" + "IA" + ("Q" + _D)[:16],
+    "aws temporary key id": "AS" + "IA" + ("Q" + _D)[:16],
+    "gitlab": "gl" + "pat-" + _A[:20],
+    "npm": "np" + "m_" + _A[:36],
+    "pypi": "py" + "pi-" + "AgE" + _A[:60],
+    "docker pat": "dckr" + "_pat_" + _A[:27],
+    "docker oat": "dckr" + "_oat_" + _A[:32],
+}
+
+
+@pytest.mark.parametrize("token", PREFIXED_TOKENS.values(), ids=PREFIXED_TOKENS.keys())
+def test_distinctive_credential_prefixes_are_scrubbed(token):
+    out = redact(f"upstream rejected credential {token} (401 Unauthorized)")
+    assert token not in out
+    assert out == f"upstream rejected credential {MARK} (401 Unauthorized)"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "run npm install, then npm_config_cache is used",
+        "pip install from pypi or pypi-server or pypi-attestations",
+        "docker pull failed; dckr_ is not a token",
+        "AKIA is a prefix and AKIA123 is too short",
+        "ghp_short and gho_ and github_pat_ alone",
+        "GOCSPX- with nothing after it",
+        "glpat- prefix only",
+        "see https://example.com/path?x=1 and http://localhost:8080/",
+    ],
+)
+def test_ordinary_text_near_credential_prefixes_is_untouched(text):
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("redis://:" + "pw-" + "synthetic" + "@cache.example:6379/0", f"redis://{MARK}@cache.example:6379/0"),
+        ("https://user:" + "p@" + "ss-synthetic" + "@example.com/path", f"https://{MARK}@example.com/path"),
+    ],
+)
+def test_url_password_edge_cases(text, expected):
+    assert redact(f"connect failed: {text}") == f"connect failed: {expected}"

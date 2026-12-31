@@ -157,6 +157,10 @@ class WireGate(SafetyGate):
     def mouse_held(self, held=()):
         return super().mouse_held(set(held) | self.reported_held())
 
+    def target_app(self):
+        target = getattr(self.s, "target_app", None)
+        return target if isinstance(target, str) and target.strip() else None
+
     async def ask(self, cmd, verdict):
         s = self.s
         key = uuid.uuid4().hex
@@ -185,7 +189,7 @@ class WireGate(SafetyGate):
         return approved is True
 
     async def finalize(self, cmd, v):
-        v = self.ordered_verdict(cmd, v)
+        v = self.in_order_verdict(cmd, v)
         s = self.s
         await s.emit(
             "computer.safety.finished",

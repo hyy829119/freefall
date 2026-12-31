@@ -58,7 +58,7 @@ import math
 import re
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Awaitable, Callable, Iterable, Sequence
 
 from ..commands import (
@@ -70,6 +70,7 @@ from ..commands import (
     element_dialog,
     element_name,
     element_names,
+    element_role,
     quote,
     visible_controls,
 )
@@ -78,6 +79,17 @@ from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
+from . import permission_prompts as perm
+from .system_items import (
+    EFFECTS,
+    NOT_PRESSED,
+    chord_action,
+    host_names,
+    id_action,
+    request_names,
+    system_context,
+    title_action,
+)
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -558,6 +570,10 @@ CLOSE_COMBOS = [{"cmd", "q"}, {"cmd", "w"}]
 # a tab or document, Ctrl+Q quits (Linux apps, Firefox, Chrome).
 WINDOWS_CLOSE_COMBOS = [{"option", "f4"}, {"control", "f4"}, {"control", "w"}, {"control", "q"}]
 CLOSE_REASON = "quits or closes"
+# Lock, sleep, log out, restart, shut down and force quit (system_items.py):
+# refused unless the user's own request names the action, then asked
+# (SafetyGate.system_check).
+SYSTEM_NAMES = "a lock, sleep, log out, restart, shut down or force quit"
 
 
 # Possessive: \x41 has one reading (bash takes up to 2 hex or 3 octal
@@ -1010,6 +1026,65 @@ def plain_line(text: str) -> bool:
     return not has_line_break(text) and not any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
 
 
+_CELL_ROLES = {"cell"}
+_TEXT_ROLES = {"statictext", "text", "heading", "image"}
+_NAV_ROLES = {
+    "link",
+    "tab",
+    "row",
+    "outlinerow",
+    "menuitem",
+    "menu item",
+    "listitem",
+    "list item",
+    "treeitem",
+    "tree item",
+}
+_FIELD_ROLES = {"textfield", "textarea", "searchfield", "combobox", "securetextfield", "field", "document"}
+TEXT_FIELD_ROLES = {
+    "AXTextField",
+    "AXTextArea",
+    "AXSearchField",
+    "AXComboBox",
+    "AXSecureTextField",
+    "field",
+    "combobox",
+    "password",
+}
+
+
+def secure_field(el: object) -> bool:
+    if not isinstance(el, dict):
+        return False
+    role = f"{el.get('role') or ''} {el.get('subrole') or ''}".lower()
+    return "password" in role or "secure" in role
+
+
+def text_field(el: object) -> bool:
+    """A field that takes typed text (a password field included)."""
+    return isinstance(el, dict) and (el.get("role") in TEXT_FIELD_ROLES or secure_field(el))
+
+
+def _kind(el: dict) -> str:
+    """cell, text, nav, field or press: how an element's names count."""
+    role = element_role(el)
+    if role in _CELL_ROLES:
+        return "cell"
+    if role in _TEXT_ROLES:
+        return "text"
+    if role in _NAV_ROLES:
+        return "nav"
+    if role in _FIELD_ROLES or text_field(el):
+        return "field"
+    return "press"
+
+
+def _described(under: str) -> dict | None:
+    """`button "Pay now"` (element_describe) as an element: role and title."""
+    m = re.fullmatch(r'(\S+) "(.*)"', under.strip())
+    return {"role": m.group(1), "title": m.group(2)} if m else None
+
+
 @dataclass
 class Verdict:
     action: str  # allow | confirm | deny
@@ -1019,6 +1094,9 @@ class Verdict:
     backend: str = ""
     fast: bool = False  # allowed by the fast path, without a decider call
     always_ask: bool = False  # credentials/signatures/payments: never bypassed by confirmations=False
+    force: bool = False  # always asks even with confirmations=False (system items, permission prompts)
+    confirmed: bool = False  # user said yes to this confirmation
+    declined: bool = False  # user said no (or confirmation failed)
 
 
 def normalized_score(a: Answer, levels: int) -> float | None:
@@ -1086,6 +1164,7 @@ class SafetyGate:
         self.confirm = confirm
         self.live = live
         self.confirmations = confirmations
+        self.request: str = ""
         self.held: set[str] = set()
         # Typed since the last Return (TYPED_LINE_CAP); updated in finalize.
         # The server gives every gate of a session the session's record.
@@ -1213,6 +1292,148 @@ class SafetyGate:
             # repeats as Cmd+Delete.
             return self._combo(keys)
         return None
+
+    def _chords(self, cmd: Command, held: Iterable[str] = ()) -> list[set[str]]:
+        """Every key chord the line puts down, as rule_check reads them: a
+        press or key hold with the keys held, and under a held Cmd, Control
+        or Option each typed character."""
+        out = []
+        keys = self.keys_down(cmd, held)
+        if keys and (cmd.verb == "press" or not cmd.args.get("modifier") or keys - MODIFIER_KEYS):
+            out.append(keys)
+        if cmd.verb in TEXT_VERBS and self.held_keys(held) & CHORD_MODIFIERS:
+            out += [self.held_keys(held) | {typed_key(ch)} for ch in cmd.args["text"]]
+        return out
+
+    def target_app(self) -> str | None:
+        """The session's target app (WireGate: session.create's
+        `target_app`); None here. The clients read element tables from it
+        only, so it says whose element a table holds."""
+        return None
+
+    def system_target(
+        self,
+        cmd: Command,
+        held: Iterable[str] = (),
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> tuple[str, str]:
+        """(action, what) when the line locks the screen, sleeps, logs out,
+        restarts, shuts down or force quits (system_items.py), else ("", "")."""
+        presses = cmd.verb in CHECK_VERBS - {"open"} or (
+            cmd.verb in ("hold", "release") and cmd.args.get("key") in ("mouse", "all", *FOCUS_KEYS)
+        )
+        if presses:
+            els = [e for e in self._elements(cmd, targets) if isinstance(e, dict)]
+            if not els and under and (d := _described(under)) is not None:
+                els = [d]
+            for el in els:
+                if action := id_action(str(el.get("id") or "")):
+                    return action, element_describe(el)
+                if _kind(el) in NOT_PRESSED:
+                    continue
+                if not system_context(el, [*screen, *els], self.platform, app, self.target_app()):
+                    continue
+                for n in element_names(el):
+                    if action := title_action(n, self.platform):
+                        return action, element_describe(el)
+        for keys in self._chords(cmd, held):
+            if action := chord_action(keys, self.platform):
+                return action, "+".join(sorted(keys))
+        return "", ""
+
+    def system_check(
+        self,
+        cmd: Command,
+        held: Iterable[str] = (),
+        under: str = "",
+        targets: Sequence[dict] = (),
+        request: str | None = None,
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> Verdict | None:
+        """Lock, sleep, log out, restart, shut down and force quit, in every
+        mode, at any risk score and with confirmations off: refused unless
+        the user's own request (`request`, else the last one `assess` was
+        given) names the action; when it does, it asks (`force`)."""
+        action, what = self.system_target(cmd, held, under, targets, app, screen)
+        if not action:
+            return None
+        effect = EFFECTS[action]
+        if request_names(self.request if request is None else request, action):
+            return Verdict("confirm", f"always asks: {what} {effect}", force=True)
+        return Verdict(
+            "deny",
+            f"refused: {what} {effect}, and the user's request does not ask for that. "
+            f"Freefall runs {SYSTEM_NAMES} only when the user's own request names it; do not try another way",
+        )
+
+    def permission_target(
+        self,
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+    ) -> tuple[str, str] | None:
+        """(kind, what) when the line answers a system permission prompt
+        (permission_prompts.py), else None."""
+        presses = cmd.verb in CHECK_VERBS - {"open"} or (
+            cmd.verb in ("hold", "release") and cmd.args.get("key") in ("mouse", "all", *FOCUS_KEYS)
+        )
+        acts = presses or cmd.verb == "hold"
+        els = [e for e in self._elements(cmd, targets) if isinstance(e, dict)] if presses else []
+        if presses and not els and under and (d := _described(under)) is not None:
+            els = [d]
+        around = ("dialog", "layer", "context")
+
+        def texts(el: dict) -> str:
+            return " ".join(v for k in around if isinstance(v := el.get(k), str))
+
+        hosts = host_names(app, self.target_app())
+        if acts and hosts & perm.PROMPT_APPS:
+            dialogs = [texts(e) for e in [*els, *screen] if isinstance(e, dict)]
+            kind = next((k for t in dialogs if perm.prompt_text(t) and (k := perm.kind_of(t))), "")
+            front = sorted(hosts & perm.PROMPT_APPS)[0]
+            return kind, els and element_describe(els[0]) or f"a line while {front} is in front"
+        front = (app or "").lower()
+        if presses and (hosts & perm.SETTINGS_APPS or front.startswith("com.apple.settings.")):
+            names = [n for e in screen if isinstance(e, dict) for n in element_names(e)]
+            for el in els:
+                if not perm.grant_control(element_role(el), element_name(el)):
+                    continue
+                own = " ".join([*element_names(el), texts(el)])
+                if perm.privacy_pane(own) or any(perm.privacy_pane(n) for n in names):
+                    kind = perm.kind_of(own) or next((k for n in names if (k := perm.kind_of(n))), "")
+                    return kind, element_describe(el)
+        return None
+
+    def permission_check(
+        self,
+        cmd: Command,
+        under: str = "",
+        targets: Sequence[dict] = (),
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+        request: str | None = None,
+    ) -> Verdict | None:
+        """A line that answers a system permission prompt, either way, in
+        every mode and with confirmations off: refused unless the user's own
+        request names that permission; when it does, it asks (`force`)."""
+        found = self.permission_target(cmd, under, targets, app, screen)
+        if found is None:
+            return None
+        kind, what = found
+        about = f" ({kind})" if kind else ""
+        if perm.request_names(self.request if request is None else request, kind):
+            return Verdict("confirm", f"always asks: {what} answers a system permission prompt{about}", force=True)
+        return Verdict(
+            "deny",
+            f"refused: {what} answers a system permission prompt{about}, and the user's request does not ask "
+            "for that. The user answers permission prompts; leave it for them and do not try another way",
+        )
 
     def needs_risk_check(self, cmd: Command, held: Iterable[str] = ()) -> bool:
         if self.mode != "off" and cmd.verb in ("hold", "release") and cmd.args.get("key") == "mouse":
@@ -1424,6 +1645,9 @@ class SafetyGate:
         targets: Sequence[dict] = (),
         held: Iterable[str] = (),
         allow_fast: bool = True,
+        app: str | None = None,
+        screen: Sequence[dict] = (),
+        request: str | None = None,
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -1436,9 +1660,20 @@ class SafetyGate:
         same as plain text (`button "Delete selected"`). `held`: keys earlier
         planned lines hold down. Space or Return with no named focus asks:
         the gate cannot tell a search field from a Send button."""
+        if request is not None:
+            self.request = request
+        if cmd.verb == "menu":
+            targets = [{"role": "AXMenuItem", "title": title.strip()} for title in cmd.args["text"].split(">")]
+            under = cmd.args["text"]
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
+        if (system := self.system_check(cmd, held, under, targets, app=app, screen=screen)) is not None:
+            # Before every score, floor and the confirmations switch: refused,
+            # or asked whatever the confirmations setting (`force`).
+            return system
+        if (prompt := self.permission_check(cmd, under, targets, app, screen)) is not None:
+            return prompt
         if v is not None:
             if v.action == "confirm" and self.mode != "off":
                 must_ask = self.always_ask(cmd, under, targets, context)
@@ -1520,8 +1755,9 @@ class SafetyGate:
                 "confirm", "a key or mouse button is held (fast path withdrawn)", None, v.decision_ms, v.backend
             )
         if v.action == "confirm" and not self.confirmations:
-            if v.always_ask:
-                # Credentials, signatures, and payments always ask even with confirmations off.
+            if v.always_ask or v.force:
+                # Credentials, signatures, payments, system items, and permission
+                # prompts always ask even with confirmations off.
                 return v
             closes = self.closes(cmd)
             if closes:
@@ -1532,6 +1768,18 @@ class SafetyGate:
                 # Password / secure fields always ask even with confirmations off.
                 return v
             return Verdict("allow", v.reason + " (confirmations off)", v.risk, v.decision_ms, v.backend)
+        return v
+
+    def in_order_verdict(self, cmd: Command, v: Verdict) -> Verdict:
+        """ordered_verdict, then the system check again with the keys held
+        now: `hold control`, `hold cmd`, then `press q` locks the screen,
+        also when the three were assessed at once. After the confirmations
+        switch, which never lets one of these run unasked."""
+        v = self.ordered_verdict(cmd, v)
+        if v.action != "deny" and not (v.action == "confirm" and v.force):
+            system = self.system_check(cmd)
+            if system is not None:
+                v = replace(system, risk=v.risk, decision_ms=v.decision_ms, backend=v.backend)
         return v
 
     def line_check(self, cmd: Command) -> Verdict | None:
@@ -1590,7 +1838,7 @@ class SafetyGate:
 
     async def finalize(self, cmd: Command, v: Verdict) -> Verdict:
         """Ask the user for confirmation in command order."""
-        v = self.ordered_verdict(cmd, v)
+        v = self.in_order_verdict(cmd, v)
         if v.action == "confirm" and self.live:
             ok = False
             if self.confirm is not None:
@@ -1600,7 +1848,9 @@ class SafetyGate:
                     ok = False
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
+                v.confirmed = True
             else:
+                v.declined = True
                 v.action, v.reason = "deny", v.reason + " (not confirmed)"
         if v.action != "deny":
             if cmd.verb == "hold":

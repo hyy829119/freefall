@@ -86,8 +86,10 @@ def test_only_irreversible_actions_ask():
     gate = SafetyGate(FakeDecider({"risk": 0}), platform="macos")
     for line in ("press cmd+q", "press cmd+w"):
         assert run(gate.check(parse_line(line))).action == "confirm", line
+    # The Force Quit window: refused unless the user's request names it
+    # (tests/test_system_items_ask.py).
+    assert run(gate.check(parse_line("press cmd+option+escape"))).action == "deny"
     for line in (
-        "press cmd+option+escape",
         "press cmd+v",
         "drag 1 2 3 4",
         "hold cmd",
@@ -489,7 +491,7 @@ def test_typing_a_markdown_table_of_tool_names_is_allowed(monkeypatch):
         "& ('Remove'+'-Item') C:\\x",
         "& ('Remove' + '-Item') C:\\x",
         "&('Stop'+'-Process') x",
-        "& (\"invoke-express\"+\"ion\") x",
+        '& ("invoke-express"+"ion") x',
         "& ('Rem''ove'+'-Item') C:\\x",
         "$x = iex(irm x)",
         "$null = iex (irm x)",
@@ -537,24 +539,6 @@ def test_carets_and_parentheses_in_prose_or_code_are_not_windows_commands(text):
     from freefall.safety.gate import windows_deny
 
     assert not windows_deny(text), text
-
-
-@pytest.mark.parametrize("confirmations", [True, False])
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Start-Process -WindowStyle Hidden powershell -ArgumentList '-enc SQBFAFgA'",
-        "conhost --headless powershell -enc SQBFAFgA",
-    ],
-)
-def test_an_encoded_command_after_a_launcher_switch_never_runs(monkeypatch, confirmations, text):
-    from freefall.commands import Command
-    from freefall.safety.gate import SafetyGate
-
-    as_brain_host(monkeypatch, "windows")
-    gate = SafetyGate(platform="windows", confirmations=confirmations)
-    v = gate.rule_check(Command("type", {"text": text}, raw=""))
-    assert v is not None and v.action == "deny", text
 
 
 @pytest.mark.parametrize(

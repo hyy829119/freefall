@@ -18,6 +18,7 @@ from typing import Any
 
 from .clock import SessionClock
 from .private_fs import ensure_private_dir, restrict_file_to_owner
+from .redact import redact_value
 
 
 class Telemetry:
@@ -40,7 +41,7 @@ class Telemetry:
     def event(self, type_: str, **fields: Any) -> None:
         if not self._fh:
             return
-        rec = {"t": round(self.clock.now(), 4), "type": type_, **fields}
+        rec = redact_value({"t": round(self.clock.now(), 4), "type": type_, **fields})
         self._fh.write(json.dumps(rec, default=str) + "\n")
         self._fh.flush()
 

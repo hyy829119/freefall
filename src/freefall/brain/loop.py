@@ -1472,7 +1472,14 @@ class Brain:
             else:
                 self._focus = None
                 self._focus_from_client = False
-        return {"targets": targets, "held": held}
+        screen = list(self.table.elements.values()) if self.table is not None else []
+        app = self._focus_app() or self.frontmost_app()
+        request = getattr(self, "task", "") or ""
+        return {"targets": targets, "held": held, "app": app, "screen": screen, "request": request}
+
+    def _planner_history(self, last: int = 12) -> list[str]:
+        """The last `confirmed` lines shown to the planner."""
+        return list(self.confirmed[-last:])
 
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an
