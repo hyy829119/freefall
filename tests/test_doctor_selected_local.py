@@ -15,7 +15,7 @@ ALL_OK = [
     ("Microphone", "ok", ""),
 ]
 PORTS = {"ollama": 11434, "lmstudio": 1234, "vllm": 8000}
-MODELS = {"object": "list", "data": [{"id": "m"}]}
+MODELS = {"object": "list", "data": [{"id": "fixture"}, {"id": "m"}]}
 
 
 def _clear_keys(monkeypatch):

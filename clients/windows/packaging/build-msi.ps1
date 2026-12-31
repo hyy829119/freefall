@@ -229,6 +229,22 @@ if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels" }
 if ($LASTEXITCODE -ne 0) { throw "pip installed something that is not an exact pin" }
 & $Pip @Common --target $SitePackages --no-build-isolation --no-index $Root
 if ($LASTEXITCODE -ne 0) { throw "pip install of the brain failed" }
+# bin\freefall.exe and bin\freefall-brain.exe, the commands on PATH (public
+# #2555, #1105): pip's console-script launchers for freefall.cli and
+# freefall-brain.py, handing the command line on verbatim without cmd.exe %*
+# metacharacter reparsing. Uses the pinned pip in build-pip-lock.txt and
+# checks the embedded t64.exe stub SHA-256 via scripts\ci\check_msi.py.
+$PipLock = Join-Path $Here "build-pip-lock.txt"
+$PipArgs = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https://pypi.org/simple", "-r", $PipLock)
+if ($Wheelhouse -and @(Get-ChildItem -LiteralPath $Wheelhouse -Filter "pip-26.3.1*.whl" -ErrorAction SilentlyContinue).Count -gt 0) {
+  $PipArgs = @("--require-hashes", "--only-binary", ":all:", "--no-index", "--find-links", $Wheelhouse, "-r", $PipLock)
+}
+& $Pip @Common @PipArgs
+if ($LASTEXITCODE -ne 0) { throw "pip could not install the pinned pip into the build venv" }
+& $Pip -I (Join-Path $Here "make_launcher.py") (Join-Path $Stage "bin")
+if ($LASTEXITCODE -ne 0) { throw "could not write bin\freefall.exe and bin\freefall-brain.exe" }
+& $HostPython -I (Join-Path $Root "scripts\ci\check_msi.py") launchers (Join-Path $Stage "bin\freefall.exe") (Join-Path $Stage "bin\freefall-brain.exe")
+if ($LASTEXITCODE -ne 0) { throw "a launcher is not the pinned pip's t64.exe (see above)" }
 Remove-Item -LiteralPath $BuildVenv -Recurse -Force
 # Strip this machine's paths, as the macOS DMG build does:
 # - direct_url.json records the checkout this was installed from (file:///...);
@@ -283,13 +299,13 @@ if ($LASTEXITCODE -ne 0) { throw "pywin32 as pruned does not import" }
 # On-device speech-to-text engine (local-stt: ONNX Runtime + onnx-asr + numpy).
 & $Python -I -B -c "import onnxruntime, onnx_asr, numpy; from freefall.audio import local_speech; assert local_speech.runtime_available(), 'local-stt metadata missing'; print('local-stt ok', onnxruntime.__version__)"
 if ($LASTEXITCODE -ne 0) { throw "bundled local-stt speech engine does not import" }
-# The launchers: freefall.cmd (the Start menu entry) starts the brain through
-# freefall-brain.cmd and asks for tasks; bin\freefall-brain.cmd runs that one
-# from PATH, which holds only bin\ (public #1105). cmd.exe runs them, so no
-# new program ships. Written with CRLF line ends: cmd can miss a `goto` label
-# in a file with LF only, whatever the checkout's line ends are.
+# The root console launchers: freefall.cmd (Start menu command-line entry)
+# and freefall-brain.cmd. On PATH (bin\), bin\freefall.exe and
+# bin\freefall-brain.exe are pip's binary launchers (make_launcher.py, #2555)
+# so cmd.exe never reparses user arguments. Written with CRLF line ends: cmd
+# can miss a `goto` label in a file with LF only.
 function Test-Ascii([string] $Text) { -not @($Text.ToCharArray() | Where-Object { [int] $_ -gt 127 }) }
-foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
+foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd")) {
   $Text = [IO.File]::ReadAllText((Join-Path $Here $Launcher))
   if (-not (Test-Ascii $Text)) { throw "$Launcher must be ASCII" }
   [IO.File]::WriteAllText((Join-Path $Stage $Launcher), ($Text -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)

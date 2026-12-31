@@ -187,35 +187,36 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
 
 
 def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+    # The only program the build copies in is the client; pip writes the safe
+    # binary PATH launchers (make_launcher.py, #2555) and cmd.exe runs the root launchers.
     copied = re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"([^\"]+\.exe)\"\)", SCRIPT)
     assert copied == ["clients\\target\\release\\freefall-windows.exe"]
-    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
+    assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd"))' in SCRIPT
+    assert 'make_launcher.py") (Join-Path $Stage "bin")' in SCRIPT
+    assert 'check_msi.py") launchers' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
 
 
-def test_freefall_brain_cmd_works_by_name_from_path():
-    """Public #1105: in a new CMD window, `freefall-brain.cmd` was "not
-    recognized". The installer puts only bin\\ on PATH, and the brain launcher
-    sits one folder up. bin\\freefall-brain.cmd runs it, and the install check
-    finds both commands on the new PATH and starts the brain by name."""
+def test_freefall_brain_exe_works_by_name_from_path():
+    """Public #1105 & #2555: bin\\ on PATH ships pip's binary launchers
+    bin\\freefall.exe and bin\\freefall-brain.exe (never a .cmd with %*),
+    and the install check verifies them on PATH."""
     paths = [e.get("Value") for e in wxs().iter(f"{W}Environment") if e.get("Name") == "PATH"]
     assert paths == ["[INSTALLFOLDER]bin"], "PATH gets bin\\ and nothing else"
-    shim = (PKG / "bin" / "freefall-brain.cmd").read_text(encoding="utf-8")
-    assert shim.isascii()
-    code = [ln.strip() for ln in shim.splitlines() if ln.strip() and not ln.strip().lower().startswith("rem")]
-    # The real launcher, one folder up, with every argument (--port and the like).
-    assert code == ["@echo off", '"%~dp0..\\freefall-brain.cmd" %*']
+    assert not (PKG / "bin" / "freefall-brain.cmd").exists(), "unsafe %* .cmd shim must be removed"
+    brain_py = (PKG / "freefall-brain.py").read_text(encoding="utf-8")
+    assert 'main(["serve", *sys.argv[1:]])' in brain_py
     brain = (PKG / "freefall-brain.cmd").read_text(encoding="utf-8")
     assert '"%~dp0brain\\python\\python.exe" -I -B -m' in brain, (
         "resolves from its own folder, wherever it is called from"
     )
     for needle in (
-        '"bin\\freefall-brain.cmd"',
+        '"bin\\freefall.exe"',
+        '"bin\\freefall-brain.exe"',
         '[Environment]::GetEnvironmentVariable("Path", "Machine")',
         "& where.exe $Name",
-        '@("freefall-brain.cmd", "freefall-windows.exe")',
-        'cmd.exe /d /c "freefall-brain.cmd --help"',
+        '@("freefall.exe", "freefall-brain.exe", "freefall-windows.exe")',
+        "& freefall-brain.exe --help",
         "$env:Path = $OldPath",
     ):
         assert needle in CHECK, needle

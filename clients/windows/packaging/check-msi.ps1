@@ -89,7 +89,7 @@ try {
   if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
   Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-app.exe", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+  foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall.exe", "bin\freefall-app.exe", "bin\freefall-brain.exe", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
     if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
   }
   $InstalledAppBytes = [IO.File]::ReadAllBytes((Join-Path $InstallDir "bin\freefall-app.exe"))
@@ -114,23 +114,23 @@ try {
   Push-Location -LiteralPath $env:TEMP
   try {
     $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-    foreach ($Name in @("freefall-brain.cmd", "freefall-windows.exe")) {
+    foreach ($Name in @("freefall.exe", "freefall-brain.exe", "freefall-windows.exe")) {
       $Found = @(& where.exe $Name 2>$null)
       if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
       $Want = Join-Path $BinDir $Name
       if ($Found[0].Trim() -ne $Want) { throw "$Name resolves to '$($Found[0])', expected '$Want'" }
       Write-Host "on PATH: $Name -> $($Found[0])"
     }
-    # By name, through the bin\ launcher, to the brain CLI: it answers --help.
-    $Help = & cmd.exe /d /c "freefall-brain.cmd --help" | Out-String
-    if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall-brain.cmd --help by name failed: $Help" }
-    Write-Host "freefall-brain.cmd by name: returns help"
+    # By name, through the bin\ binary launcher (#2555), to the brain CLI: it answers --help.
+    $Help = & freefall-brain.exe --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $Help -notmatch "usage") { throw "freefall-brain.exe --help by name failed: $Help" }
+    Write-Host "freefall-brain.exe by name: returns help"
   } finally {
     $env:Path = $OldPath
     Pop-Location
   }
   # The launchers keep CRLF line ends (cmd can miss a goto label in LF-only files).
-  foreach ($CmdName in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd")) {
+  foreach ($CmdName in @("freefall.cmd", "freefall-brain.cmd")) {
     $Launcher = [IO.File]::ReadAllText((Join-Path $InstallDir $CmdName))
     if ($Launcher -match "(?:^|[^\r])`n") { throw "$CmdName was installed with LF-only line ends" }
   }

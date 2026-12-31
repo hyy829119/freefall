@@ -529,41 +529,19 @@ def _host_app() -> str:
     }.get(term, term or "your terminal app")
 
 
-def doctor_fixes(
-    perms: list[tuple[str, str, str]],
+def _model_fixes(
+    fixes: list[str],
     key_vendors: set[str],
     local_up: set[str],
     cfg: Config,
-    host_app: str = "your terminal app",
-    app: tuple[str | None, bool | None] = (None, None),
-) -> list[str]:
-    """Plain-word fixes for what `doctor` found. Empty list = nothing to fix.
-
-    `app` is app_selection(): the provider picked in Freefall.app and whether
-    its key is saved. A keyed provider with no key fails every request, so it
-    is always a fix, never "All good"."""
-    fixes: list[str] = []
-    for name, status, _why in perms:
-        if name == "Microphone":
-            if status == "DENIED":
-                fixes.append(
-                    f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
-                    "System Settings > Privacy & Security > Microphone, then restart the app."
-                )
-            continue
-        if status == "ok" or name not in PERM_PANES:
-            continue
-        pane, label, effect = PERM_PANES[name]
-        fixes.append(
-            f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
-            f"{host_app}, then quit and reopen it. Shortcut: "
-            f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'"
-        )
+    app: tuple[str | None, bool | None],
+) -> None:
     vendor, _ = split_spec(cfg.provider)
     usable = bool(key_vendors) or bool(local_up)
     if not usable and sys.platform == "win32":
         fixes.append(
-            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell or start Ollama. "
+            "No model is reachable. Set $env:OPENROUTER_API_KEY in PowerShell, start Ollama, or use your "
+            "ChatGPT plan: install the Codex CLI, run codex login, then --provider chatgpt:. "
             "For an offline demo run freefall run --provider fake:demo --text hi"
         )
     elif not usable:
@@ -602,6 +580,39 @@ def doctor_fixes(
             f"The configured model {cfg.provider} runs on {name}, which is not serving any model{where}. "
             f"Start it ({start}) and load a model{hint}."
         )
+
+
+def doctor_fixes(
+    perms: list[tuple[str, str, str]],
+    key_vendors: set[str],
+    local_up: set[str],
+    cfg: Config,
+    host_app: str = "your terminal app",
+    app: tuple[str | None, bool | None] = (None, None),
+) -> list[str]:
+    """Plain-word fixes for what `doctor` found. Empty list = nothing to fix.
+
+    `app` is app_selection(): the provider picked in Freefall.app and whether
+    its key is saved. A keyed provider with no key fails every request, so it
+    is always a fix, never "All good"."""
+    fixes: list[str] = []
+    for name, status, _why in perms:
+        if name == "Microphone":
+            if status == "DENIED":
+                fixes.append(
+                    f"Microphone is blocked for {host_app}. Only needed for --voice. Turn it on in "
+                    "System Settings > Privacy & Security > Microphone, then restart the app."
+                )
+            continue
+        if status == "ok" or name not in PERM_PANES:
+            continue
+        pane, label, effect = PERM_PANES[name]
+        fixes.append(
+            f"{name} is off, so {effect} Open System Settings > Privacy & Security > {label}, turn on "
+            f"{host_app}, then quit and reopen it. Shortcut: "
+            f"open 'x-apple.systempreferences:com.apple.preference.security?{pane}'"
+        )
+    _model_fixes(fixes, key_vendors, local_up, cfg, app)
     app_name, app_key_saved = app
     app_account = KEY_ENV_FOR.get(APP_PROVIDERS.get((app_name or "").lower(), ""))
     if app_name and app_account and app_key_saved is False:
@@ -799,10 +810,12 @@ def voice_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     )
 
 
-def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | None]:
+def chatgpt_plan_check(cfg: Config, find=None, status=None, refusals=None, env=None) -> tuple[str, str | None]:
     """(status line, fix or None) for "Use my ChatGPT plan". Runs only
     `codex login status` and reports its category: never a token, never the
-    CLI's own output, and Codex's credential files are never opened."""
+    CLI's own output, and Codex's credential files are never opened. A Codex
+    the lookup refused is named with the reason, not hidden as "not found"
+    (public #3567)."""
     from .providers import chatgpt
 
     codex = (find or chatgpt.find_codex)(cfg)
@@ -811,6 +824,25 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
         if chatgpt.ownership_issue():
             line = "Codex CLI lookup skipped (file ownership checks unavailable on this platform)"
             fix = "Freefall cannot verify Codex CLI file ownership. Choose another provider."
+            return line, fix if selected else None
+        refused = (refusals or chatgpt.codex_refusals)(cfg)
+        if refused:
+            line = "Codex CLI found but not used: " + "; ".join(refused)
+            if sys.platform == "win32":
+                who = "you, SYSTEM or Administrators"
+                install = (
+                    "only you, SYSTEM and Administrators can change it (npm i -g "
+                    "@openai/codex in your own profile, or the Codex installer)"
+                )
+            else:
+                who = "you or root"
+                install = "only you or root can change it (for example, npm i -g @openai/codex)"
+            fix = (
+                f"Freefall runs only a Codex CLI it can check that nobody but {who} can change: "
+                + "; ".join(refused)
+                + f". Install Codex where {install}, or have the other account's entry "
+                "taken off that folder's permissions. codex_bin / FREEFALL_CODEX_BIN gets the same check."
+            )
             return line, fix if selected else None
         return (
             "Codex CLI not found (optional: lets Freefall use your ChatGPT plan, provider chatgpt:)",
@@ -826,7 +858,7 @@ def chatgpt_plan_check(cfg: Config, find=None, status=None) -> tuple[str, str | 
     line = f"Codex CLI at {codex}, {words}" + ("; selected" if selected else "; use it with --provider chatgpt:")
     fix = None
     if selected and state in ("signed-out", "unknown"):
-        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.SIGN_IN_HINT}"
+        fix = f"The ChatGPT plan is selected but the Codex CLI is {words}. {chatgpt.sign_in_hint(codex, env)}"
     return line, fix
 
 
