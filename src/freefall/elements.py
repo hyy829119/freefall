@@ -24,6 +24,9 @@ from typing import Any
 
 from .commands import element_name, element_role, quote
 
+# Password field roles (macOS AXSecureTextField; "password" from the Windows
+# and Linux clients; AT-SPI's own name, password text).
+SECURE_ROLES = {"AXSecureTextField", "password text", "password"}
 MAX_ELEMENTS = 150  # what the prompt may carry; the client sends at most this many
 MAX_WIRE_ELEMENTS = 300  # a table longer than this is refused outright
 MAX_TEXT = 200
@@ -106,6 +109,7 @@ class ElementTable:
     elements: dict[int, dict]
     truncated: bool = False
     t: float = field(default_factory=time.monotonic)
+    app: str | None = None
 
     def get(self, n: int) -> dict | None:
         return self.elements.get(n)
@@ -195,7 +199,9 @@ def parse_table(data: dict) -> ElementTable:
         if len(out) >= MAX_ELEMENTS:
             break
     capped = len(out) >= MAX_ELEMENTS and len(els) > len(out)
-    return ElementTable(table, seq, w, h, out, truncated=data.get("truncated") is True or capped)
+    return ElementTable(
+        table, seq, w, h, out, truncated=data.get("truncated") is True or capped, app=_clean_text(data.get("app"))
+    )
 
 
 class ElementStore:

@@ -65,6 +65,8 @@ VERBS = {
     "hold",
     "release",
     "wait",
+    "wait_for",
+    "wait_gone",
     "inspect",
     "say",
     "done",
@@ -117,9 +119,11 @@ COORD_VERBS = POINTER | {"point_at", "circle", "arrow", "highlight", "copy"}
 # Everything Guide mode lets through. Anything else (including `open`) is
 # refused in code (brain and client), so a verb added later is refused until
 # it is listed here.
-GUIDE_VERBS = {"say", "done", "note", "task", "wait", "inspect"} | SHOW_VERBS
+GUIDE_VERBS = {"say", "done", "note", "task", "wait", "wait_for", "wait_gone", "inspect"} | SHOW_VERBS
 STRING_VERBS = {"type", "say", "done", "note", "point", "open", "escalate"}
 MAX_WAIT_MS = 10_000
+MAX_SEMANTIC_WAIT_MS = 5_000
+MAX_WAIT_TEXT_CHARS = 120
 MIN_COPY_PX = 8  # copy X Y W H: smaller than this is a slip, not a picture
 MAX_TYPE_CHARS = 2_000
 MAX_POINT_CHARS = 200
@@ -295,20 +299,38 @@ def _unquote(text: str) -> str:
     return s
 
 
-def _unterminated_quote(text: str) -> bool:
-    """True when `text` opens a quote that never closes (a cut-off line)."""
-    s = text.strip()
+def _quote_end(s: str) -> int:
+    """Index of the quote that closes the one `s` opens with, or -1 (no
+    opening quote, or it never closes)."""
     if not s or s[0] not in "\"'":
-        return False
+        return -1
     i = 1
     while i < len(s):
         if s[i] == "\\":
             i += 2
             continue
         if s[i] == s[0]:
-            return False
+            return i
         i += 1
-    return True
+    return -1
+
+
+def _unterminated_quote(text: str) -> bool:
+    """True when `text` opens a quote that never closes (a cut-off line)."""
+    s = text.strip()
+    return bool(s) and s[0] in "\"'" and _quote_end(s) < 0
+
+
+def _trailing_command(tokens: list[str]) -> bool:
+    """True when tokens after a verb's own arguments include another command word."""
+    for word in tokens:
+        m = re.match(r"([A-Za-z_]+)\b", word)
+        if m is None:
+            continue
+        leading = m.group(1).lower()
+        if VERB_ALIASES.get(leading, leading) in VERBS:
+            return True
+    return False
 
 
 def _clean(line: str) -> str:
@@ -627,6 +649,30 @@ def parse_line(
         if not 0 <= v[0] <= MAX_WAIT_MS:
             return bad(f"wait must be 0-{MAX_WAIT_MS} ms")
         return Command("wait", {"ms": v[0]}, raw, index)
+
+    if verb in {"wait_for", "wait_gone"}:
+        if not rest or rest[0] not in "\"'":
+            return None if verb_word[0].isupper() else bad(f'{verb} needs quoted text: {verb} "text" [MS]')
+        if _unterminated_quote(rest):
+            return bad("unterminated quoted string")
+        end = _quote_end(rest)
+        quoted_part = rest[: end + 1]
+        text = _unquote(quoted_part).strip()
+        if not text or len(text) > MAX_WAIT_TEXT_CHARS or not text.isprintable():
+            return bad(f"{verb} needs 1-{MAX_WAIT_TEXT_CHARS} printable chars")
+        tail = rest[end + 1 :].strip()
+        ms = MAX_SEMANTIC_WAIT_MS
+        if tail:
+            tail_tokens = [t for t in re.split(r"[\s,]+", tail) if t]
+            if _trailing_command(tail_tokens):
+                return bad(f'{verb} takes "text" [MS] and nothing after it: send one command per line')
+            v = _nums(tail_tokens, 1)
+            if v is None or len(tail_tokens) != 1:
+                return bad(f"{verb} takes quoted text and optional MS (0-{MAX_SEMANTIC_WAIT_MS})")
+            if not 0 <= v[0] <= MAX_SEMANTIC_WAIT_MS:
+                return bad(f"{verb} timeout must be 0-{MAX_SEMANTIC_WAIT_MS} ms")
+            ms = v[0]
+        return Command(verb, {"text": text, "ms": ms}, raw, index)
 
     if verb == "task":
         sub, _, tail = rest.partition(" ")

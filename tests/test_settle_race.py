@@ -11,6 +11,7 @@ No TCP, model or OS input: real WebSocket frames against a fake planner.
 """
 
 import asyncio
+import json
 import time
 from io import BytesIO
 
@@ -40,6 +41,20 @@ async def frame(ws, seq, ts, color, captured=None):
     await ws.send(HEADER.pack(1, ts, seq) + jpeg(color))
     extra = {} if captured is None else {"captured": captured}
     await send(ws, "media.frame.meta", seq=seq, display=7, **extra)
+
+
+async def settled(ws):
+    """The done was judged: the task ended done, or (the click changed
+    nothing, so the done was refused, public #624) the next turn's commands
+    came because no post-input frame arrived to judge early_done."""
+    async with asyncio.timeout(3 * TIMEOUT):
+        while True:
+            event = json.loads(await ws.recv())
+            data = event["data"]
+            if event["type"] == "computer.commands" or (
+                event["type"] == "task.updated" and data.get("state") == "done"
+            ):
+                return event["type"]
 
 
 def click_then_done(monkeypatch):
@@ -85,7 +100,7 @@ def run_click(monkeypatch, before_ack, after_ack):
             done = (await until(ws, "computer.commands"))["cmds"][0]
             assert done["line"] == 'done "clicked"'
             await send(ws, "computer.command.results", results=[dict(cmd_id=done["cmd_id"], at=3.5, ok=True)])
-            await until(ws, "task.updated", state="done")
+            await settled(ws)
             return time.monotonic() - acked
 
     return asyncio.run(go())

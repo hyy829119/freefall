@@ -13,9 +13,11 @@ string after the first colon (for "structured:openrouter:x/y" it is
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Literal, Protocol, Sequence, runtime_checkable
 
+from ..redact import redact
 from ..types import Frame
 
 __all__ = [
@@ -26,7 +28,12 @@ __all__ = [
     "addressed_to_agent",
     "target",
     "step_done",
+    "lines_that_ran",
+    "lines_that_ran_text",
     "risk",
+    "page_loading",
+    "sheet_opening",
+    "agent_acting",
     "needs_replan",
     "MalformedDecision",
 ]
@@ -112,6 +119,31 @@ def step_done() -> Question:
     )
 
 
+# The lines that ran, added to every done check's text (Brain._verify_done,
+# _early_done) so each decider judges the claim knowing what was done.
+LINES_THAT_RAN = "\nLines that ran (oldest first): "
+LINES_THAT_RAN_LAST = 12
+
+
+def lines_that_ran_text(confirmed: Sequence[str]) -> str:
+    """The done check's "Lines that ran" part ("" when nothing ran)."""
+    lines = [c for c in confirmed if not (c == "done" or c.startswith(("done ", "done(")))][-LINES_THAT_RAN_LAST:]
+    lines = [redact(c) for c in lines]
+    return LINES_THAT_RAN + json.dumps(lines, ensure_ascii=False) if lines else ""
+
+
+def lines_that_ran(text: str) -> list[str]:
+    """The lines a done check's text carries (lines_that_ran_text), or []."""
+    at = text.find(LINES_THAT_RAN)
+    if at < 0:
+        return []
+    try:
+        lines, _ = json.JSONDecoder().raw_decode(text, at + len(LINES_THAT_RAN))
+    except ValueError:
+        return []
+    return [str(x) for x in lines] if isinstance(lines, list) else []
+
+
 def risk(levels: int = 5) -> Question:
     return Question(
         name="risk",
@@ -125,6 +157,44 @@ def risk(levels: int = 5) -> Question:
             "editing a draft, saving, closing or quitting an app, dragging, copying, pasting."
         ),
         levels=levels,
+    )
+
+
+# Act or wait (brain/settle.py): three judgments about the newest frame. Code
+# decides from them whether the next step may act; each asks one thing.
+def page_loading() -> Question:
+    return Question(
+        name="page_loading",
+        kind="predicate",
+        instructions=(
+            "Is a page or app in the screenshot still loading? Yes: a spinner, a progress bar, a "
+            "blank or half-drawn page, or grey placeholder blocks where content will appear. No: "
+            "the page or window is fully drawn, even if it shows an error."
+        ),
+    )
+
+
+def sheet_opening() -> Question:
+    return Question(
+        name="sheet_opening",
+        kind="predicate",
+        instructions=(
+            "Is a dialog, sheet, menu or popover in the screenshot caught partway through opening or "
+            "closing? Yes: it is faded, cut off at an edge or drawn mid-slide. No: it is fully drawn, "
+            "or none is on screen."
+        ),
+    )
+
+
+def agent_acting() -> Question:
+    return Question(
+        name="agent_acting",
+        kind="predicate",
+        instructions=(
+            "Is an assistant or agent in the screenshot still writing its reply or still working? "
+            "Yes: a typing indicator, a stop or cancel button next to a reply in progress, or a "
+            "'thinking' or 'working' label. No: its reply is finished, or no assistant is on screen."
+        ),
     )
 
 

@@ -604,11 +604,13 @@ class SessionBrain(Brain):
             # decides what happens next.
             return
         error = timing.extra.get("error")
-        if error and (cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME):
+        if error and (
+            cmd.verb in draw.ALL_DRAW_VERBS or cmd.verb in READS_ITS_FRAME or cmd.verb in ("wait_for", "wait_gone")
+        ):
             # A drawing the client could not show (over a password field, too
-            # many on screen, drawing paused), or an inspect the client failed:
-            # the model gets the feedback line, nothing was acted on, the run
-            # goes on. Interrupting here dropped the turn's `done` (public #938).
+            # many on screen, drawing paused), an inspect the client failed, or
+            # a semantic wait that timed out (already interrupted the rest of
+            # the reply with feedback): the run goes on.
             return
         if error or timing.extra.get("verdict") == "deny":
             self._done_summary = None

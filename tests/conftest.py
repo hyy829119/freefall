@@ -75,6 +75,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 GATE_TESTS = ("tests/test_gate_", "tests/test_hold_", "tests/test_safety_tasks_capture.py")
 
 
+@pytest.fixture
+def unnamed_points_run(monkeypatch: pytest.MonkeyPatch):
+    """Compatibility fixture for tests exercising whole-screen clicks."""
+    from freefall.brain.loop import Brain
+
+    monkeypatch.setattr(Brain, "_unnamed_point", lambda self, cmd: "", raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _acting_lock_per_test(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch):
     """A live brain takes the acting lock (safety/acting.py): each test gets

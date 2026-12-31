@@ -500,6 +500,7 @@ def test_early_step_done_ends_task_before_the_next_turn_acts():
     decider = FakeDecider({"risk": 0, "step_done": 0.9}, delay_s=0.05)
     brain, provider, backend, _ = make(scripts, decider=decider, app_response_timeout_s=0.05)
     brain.cfg.dry_run = False
+    _screen_moves_after_each_action(brain)
     result = asyncio.run(brain.run("t"))
     assert result.status == "done" and result.verified_p == 0.9 and result.turns == 1
     assert "step_done" in result.summary
