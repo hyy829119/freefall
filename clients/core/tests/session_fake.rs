@@ -188,9 +188,9 @@ fn full_screen_dry_run_plans_and_posts_nothing() {
 #[test]
 fn coordinate_free_commands_never_fail_with_no_frame_mapping_when_frames_evict() {
     let (mut c, mut brain, _h) = session(Mode::DryRun, false);
-    // Capture 70 frames so frame_seq=1 rolls out of KEEP_FRAMES (64), mirroring
-    // a blinking document caret during a slow planner turn.
-    for _ in 0..70 {
+    // Capture past KEEP_FRAMES (256) so frame_seq=1 rolls out while frame_seq=20 stays retained.
+    let total = freefall_client_core::session::KEEP_FRAMES + 6;
+    for _ in 0..total {
         assert!(c.capture_once().unwrap());
         let _ = brain.expect("media");
         let _ = brain.expect("media.frame.meta");
@@ -208,7 +208,7 @@ fn coordinate_free_commands_never_fail_with_no_frame_mapping_when_frames_evict()
     assert_eq!(r[0]["ok"], json!(true), "{r:?}");
     assert_eq!(r[0]["observed"]["planned"], json!(["unicode 3 chars"]));
     assert_eq!(r[1]["ok"], json!(true), "{r:?}");
-    // Coordinate commands still enforce exact frame_seq presence: seq=1 evicted, seq=20 retained in 64-frame ring.
+    // Coordinate commands still enforce exact frame_seq presence: seq=1 evicted, seq=20 retained in ring.
     assert_eq!(r[2]["error"], json!("no_frame_mapping"));
     assert_eq!(r[3]["ok"], json!(true), "{r:?}");
     // `hold` / `release` with an unknown frame_seq also succeed without needing a mapping.
@@ -1598,4 +1598,51 @@ fn post_input_frame_captured_during_command_settle_counts_as_after_at() {
         captured > open_at,
         "repaint during command ({captured}) must stay strictly after command at ({open_at})"
     );
+}
+
+#[test]
+fn full_screen_drive_checks_frame_layout_and_refuses_stale_target() {
+    let (client_end, brain_end) = mem_pair();
+    let (backends, h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-test/0.1");
+    cfg.mode = Mode::Drive;
+    cfg.drive_consent = true;
+    let mut brain = Brain(brain_end);
+    brain.say("session.created", json!({"session": "s_1", "brain": "freefall/0.2"}));
+    let mut c = Client::new(cfg, client_end, backends);
+    c.start(Duration::from_secs(1)).unwrap();
+    brain.expect("session.create");
+
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    assert_eq!(*h.frame_sents.borrow(), vec![(1, 1)]);
+
+    // Fresh frame passes check_frame and posts.
+    let ok = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c1", "line": "click 100 100", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(ok[0]["ok"], json!(true));
+    assert_eq!(*h.frame_checks.borrow(), vec![1]);
+    assert!(!h.posted.borrow().is_empty());
+
+    // Stale frame fails closed with stale_target and posts nothing.
+    h.posted.borrow_mut().clear();
+    h.stale_frames.borrow_mut().push(1);
+    let stale = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "c2", "line": "click 100 100", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(stale[0]["ok"], json!(false));
+    assert_eq!(stale[0]["error"], json!("stale_target"));
+    assert!(h.posted.borrow().is_empty(), "stale click must not be posted");
+
+    // Private/Background sessions stay bound to their target and skip frame layout checks.
+    let (mut bg, mut bg_brain, bg_h) = session(Mode::Background, true);
+    assert!(bg.capture_once().unwrap());
+    while !bg_brain.idle() {}
+    assert!(bg_h.frame_sents.borrow().is_empty());
+    assert!(bg_h.frame_checks.borrow().is_empty());
 }

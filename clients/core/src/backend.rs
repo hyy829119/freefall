@@ -149,6 +149,20 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Frame `seq` went out in full-screen Drive mode, where pointer input
+    /// goes to whatever window is under the point. A backend that checks
+    /// pointer lines against their frame (`check_frame`) remembers the
+    /// windows and controls on screen now; it may forget frames before
+    /// `oldest_kept`, which the session no longer maps.
+    fn frame_sent(&mut self, _seq: u32, _oldest_kept: u32) {}
+    /// Full-screen Drive mode, before a pointer line planned on frame `seq`
+    /// is posted: `Err("stale_target")` when the window or control under one
+    /// of its points is not the one that was there when `seq` went out, or
+    /// when that is unknown. Nothing is posted then; the brain waits for a
+    /// newer frame and plans again. Default: no check.
+    fn check_frame(&mut self, _seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
+        Ok(())
+    }
     /// Open or focus an app, folder, or validated link (`open "Notepad"`).
     /// `private_target` is `Some` in Private mode (fail closed: never leave
     /// that app); Background mode must not steal foreground focus.

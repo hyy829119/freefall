@@ -27,6 +27,8 @@ mod display;
 pub mod frame;
 pub mod hooks;
 pub mod keys;
+pub mod launch;
+pub mod layout;
 pub mod open_target;
 pub mod reuse;
 pub mod staging;
@@ -411,7 +413,22 @@ pub fn explain(error: String) -> String {
 #[cfg(windows)]
 fn private_target(a: &Args) -> Result<Option<TargetBinding>, String> {
     win::init()?;
-    a.private.as_deref().map(win::find_target).transpose()
+    let windows_dir = launch::windows_dir(std::env::var_os("SystemRoot"));
+    match a.private.as_deref() {
+        Some(name) => Some(launch::find_or_open(
+            name,
+            a.mode,
+            &windows_dir,
+            &mut win::find_target,
+            &mut win::find_folder_target,
+            &mut |l: &launch::Launch| launch::start(l, &windows_dir, win::spawn_alone),
+            launch::OPEN_WAIT,
+            launch::OPEN_POLL,
+            &mut |note| eprintln!("{note}"),
+        ))
+        .transpose(),
+        None => Ok(None),
+    }
 }
 
 #[cfg(not(windows))]

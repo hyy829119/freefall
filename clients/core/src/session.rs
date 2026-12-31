@@ -114,9 +114,11 @@ pub const UNVERIFIED_BRAIN: &str = "Another program is answering on the brain's 
 /// with an owner token refuses any session without the proof).
 pub const BRAIN_REFUSED: &str = "The brain closed the connection before the session started.";
 
-// Keep 64 recent frame mappings (~3 KB) so slow LLM turns or blinking editor
-// carets do not evict a valid frame_seq before a coordinate command arrives.
-const KEEP_FRAMES: usize = 64;
+// Keep 256 recent frame mappings (~10 KB) so slow LLM turns or blinking editor
+// carets do not evict a valid frame_seq before a coordinate command arrives (#2741).
+// In full-screen Drive mode, Input::check_frame verifies the window/control under
+// each pointer point before posting.
+pub const KEEP_FRAMES: usize = 256;
 /// How long after a command ran before `client.state` goes out again. The
 /// brain only trusts a focus report that arrives this long after a line that
 /// may have moved focus (its FOCUS_REPORT_LAG_S), and the app needs the time
@@ -554,6 +556,10 @@ impl<T: Transport> Client<T> {
         while self.frames.len() > KEEP_FRAMES {
             self.frames.pop_front();
         }
+        if self.checks_frame_layout() {
+            let oldest = self.frames.front().map_or(seq, |(s, _)| *s);
+            self.b.input.frame_sent(seq, oldest);
+        }
         if let Some(target) = self.binding() {
             self.send_table(target, seq, plan.region, size)?;
         }
@@ -828,7 +834,7 @@ impl<T: Transport> Client<T> {
             let via = self.b.input.copy_png(&img.png)?;
             return Ok(json!({ "via": via }));
         }
-        let events = if plan::needs_mapping(&line) {
+        let (mapped_seq, events) = if plan::needs_mapping(&line) {
             let seq = c.frame_seq.or(c.seq).ok_or("no_frame_mapping")?;
             let mapping = self
                 .frames
@@ -836,9 +842,9 @@ impl<T: Transport> Client<T> {
                 .find(|(s, _)| *s == seq)
                 .map(|(_, m)| *m)
                 .ok_or("no_frame_mapping")?;
-            plan::plan(&line, &mapping)?
+            (Some(seq), plan::plan(&line, &mapping)?)
         } else {
-            plan::plan_unmapped(&line)?
+            (None, plan::plan_unmapped(&line)?)
         };
         let click = events.iter().any(|e| matches!(e, plan::PlannedEvent::MouseDown { .. }));
         let first_move = events.iter().find_map(|e| match *e {
@@ -868,6 +874,12 @@ impl<T: Transport> Client<T> {
             }
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
+        }
+        if let Some(seq) = mapped_seq
+            && self.checks_frame_layout()
+        {
+            // Full-screen Drive: verify window/control under each point before posting (#2741).
+            self.b.input.check_frame(seq, &events)?;
         }
         match self.b.input.post(&events, self.cfg.mode, target) {
             Ok(via) => {
@@ -899,6 +911,12 @@ impl<T: Transport> Client<T> {
                 Err(e)
             }
         }
+    }
+
+    /// Full-screen Drive mode: pointer input lands on whatever window is
+    /// under the point, not on a bound target (#2741).
+    fn checks_frame_layout(&self) -> bool {
+        self.cfg.mode == Mode::Drive && self.binding().is_none()
     }
 
     /// Let go of every key and button the agent holds (drive mode), as a stop

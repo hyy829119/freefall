@@ -134,6 +134,12 @@ pub struct FakeInput {
     pub fail_after: Rc<RefCell<Option<usize>>>,
     /// Where the pointer is. None (the default): the session sends no state.
     pub pointer: Rc<RefCell<Option<Point>>>,
+    /// Every `frame_sent` call, as `(seq, oldest_kept)`.
+    pub frame_sents: Rc<RefCell<Vec<(u32, u32)>>>,
+    /// Every `check_frame` call, by `seq`.
+    pub frame_checks: Rc<RefCell<Vec<u32>>>,
+    /// Frames listed here return `Err("stale_target")` from `check_frame`.
+    pub stale_frames: Rc<RefCell<Vec<u32>>>,
 }
 
 impl Input for FakeInput {
@@ -178,6 +184,16 @@ impl Input for FakeInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
+    }
+    fn frame_sent(&mut self, seq: u32, oldest_kept: u32) {
+        self.frame_sents.borrow_mut().push((seq, oldest_kept));
+    }
+    fn check_frame(&mut self, seq: u32, _events: &[PlannedEvent]) -> Result<(), String> {
+        self.frame_checks.borrow_mut().push(seq);
+        if self.stale_frames.borrow().contains(&seq) {
+            return Err("stale_target".into());
+        }
+        Ok(())
     }
 }
 
@@ -226,6 +242,9 @@ pub struct FakeHandles {
     pub focus_reads: Rc<RefCell<Vec<TargetBinding>>>,
     pub pointer: Rc<RefCell<Option<Point>>>,
     pub frontmost: Rc<RefCell<Option<TargetBinding>>>,
+    pub frame_sents: Rc<RefCell<Vec<(u32, u32)>>>,
+    pub frame_checks: Rc<RefCell<Vec<u32>>>,
+    pub stale_frames: Rc<RefCell<Vec<u32>>>,
 }
 
 /// Fake backends. `target` makes the fake capture report frames from that
@@ -262,6 +281,9 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         focus_reads: ax.focus_reads.clone(),
         pointer: input.pointer.clone(),
         frontmost: probe.frontmost.clone(),
+        frame_sents: input.frame_sents.clone(),
+        frame_checks: input.frame_checks.clone(),
+        stale_frames: input.stale_frames.clone(),
     };
     (
         Backends {
